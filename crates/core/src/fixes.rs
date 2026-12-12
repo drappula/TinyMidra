@@ -20,22 +20,22 @@
 //! the staged apply flow (ACF completeness gate -> manifests refresh ->
 //! archive acquisition -> zip extraction over the game folder).
 //!
-//! Transliterates `sff/gui/bridges/fixes_bridge.py`. Deliberate
-//! deviations, following the Task 11 brief's compressed stage order:
+//! Transliterates `sff/gui/bridges/fixes_bridge.py`.
 //!
-//! * The update lock (`update_pins::set_game_allow_update(.., false)`)
-//!   runs before the ACF gate; Python locks after its manifests
-//!   install/wait (its `_lock_manifests`).
-//! * No manifest-bundle identity flow: Python downloads the bundles,
-//!   inspects each `.manifest` (`sff.manifest.identity`), compares
-//!   gids with the ACF `InstalledDepots`, publishes validated
-//!   manifests, writes `setManifestid` pins into the Lua
-//!   (`write_manifest_pins_to_lua`), clears ACF error state, and waits
-//!   for Steam to report the fix gids installed. Those helpers are not
-//!   ported to Rust core yet, so the Rust manifests stage downloads the
-//!   bundles, publishes their `.manifest` zip members by file name
-//!   into the primary depotcache and `<data_dir>/manifests`, then
-//!   re-verifies ACF readiness (the regression guard).
+//! Deliberate deviation — manifest parity is DEFERRED to a follow-up
+//! task after the providers manifest subsystem lands: Python downloads
+//! the bundles, inspects each `.manifest` (`sff.manifest.identity`),
+//! compares gids with the ACF `InstalledDepots`, publishes validated
+//! manifests, writes `setManifestid` pins into the Lua
+//! (`write_manifest_pins_to_lua` via `_apply_pins`), clears ACF error
+//! state, and waits for Steam to report the fix gids installed. Those
+//! helpers are not ported yet, so the Rust manifests stage downloads
+//! the bundles, publishes their `.manifest` zip members by file name
+//! into the primary depotcache and `<data_dir>/manifests`, then
+//! re-verifies ACF readiness (the regression guard). The update lock
+//! still follows Python's `_lock_manifests` placement — after
+//! manifests handling, only when manifests were processed — minus
+//! its deferred pin-writing half.
 //! * Index cache: no in-memory cache / background refresh (the ctx
 //!   carries none); the disk cache (`fixes_index.json`, 10-minute TTL)
 //!   is honored synchronously and a stale copy is served only when the
@@ -431,6 +431,13 @@ async fn download_bytes(
             }
         }
     }
+    if buffer.is_empty() {
+        // Python `_download_to_temp`: `if not data: return None` — a
+        // zero-byte body counts as a failed download, so the caller
+        // tries the next link (or the manual path).
+        tracing::debug!("fixes: download for {url} was empty");
+        return None;
+    }
     Some(buffer)
 }
 
@@ -689,17 +696,30 @@ fn merge_tree(source: &Path, destination: &Path) -> Result<usize, String> {
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn make_staging_dir() -> std::io::Result<PathBuf> {
-    let counter = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!(
-        "neomidra-fix-extract-{}-{nanos}-{counter}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&path)?;
-    Ok(path)
+    // Exclusive creation, mirroring Python's `tempfile.mkdtemp`:
+    // retry with a fresh suffix on collision instead of
+    // `create_dir_all` over a predictable path another process could
+    // have pre-created.
+    for _ in 0..64 {
+        let counter = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "neomidra-fix-extract-{}-{nanos}-{counter}",
+            std::process::id()
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a unique staging directory",
+    ))
 }
 
 // ── Public API ───────────────────────────────────────────────────
@@ -746,12 +766,9 @@ pub async fn apply_fix(
 ) -> Result<(), FixError> {
     let app_id = app_id.trim();
     if app_id.is_empty() || !app_id.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(fail(
-            &events,
-            "Invalid app id".to_string(),
-            FixError::Failed("Invalid app id".to_string()),
-        )
-        .await);
+        // Python drops invalid ids silently at the bridge layer
+        // (fixes_bridge.py:703-706); no stage is emitted.
+        return Err(FixError::Failed("Invalid app id".to_string()));
     }
     let index = load_index(ctx).await;
     let Some(raw_entry) = index.get(app_id) else {
@@ -769,15 +786,6 @@ pub async fn apply_fix(
         return Err(cancelled(&events).await);
     }
 
-    // Lock this game's updates off before doing anything else, so
-    // Steam cannot drift the depots away from the fix afterwards.
-    for root in &ctx.steam_paths {
-        crate::update_pins::set_game_allow_update(root, app_id, false);
-    }
-    if cancel.is_cancelled() {
-        return Err(cancelled(&events).await);
-    }
-
     // ACF completeness gate: a fix only replaces files inside a fully
     // downloaded game.
     let (ready, reason, _done, _total) = acf_status(&ctx.steam_paths, app_id);
@@ -789,36 +797,48 @@ pub async fn apply_fix(
         return Err(cancelled(&events).await);
     }
 
-    // Manifests refresh: fetch the bundles the fix ships (if any),
-    // publish their manifests, then re-verify the game is still
-    // complete — a regression here aborts before anything extracts.
-    emit(&events, FixStage::Manifests).await;
+    // Manifests handling, only when the entry ships manifests
+    // (Python: `if manifests:` at fixes_bridge.py:771). Fetch the
+    // bundles and publish their manifests, re-verify the game is
+    // still complete — a regression here aborts before anything
+    // extracts — then lock this game's updates off so Steam cannot
+    // drift the depots away from the fix afterwards (Python
+    // `_lock_manifests`, fixes_bridge.py:801; its pin-writing half
+    // `_apply_pins` is deferred with the manifest identity helpers).
     if !entry.manifests.is_empty() {
+        emit(&events, FixStage::Manifests).await;
         let mut dirs: Vec<PathBuf> = Vec::new();
         if let Some(primary) = ctx.steam_paths.first() {
             dirs.push(primary.join("depotcache"));
         }
         dirs.push(ctx.data_dir.join("manifests"));
+        let mut processed = false;
         for url in &entry.manifests {
             if cancel.is_cancelled() {
                 return Err(cancelled(&events).await);
             }
             if let Some(data) = download_bytes(url, &cancel, None).await {
+                processed = true;
                 publish_manifest_members(&data, &dirs);
             }
             if cancel.is_cancelled() {
                 return Err(cancelled(&events).await);
             }
         }
+        if processed {
+            wait_ready(
+                ctx,
+                app_id,
+                &cancel,
+                &events,
+                "Steam never finished downloading the new manifests",
+            )
+            .await?;
+            for root in &ctx.steam_paths {
+                crate::update_pins::set_game_allow_update(root, app_id, false);
+            }
+        }
     }
-    wait_ready(
-        ctx,
-        app_id,
-        &cancel,
-        &events,
-        "Steam never finished downloading the new manifests",
-    )
-    .await?;
 
     // Archive acquisition: catbox links download directly (Python's
     // direct/manual split); when none of those succeed, the first
@@ -1141,7 +1161,9 @@ mod tests {
                                 .nth(1)
                                 .unwrap_or("")
                                 .to_string();
-                            let body = if path.contains("manifest") {
+                            let body = if path.contains("empty") {
+                                Vec::new()
+                            } else if path.contains("manifest") {
                                 on_manifest();
                                 manifest_body.clone()
                             } else {
@@ -1463,6 +1485,174 @@ mod tests {
         assert_eq!(fs::read(game.join("fix.txt")).unwrap(), b"OLD");
         // The pre-set cancel stops the flow before the update lock.
         assert!(!lua_has_active_pin(&steam));
+    }
+
+    #[tokio::test]
+    async fn apply_fix_cancel_during_wait_leaves_no_lock() {
+        let (_dir, steam, data) = make_tree();
+        write_acf(&steam, DOWNLOADING_FLAGS, 50, 100);
+        write_game_lua(&steam);
+        seed_game_files(&steam);
+        let lua_path = steam.join("config/stplug-in/400.lua");
+        let lua_before = fs::read_to_string(&lua_path).unwrap();
+        seed_index(
+            &data,
+            json!({
+                "400": {
+                    "name": "Test Game",
+                    "fix": ["https://example.invalid/fix.zip"],
+                    "manifests": ["https://example.invalid/manifests.zip"],
+                }
+            }),
+        );
+        let ctx = Arc::new(test_ctx(steam.clone(), data));
+        let cancel = CancellationToken::new();
+        let spawned_cancel = cancel.clone();
+        let (supply_tx, supply_rx) = tokio::sync::mpsc::channel(4);
+        let (events_tx, events_rx) = tokio::sync::mpsc::channel(256);
+        let spawned_ctx = Arc::clone(&ctx);
+        let handle = tokio::spawn(async move {
+            apply_fix(
+                &spawned_ctx,
+                "400",
+                spawned_cancel,
+                supply_rx,
+                events_tx,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel.cancel();
+        let stages = collect(events_rx).await;
+        let result = handle.await.unwrap();
+        drop(supply_tx);
+
+        assert_eq!(result, Err(FixError::Cancelled));
+        assert!(
+            stages.contains(&FixStage::DownloadRequired {
+                reason: Reason::Busy
+            }),
+            "stages: {stages:?}"
+        );
+        assert!(
+            stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::WaitingDownload { .. })),
+            "stages: {stages:?}"
+        );
+        assert!(!stages.contains(&FixStage::Manifests), "stages: {stages:?}");
+        // Cancelled during the ACF wait: the flow never reaches the
+        // manifests lock, so the Lua is untouched.
+        assert_eq!(fs::read_to_string(&lua_path).unwrap(), lua_before);
+        assert!(!lua_has_active_pin(&steam));
+        assert_eq!(
+            fs::read(steam.join("steamapps/common/Game400/fix.txt")).unwrap(),
+            b"OLD"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_fix_without_manifests_never_locks() {
+        let (_dir, steam, data) = make_tree();
+        write_acf(&steam, READY_FLAGS, 100, 100);
+        write_game_lua(&steam);
+        seed_game_files(&steam);
+        seed_index(
+            &data,
+            json!({
+                "400": {
+                    "name": "Test Game",
+                    "fix": ["https://example.invalid/fix.zip"],
+                }
+            }),
+        );
+        let supplied = data.join("supplied-fix.zip");
+        fs::write(&supplied, fix_zip()).unwrap();
+        let ctx = Arc::new(test_ctx(steam.clone(), data));
+        let (supply_tx, supply_rx) = tokio::sync::mpsc::channel(4);
+        let (events_tx, events_rx) = tokio::sync::mpsc::channel(256);
+        let spawned_ctx = Arc::clone(&ctx);
+        let handle = tokio::spawn(async move {
+            apply_fix(
+                &spawned_ctx,
+                "400",
+                CancellationToken::new(),
+                supply_rx,
+                events_tx,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        supply_tx.send(supplied).await.unwrap();
+        let stages = collect(events_rx).await;
+        let result = handle.await.unwrap();
+        drop(supply_tx);
+
+        assert!(result.is_ok(), "apply_fix failed: {result:?}");
+        assert!(stages.contains(&FixStage::Done), "stages: {stages:?}");
+        // No manifest URLs: no Manifests stage, no regression wait,
+        // and no lock (Python locks only inside `if manifests:`).
+        assert!(!stages.contains(&FixStage::Manifests), "stages: {stages:?}");
+        assert!(!lua_has_active_pin(&steam));
+        let game = steam.join("steamapps/common/Game400");
+        assert_eq!(fs::read(game.join("fix.txt")).unwrap(), b"FIXED");
+    }
+
+    #[tokio::test]
+    async fn apply_fix_zero_byte_download_tries_next_link() {
+        let (_dir, steam, data) = make_tree();
+        write_acf(&steam, READY_FLAGS, 100, 100);
+        seed_game_files(&steam);
+        let server = TestServer::start(fix_zip(), manifest_zip(), Arc::new(|| {}));
+        seed_index(
+            &data,
+            json!({
+                "400": {
+                    "name": "Test Game",
+                    "fix": [
+                        server.url("catbox.moe/empty.zip"),
+                        server.url("catbox.moe/fix.zip"),
+                    ],
+                }
+            }),
+        );
+        let ctx = Arc::new(test_ctx(steam.clone(), data));
+        let (supply_tx, supply_rx) = tokio::sync::mpsc::channel(4);
+        let (events_tx, events_rx) = tokio::sync::mpsc::channel(256);
+        let spawned_ctx = Arc::clone(&ctx);
+        let handle = tokio::spawn(async move {
+            apply_fix(
+                &spawned_ctx,
+                "400",
+                CancellationToken::new(),
+                supply_rx,
+                events_tx,
+            )
+            .await
+        });
+        let stages = collect(events_rx).await;
+        let result = handle.await.unwrap();
+        drop(supply_tx);
+
+        assert!(result.is_ok(), "apply_fix failed: {result:?}");
+        // The zero-byte body counts as failed (Python
+        // `_download_to_temp`), so both direct links were attempted.
+        let attempts = stages
+            .iter()
+            .filter(|stage| {
+                **stage
+                    == FixStage::Downloading {
+                        bytes_done: 0,
+                        bytes_total: 0,
+                    }
+            })
+            .count();
+        assert_eq!(attempts, 2, "stages: {stages:?}");
+        assert!(stages.contains(&FixStage::Done), "stages: {stages:?}");
+        assert_eq!(
+            fs::read(steam.join("steamapps/common/Game400/fix.txt")).unwrap(),
+            b"FIXED"
+        );
     }
 
     #[tokio::test]
