@@ -1,0 +1,5 @@
+/target
+settings.bin
+.sff_encryption_key
+debug.log
+*.tmp

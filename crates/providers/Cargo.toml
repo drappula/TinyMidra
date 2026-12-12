@@ -1,0 +1,8 @@
+[package]
+name = "neomidra-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+neomidra-core = { path = "../core" }
