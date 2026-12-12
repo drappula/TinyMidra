@@ -1,5 +1,5 @@
 // NeoMidra - Steam game setup and manifest tool
-// Copyright (c) 2025-2026 Midrag (https://github.com/Midrags)
+// Copyright (c) 2025-2026 drappula (https://github.com/drappula)
 //
 // This file is part of NeoMidra.
 //
@@ -25,3 +25,4 @@ pub mod secrets;
 pub mod settings;
 pub mod steam_path;
 pub mod storage;
+pub mod update_pins;
