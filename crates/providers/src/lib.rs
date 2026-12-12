@@ -20,6 +20,7 @@
 
 pub mod datasets;
 pub mod depotbox;
+pub mod freelua;
 pub mod hubcap;
 pub mod probe;
 pub mod ryuu;
