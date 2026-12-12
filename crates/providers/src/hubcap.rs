@@ -23,8 +23,7 @@
 
 use crate::datasets::py_str_or;
 use crate::{
-    Availability, KeyVerdict, LuaBundle, ProviderError, body_snippet, bundle_from_zip_bytes,
-    is_digit_str,
+    Availability, KeyVerdict, LuaBundle, ProviderError, bundle_from_zip_bytes, is_digit_str,
 };
 use std::time::Duration;
 
@@ -35,6 +34,8 @@ const CHECK_KEY_TIMEOUT: Duration = Duration::from_secs(8);
 const AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(12);
 /// `download_to_tempfile(..., timeout=120)` for the manifest download.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+/// `get_hubcap` stats pre-flight timeout (`timeout=15`).
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct HubcapClient<'a> {
     pub http: &'a reqwest::Client,
@@ -144,10 +145,25 @@ impl HubcapClient<'_> {
         }
     }
 
-    /// Download `GET /manifest/{app_id}` and unpack the zip bundle
-    /// (`get_hubcap`'s download step; the Python `/user/stats`
-    /// pre-flight collapses into the 401/403 → `KeyRejected` mapping
-    /// here). 404 and any non-zip 200 body → `SourceEmpty`.
+    /// Fetch a bundle exactly like `get_hubcap`: first the
+    /// `GET /user/stats` pre-flight (15 s), then the manifest
+    /// download. The pre-flight is the **only** dead-key signal:
+    ///
+    /// - stats 401 → [`ProviderError::KeyRejected`] (no download)
+    /// - stats any other non-200 → [`ProviderError::Transport`]
+    ///   carrying Python's `detail` text (or its generic
+    ///   `Hubcap Manifest API returned HTTP {code}` line)
+    /// - stats 200 with falsy `can_make_requests` → `Transport`
+    ///   with Python's daily-limit message (no download)
+    /// - stats transport failure → `Transport`
+    ///
+    /// The manifest download then follows `download_to_tempfile`
+    /// semantics: **the HTTP status is ignored** and the body shape
+    /// decides. A zip bundle unpacks as usual; an HTML page whose
+    /// text mentions "page not found" is the catalog miss
+    /// ([`ProviderError::SourceEmpty`]); every other non-bundle body
+    /// (other HTML interstitials, JSON errors, lua-less zips) is a
+    /// generic `Transport` failure.
     pub async fn fetch_bundle(&self, key: &str, app_id: &str) -> Result<LuaBundle, ProviderError> {
         self.fetch_bundle_at(HUBCAP_BASE_URL, key, app_id).await
     }
@@ -168,7 +184,10 @@ impl HubcapClient<'_> {
                 "hubcap: invalid app id {app_id:?}"
             )));
         }
-        let url = format!("{}/manifest/{app_id}", base.trim_end_matches('/'));
+        let base = base.trim_end_matches('/');
+        self.preflight_stats(base, key).await?;
+
+        let url = format!("{base}/manifest/{app_id}");
         let response = self
             .http
             .get(&url)
@@ -183,29 +202,117 @@ impl HubcapClient<'_> {
                 return Err(ProviderError::Transport(err.to_string()));
             }
         };
-        match response.status().as_u16() {
-            200 => {
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|err| ProviderError::Transport(err.to_string()))?;
-                bundle_from_zip_bytes(&bytes)
-            }
-            401 | 403 => Err(ProviderError::KeyRejected),
-            404 => Err(ProviderError::SourceEmpty),
-            code => {
-                let snippet = response
-                    .bytes()
-                    .await
-                    .map(|bytes| body_snippet(&bytes))
-                    .unwrap_or_default();
-                Err(ProviderError::Transport(if snippet.is_empty() {
-                    format!("hubcap manifest HTTP {code}")
+        // Status deliberately ignored (see doc comment): the body
+        // shape decides, exactly like `download_to_tempfile` +
+        // `read_lua_from_zip` + the HTML detection in `get_hubcap`.
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        match bundle_from_zip_bytes(&bytes) {
+            Ok(bundle) => Ok(bundle),
+            Err(ProviderError::Transport(message)) => {
+                let decoded = String::from_utf8_lossy(&bytes);
+                let lowered = decoded.to_lowercase();
+                let stripped = lowered.trim_start();
+                if stripped.starts_with("<!doctype") || stripped.starts_with("<html") {
+                    if lowered.contains("page not found") || lowered.contains("page-not-found") {
+                        tracing::debug!(
+                            "hubcap: app {app_id} is not in the Hubcap database (HTML page-not-found shape)"
+                        );
+                        Err(ProviderError::SourceEmpty)
+                    } else {
+                        Err(ProviderError::Transport(
+                            "hubcap returned an HTML page instead of a Lua zip \
+                             (rate limit, Cloudflare challenge, or service down)"
+                                .to_string(),
+                        ))
+                    }
                 } else {
-                    format!("hubcap manifest HTTP {code}: {snippet}")
-                }))
+                    Err(ProviderError::Transport(message))
+                }
             }
+            Err(err) => Err(err),
         }
+    }
+
+    /// The `/user/stats` pre-flight from `get_hubcap`: 401 is the
+    /// only dead-key signal; other failures and a falsy
+    /// `can_make_requests` abort before any download.
+    async fn preflight_stats(&self, base: &str, key: &str) -> Result<(), ProviderError> {
+        use crate::datasets::{py_bool, py_str};
+        let url = format!("{base}/user/stats");
+        let response = self
+            .http
+            .get(&url)
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
+            .timeout(PREFLIGHT_TIMEOUT)
+            .send()
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::debug!("hubcap stats pre-flight failed: {err}");
+                return Err(ProviderError::Transport(err.to_string()));
+            }
+        };
+        let code = response.status().as_u16();
+        if code == 401 {
+            return Err(ProviderError::KeyRejected);
+        }
+        if code != 200 {
+            let bytes = response
+                .bytes()
+                .await
+                .map(|bytes| bytes.to_vec())
+                .unwrap_or_default();
+            let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|value| value.get("detail").cloned())
+                .filter(|value| py_bool(value))
+                .map(|value| py_str(&value));
+            return Err(ProviderError::Transport(match detail {
+                Some(detail) if !detail.is_empty() => {
+                    let lower = detail.to_lowercase();
+                    let hint = if lower.contains("discord") {
+                        " You must be a member of the Hubcap Discord server to use this API. \
+                         Join at: https://discord.gg/hubcap — then re-authenticate to get a valid key."
+                    } else if lower.contains("state") {
+                        " OAuth state error — your authentication session expired or was already used. \
+                         Go to https://hubcapmanifest.com and log in again to get a fresh API key."
+                    } else {
+                        ""
+                    };
+                    format!("hubcap stats HTTP {code}: {detail}{hint}")
+                }
+                _ => format!("Hubcap Manifest API returned HTTP {code}"),
+            }));
+        }
+        let data: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|err| ProviderError::Transport(format!("hubcap stats unparseable: {err}")))?;
+        let Some(stats) = data.as_object() else {
+            return Err(ProviderError::Transport(
+                "hubcap stats response is not an object".to_string(),
+            ));
+        };
+        if !stats.get("can_make_requests").is_some_and(py_bool) {
+            let usage = stats
+                .get("daily_usage")
+                .map(py_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| "None".to_string());
+            let limit = stats
+                .get("daily_limit")
+                .map(py_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| "None".to_string());
+            return Err(ProviderError::Transport(format!(
+                "Daily limit exceeded! You used {usage}/{limit}"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -364,9 +471,22 @@ mod tests {
         server.verify().await;
     }
 
+    const STATS_OK: &str = r#"{"daily_usage":1,"daily_limit":100,"can_make_requests":true}"#;
+
+    async fn mount_stats_ok(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user/stats"))
+            .and(header("authorization", format!("Bearer {KEY}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(STATS_OK))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
     async fn hubcap_fetch_bundle_zip_shape() {
         let server = MockServer::start().await;
+        mount_stats_ok(&server).await;
         let zip = zip_bytes(&[
             ("440.lua", LUA.as_bytes()),
             ("441_123456789.manifest", b"fake-manifest-bytes"),
@@ -376,6 +496,7 @@ mod tests {
             .and(path("/api/v1/manifest/440"))
             .and(header("authorization", format!("Bearer {KEY}")))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(zip))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -402,20 +523,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hubcap_fetch_bundle_errors() {
-        // 404 (and HTML 200 pages, which Python maps to NOT_FOUND /
-        // failure) -> SourceEmpty; 401 -> KeyRejected; 5xx -> Transport.
+    async fn hubcap_fetch_bundle_preflight() {
+        // The `/user/stats` pre-flight is the only dead-key signal:
+        // stats 401 -> KeyRejected with NO manifest request; stats
+        // 200 with can_make_requests=false -> Transport (daily
+        // limit), no manifest request; stats 500 -> Transport
+        // carrying the detail text, no manifest request.
+        // (status, stats body, kind)
         let cases: &[(u16, &str, &str)] = &[
-            (404, "missing", "source"),
-            (401, "bad key", "key"),
-            (500, "boom", "transport"),
+            (401, r#"{"detail":"bad key"}"#, "key"),
+            (
+                200,
+                r#"{"daily_usage":100,"daily_limit":100,"can_make_requests":false}"#,
+                "limit",
+            ),
+            (500, r#"{"detail":"hubcap is down"}"#, "detail500"),
+            (
+                403,
+                r#"{"detail":"discord membership required"}"#,
+                "detail403",
+            ),
         ];
         for (status, body, kind) in cases {
             let server = MockServer::start().await;
             Mock::given(method("GET"))
-                .and(path("/api/v1/manifest/440"))
+                .and(path("/api/v1/user/stats"))
                 .and(header("authorization", format!("Bearer {KEY}")))
                 .respond_with(ResponseTemplate::new(*status).set_body_string(*body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/api/v1/manifest/440"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
                 .mount(&server)
                 .await;
             let http = reqwest::Client::new();
@@ -424,37 +565,108 @@ mod tests {
                 .fetch_bundle_at(&format!("{}/api/v1", server.uri()), KEY, APP_ID)
                 .await
                 .err()
-                .expect("error status must fail");
+                .expect("pre-flight failure must abort the fetch");
             match *kind {
-                "source" => assert!(matches!(err, ProviderError::SourceEmpty), "{err:?}"),
                 "key" => assert!(matches!(err, ProviderError::KeyRejected), "{err:?}"),
-                _ => assert!(
-                    matches!(&err, ProviderError::Transport(m) if m.contains("500")),
+                "limit" => assert!(
+                    matches!(&err, ProviderError::Transport(m) if m.contains("Daily limit exceeded! You used 100/100")),
                     "{err:?}"
+                ),
+                "detail500" => assert!(
+                    matches!(&err, ProviderError::Transport(m) if m.contains("hubcap is down") && m.contains("500")),
+                    "{err:?}"
+                ),
+                _ => assert!(
+                    matches!(&err, ProviderError::Transport(m) if m.contains("discord membership required")),
+                    "{err:?} (403 on stats must NOT be KeyRejected: only 401 is)"
                 ),
             }
             server.verify().await;
         }
+    }
 
-        // HTTP 200 HTML page instead of a zip (Hubcap catalog miss
-        // shape in `get_hubcap`) -> SourceEmpty.
+    #[tokio::test]
+    async fn hubcap_fetch_bundle_errors() {
+        // After a good pre-flight the manifest download ignores the
+        // HTTP status (`download_to_tempfile`): the body shape
+        // decides. HTML "page not found" -> SourceEmpty (Python
+        // NOT_FOUND); other HTML, JSON errors and lua-less zips ->
+        // Transport (generic failure).
+        let shaped: &[(u16, Vec<u8>, &str)] = &[
+            (
+                200,
+                b"<html><body>Page Not Found</body></html>".to_vec(),
+                "source",
+            ),
+            (
+                200,
+                b"<!DOCTYPE html><html><title>page-not-found</title></html>".to_vec(),
+                "source",
+            ),
+            (
+                200,
+                b"<html><body>Just a moment... Cloudflare challenge</body></html>".to_vec(),
+                "transport",
+            ),
+            (
+                200,
+                br#"{"detail":"manifest not generated yet"}"#.to_vec(),
+                "transport",
+            ),
+            (
+                404,
+                zip_bytes(&[("441_123456789.manifest", b"lonely")]),
+                "transport",
+            ),
+        ];
+        for (status, body, kind) in shaped {
+            let server = MockServer::start().await;
+            mount_stats_ok(&server).await;
+            Mock::given(method("GET"))
+                .and(path("/api/v1/manifest/440"))
+                .and(header("authorization", format!("Bearer {KEY}")))
+                .respond_with(ResponseTemplate::new(*status).set_body_bytes(body.clone()))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let http = reqwest::Client::new();
+            let client = HubcapClient { http: &http };
+            let err = client
+                .fetch_bundle_at(&format!("{}/api/v1", server.uri()), KEY, APP_ID)
+                .await
+                .err()
+                .expect("non-bundle body must fail");
+            if *kind == "source" {
+                assert!(matches!(err, ProviderError::SourceEmpty), "{err:?}");
+            } else {
+                assert!(
+                    matches!(err, ProviderError::Transport(_)),
+                    "expected Transport, got {err:?}"
+                );
+            }
+            server.verify().await;
+        }
+
+        // A 404 status carrying a valid zip still succeeds: status
+        // is ignored on this download, shape decides.
         let server = MockServer::start().await;
+        mount_stats_ok(&server).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/manifest/440"))
             .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string("<html><body>Page Not Found</body></html>"),
+                ResponseTemplate::new(404)
+                    .set_body_bytes(zip_bytes(&[("440.lua", LUA.as_bytes())])),
             )
+            .expect(1)
             .mount(&server)
             .await;
         let http = reqwest::Client::new();
         let client = HubcapClient { http: &http };
-        let err = client
+        let bundle = client
             .fetch_bundle_at(&format!("{}/api/v1", server.uri()), KEY, APP_ID)
             .await
-            .err()
-            .expect("HTML body must fail");
-        assert!(matches!(err, ProviderError::SourceEmpty), "{err:?}");
+            .expect("zip body shape wins over the 404 status");
+        assert_eq!(bundle.lua, LUA);
         server.verify().await;
     }
 }

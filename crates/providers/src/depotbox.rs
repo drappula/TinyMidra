@@ -97,7 +97,8 @@ impl DepotBoxClient<'_> {
     /// plain-Lua body, mirroring `get_depotbox`: 401 → `KeyRejected`,
     /// 404 → `SourceEmpty`, 403/429/other statuses → `Transport`.
     /// A 200 body whose trimmed text does not start with `--` is not
-    /// a Lua file and reads as `SourceEmpty`. DepotBox bundles carry
+    /// a Lua file and is a generic `Transport` failure (Python
+    /// returns `None`, not `NOT_FOUND`, for that shape). DepotBox bundles carry
     /// no manifest files (Python seeds missing pins from the free
     /// mirrors afterwards — that seeding belongs to the install
     /// layer, not this client).
@@ -150,7 +151,10 @@ impl DepotBoxClient<'_> {
                         "depotbox response for app {app_id} is not lua: {}",
                         body_snippet(&bytes)
                     );
-                    return Err(ProviderError::SourceEmpty);
+                    return Err(ProviderError::Transport(format!(
+                        "depotbox: response doesn't look like a valid .lua file: {}",
+                        body_snippet(&bytes)
+                    )));
                 }
                 Ok(bundle_from_lua_text(lua))
             }
@@ -307,7 +311,8 @@ mod tests {
     async fn depotbox_fetch_bundle_errors() {
         // 401 -> KeyRejected (Python marks the key dead), 404 ->
         // SourceEmpty ("no depot keys"), 403/429/other -> Transport.
-        // A 200 body that is not `--`-prefixed Lua -> SourceEmpty.
+        // A 200 body that is not `--`-prefixed Lua -> Transport
+        // (Python returns None there, not NOT_FOUND).
         let cases: &[(u16, &str, &str)] = &[
             (401, "bad key", "key"),
             (404, "no depot keys", "source"),
@@ -359,7 +364,10 @@ mod tests {
                 .await
                 .err()
                 .expect("non-lua body must fail");
-            assert!(matches!(err, ProviderError::SourceEmpty), "{err:?}");
+            assert!(
+                matches!(err, ProviderError::Transport(_)),
+                "non-lua 200 body is a generic failure, got {err:?}"
+            );
             server.verify().await;
         }
     }

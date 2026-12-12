@@ -138,7 +138,9 @@ impl RyuuClient<'_> {
 
     /// Download `GET /api/download/{app_id}` (default branch/file
     /// type, so no query params — `_ryuu_download`) and unpack the
-    /// zip bundle. 404 → `SourceEmpty`, 401/403 → `KeyRejected`.
+    /// zip bundle. 404 → `SourceEmpty` (Python's `NOT_FOUND`),
+    /// 401 → `KeyRejected` only; 403 and every other non-200 →
+    /// `Transport`, mirroring DepotBox's pattern.
     pub async fn fetch_bundle(&self, key: &str, app_id: &str) -> Result<LuaBundle, ProviderError> {
         self.fetch_bundle_at(RYUU_BASE_URL, key, app_id).await
     }
@@ -182,7 +184,7 @@ impl RyuuClient<'_> {
                     .map_err(|err| ProviderError::Transport(err.to_string()))?;
                 bundle_from_zip_bytes(&bytes)
             }
-            401 | 403 => Err(ProviderError::KeyRejected),
+            401 => Err(ProviderError::KeyRejected),
             404 => Err(ProviderError::SourceEmpty),
             code => {
                 let snippet = response
@@ -236,10 +238,9 @@ fn evaluate_manifest_info(data: &serde_json::Value) -> Availability {
         branch = "public".to_string();
     }
     if !branches.contains_key(&branch) {
-        // Python: `next(iter(branches))` — first key in mapping
-        // order. serde_json without `preserve_order` iterates keys
-        // sorted, which only matters when several branches compete
-        // and the requested one is absent.
+        // Python: `next(iter(branches))` — first key in insertion
+        // order. The providers crate enables serde_json's
+        // `preserve_order` feature, so `Map` iteration matches.
         branch = branches.keys().next().expect("non-empty").clone();
     }
 
@@ -280,7 +281,9 @@ fn evaluate_manifest_info(data: &serde_json::Value) -> Availability {
             continue;
         };
         if let Some(latest) = depots.get(depot_id) {
-            if py_str(latest) != manifest_id {
+            // Python: `if latest is not None and str(latest) != …`
+            // — a JSON null latest reads as absent, never outdated.
+            if !latest.is_null() && py_str(latest) != manifest_id {
                 return Availability::Outdated;
             }
         }
@@ -422,6 +425,13 @@ mod tests {
                 Availability::Current,
             ),
             (200, "garbage", Availability::Unknown),
+            // A null latest reads as absent (Python `latest is not
+            // None`), so the file is current, not outdated.
+            (
+                200,
+                r#"{"branch_manifests":{"public":{"depots":{"441":null},"files":["441_111.manifest"]}}}"#,
+                Availability::Current,
+            ),
             (404, "{}", Availability::Unknown),
         ];
         for (status, body, expected) in cases {
@@ -463,6 +473,26 @@ mod tests {
             Availability::Current
         );
         server.verify().await;
+
+        // The fallback is the first branch in *insertion* order
+        // (Python `next(iter(branches))`), not alphabetical: "zeta"
+        // (inserted first, outdated) must win over "alpha".
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/manifestinfo/440"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"default_branch":"nope","branch_manifests":{"zeta":{"depots":{"441":"222"},"files":["441_111.manifest"]},"alpha":{"depots":{"441":"111"},"files":["441_111.manifest"]}}}"#,
+            ))
+            .mount(&server)
+            .await;
+        let http = reqwest::Client::new();
+        let client = RyuuClient { http: &http };
+        assert_eq!(
+            client.availability_at(&server.uri(), KEY, APP_ID).await,
+            Availability::Outdated,
+            "fallback must pick the insertion-first branch (zeta)"
+        );
+        server.verify().await;
     }
 
     #[tokio::test]
@@ -498,9 +528,15 @@ mod tests {
     #[tokio::test]
     async fn ryuu_fetch_bundle_errors() {
         // 404 is Ryuu's catalog miss (NOT_FOUND in Python) ->
-        // SourceEmpty; 401 -> KeyRejected; 5xx -> Transport; a zip
-        // without any .lua member -> SourceEmpty.
-        let cases: &[(u16, &str)] = &[(404, "source"), (401, "key"), (500, "transport")];
+        // SourceEmpty; 401 -> KeyRejected only; 403 and 5xx ->
+        // Transport; a zip without any .lua member -> Transport
+        // (generic failure, not a catalog miss).
+        let cases: &[(u16, &str)] = &[
+            (404, "source"),
+            (401, "key"),
+            (403, "transport403"),
+            (500, "transport500"),
+        ];
         for (status, kind) in cases {
             let server = MockServer::start().await;
             Mock::given(method("GET"))
@@ -519,6 +555,10 @@ mod tests {
             match *kind {
                 "source" => assert!(matches!(err, ProviderError::SourceEmpty), "{err:?}"),
                 "key" => assert!(matches!(err, ProviderError::KeyRejected), "{err:?}"),
+                "transport403" => assert!(
+                    matches!(&err, ProviderError::Transport(m) if m.contains("403")),
+                    "{err:?} (403 must not be KeyRejected)"
+                ),
                 _ => assert!(
                     matches!(&err, ProviderError::Transport(m) if m.contains("500")),
                     "{err:?}"
@@ -541,7 +581,70 @@ mod tests {
             .await
             .err()
             .expect("lua-less zip must fail");
-        assert!(matches!(err, ProviderError::SourceEmpty), "{err:?}");
+        assert!(
+            matches!(err, ProviderError::Transport(_)),
+            "lua-less zip is a generic failure, got {err:?}"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn ryuu_fetch_bundle_oversize_and_too_many_members_are_transport() {
+        // `identity.py` bounds: a member over the 64 MiB expanded
+        // cap, or more than 4096 members, rejects the whole bundle
+        // as a generic Transport failure.
+        let big = vec![0u8; 64 * 1024 * 1024 + 1];
+        let zip = zip_bytes(&[("440.lua", LUA.as_bytes()), ("441_111.manifest", &big)]);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/download/440"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(zip))
+            .mount(&server)
+            .await;
+        let http = reqwest::Client::new();
+        let client = RyuuClient { http: &http };
+        let err = client
+            .fetch_bundle_at(&server.uri(), KEY, APP_ID)
+            .await
+            .err()
+            .expect("oversize member must reject the bundle");
+        assert!(
+            matches!(&err, ProviderError::Transport(m) if m.contains("too large")),
+            "{err:?}"
+        );
+        server.verify().await;
+
+        let mut buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("440.lua", options).unwrap();
+            writer.write_all(LUA.as_bytes()).unwrap();
+            for i in 0..4096 {
+                writer
+                    .start_file(format!("filler{i}.txt"), options)
+                    .unwrap();
+                writer.write_all(b"x").unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/download/440"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(buf))
+            .mount(&server)
+            .await;
+        let http = reqwest::Client::new();
+        let client = RyuuClient { http: &http };
+        let err = client
+            .fetch_bundle_at(&server.uri(), KEY, APP_ID)
+            .await
+            .err()
+            .expect("4097 members must reject the bundle");
+        assert!(
+            matches!(&err, ProviderError::Transport(m) if m.contains("members")),
+            "{err:?}"
+        );
         server.verify().await;
     }
 }

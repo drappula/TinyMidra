@@ -73,8 +73,12 @@ pub struct LuaBundle {
 }
 
 /// Failure modes shared by every provider client. `SourceEmpty` is
-/// Python's catalog miss (`NOT_FOUND`): the provider simply does not
-/// have the game. `KeyRejected` is a definite 401/403-shaped refusal.
+/// Python's catalog miss (`NOT_FOUND`) and is reserved for exactly
+/// that: 404 statuses (Ryuu, DepotBox) and Hubcap's HTML
+/// page-not-found body shape. Every other unpack/body failure is a
+/// generic `Transport` failure, matching the `NOT_FOUND` vs `None`
+/// split in `sff/lua/choices.py`. `KeyRejected` is a definite
+/// rejected-key refusal on each provider's Python dead-key path.
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
     #[error("source empty")]
@@ -96,6 +100,13 @@ pub enum ProviderError {
 
 /// `MAX_BUNDLE` in `sff/manifest/identity.py`.
 const MAX_BUNDLE_BYTES: usize = 128 * 1024 * 1024;
+/// `MAX_MANIFEST` in `sff/manifest/identity.py`: per-member expanded
+/// size cap applied by `safe_bundle_members` to every member.
+const MAX_MEMBER_BYTES: usize = 64 * 1024 * 1024;
+/// Member-count cap (`0 < len(members) <= 4096`).
+const MAX_MEMBERS: usize = 4096;
+/// Expanded-size cap across all members (`total > 256 MiB` rejects).
+const MAX_EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Digit-string check for app/depot ids (`str.isdigit()` in Python,
 /// restricted to the ASCII digits the providers actually send).
@@ -125,42 +136,94 @@ pub(crate) fn bundle_from_lua_text(lua: String) -> LuaBundle {
     }
 }
 
+/// Read one zip member with a hard byte bound (`take(limit + 1)`
+/// style): at most `limit` bytes are accepted; anything larger —
+/// declared or actual — rejects the bundle.
+fn read_member_bounded(
+    entry: &mut impl std::io::Read,
+    limit: usize,
+) -> Result<Vec<u8>, ProviderError> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    entry
+        .by_ref()
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|err| {
+            ProviderError::Transport(format!("provider bundle member unreadable: {err}"))
+        })?;
+    if data.len() > limit {
+        return Err(ProviderError::Transport(format!(
+            "provider bundle member exceeds {limit}-byte limit"
+        )));
+    }
+    Ok(data)
+}
+
 /// Build a bundle from zip bytes: first `.lua` member wins (later
 /// `.lua` members are ignored, as in `read_lua_from_zip`), every
-/// `.manifest` member is collected by file name. A body with no Lua
-/// member (HTML error pages, JSON errors, lua-less archives) is a
-/// catalog miss shape and yields [`ProviderError::SourceEmpty`].
+/// `.manifest` member is collected by file name. Member reads are
+/// bounded by the `identity.py` caps (member count, per-member and
+/// total expanded sizes, container size); any bound or shape
+/// violation — including a body that is not a zip at all — rejects
+/// the whole bundle as a generic [`ProviderError::Transport`]
+/// failure (Python's `read_lua_from_zip` returning `None`), never
+/// as a catalog miss.
 pub(crate) fn bundle_from_zip_bytes(bytes: &[u8]) -> Result<LuaBundle, ProviderError> {
-    use std::io::{Cursor, Read};
+    use std::collections::HashSet;
+    use std::io::Cursor;
 
-    if bytes.is_empty() || bytes.len() > MAX_BUNDLE_BYTES {
-        tracing::debug!(
-            "provider bundle rejected: {} bytes (limit {MAX_BUNDLE_BYTES})",
+    if bytes.is_empty() {
+        return Err(ProviderError::Transport(
+            "provider bundle is empty".to_string(),
+        ));
+    }
+    if bytes.len() > MAX_BUNDLE_BYTES {
+        return Err(ProviderError::Transport(format!(
+            "provider bundle too large: {} bytes (limit {MAX_BUNDLE_BYTES})",
             bytes.len()
-        );
-        return Err(ProviderError::SourceEmpty);
+        )));
     }
     let mut archive = match zip::ZipArchive::new(Cursor::new(bytes)) {
         Ok(archive) => archive,
         Err(err) => {
-            tracing::debug!(
-                "provider bundle is not a zip ({err}): {}",
+            tracing::debug!("provider bundle is not a zip ({err})");
+            return Err(ProviderError::Transport(format!(
+                "provider bundle is not a zip: {}",
                 body_snippet(&bytes[..bytes.len().min(200)])
-            );
-            return Err(ProviderError::SourceEmpty);
+            )));
         }
     };
+    if archive.is_empty() || archive.len() > MAX_MEMBERS {
+        return Err(ProviderError::Transport(format!(
+            "provider bundle has {} members (limit {MAX_MEMBERS})",
+            archive.len()
+        )));
+    }
 
     let mut lua: Option<String> = None;
     let mut manifests: Vec<ManifestFile> = Vec::new();
+    let mut manifest_basenames: HashSet<String> = HashSet::new();
+    let mut total_expanded: u64 = 0;
     for index in 0..archive.len() {
-        let mut entry = match archive.by_index(index) {
-            Ok(entry) => entry,
-            Err(err) => {
-                tracing::debug!("provider bundle member {index} unreadable: {err}");
-                continue;
-            }
-        };
+        let mut entry = archive.by_index(index).map_err(|err| {
+            ProviderError::Transport(format!("provider bundle member {index} unreadable: {err}"))
+        })?;
+        // `safe_bundle_members` bounds, checked up front on the
+        // declared sizes and re-enforced while reading below.
+        if entry.size() > MAX_MEMBER_BYTES as u64 {
+            return Err(ProviderError::Transport(format!(
+                "provider bundle member {:?} too large: {} bytes (limit {MAX_MEMBER_BYTES})",
+                entry.name(),
+                entry.size()
+            )));
+        }
+        total_expanded = total_expanded.saturating_add(entry.size());
+        if total_expanded > MAX_EXPANDED_BYTES {
+            return Err(ProviderError::Transport(format!(
+                "provider bundle expanded size exceeds {MAX_EXPANDED_BYTES}-byte limit"
+            )));
+        }
         if entry.is_dir() {
             continue;
         }
@@ -170,37 +233,54 @@ pub(crate) fn bundle_from_zip_bytes(bytes: &[u8]) -> Result<LuaBundle, ProviderE
             if lua.is_some() {
                 continue;
             }
-            let mut data = Vec::new();
-            if entry.read_to_end(&mut data).is_err() {
-                continue;
+            if entry.enclosed_name().is_none() {
+                return Err(ProviderError::Transport(format!(
+                    "provider bundle lua member {name:?} has unsafe path"
+                )));
             }
+            let data = read_member_bounded(&mut entry, MAX_MEMBER_BYTES)?;
             // Python returns the Lua bytes untouched (`decode=False`);
             // `LuaBundle.lua` is text, so undecodable bytes degrade
             // lossily instead of failing the whole bundle.
             lua = Some(String::from_utf8_lossy(&data).into_owned());
         } else if lower.ends_with(".manifest") {
             let Some(rel) = entry.enclosed_name() else {
-                tracing::debug!("provider bundle manifest {name:?} has unsafe path, skipped");
-                continue;
+                return Err(ProviderError::Transport(format!(
+                    "provider bundle manifest {name:?} has unsafe path"
+                )));
             };
             let Some(file_name) = rel.file_name() else {
-                continue;
+                return Err(ProviderError::Transport(format!(
+                    "provider bundle manifest {name:?} has no file name"
+                )));
             };
-            let mut data = Vec::new();
-            if entry.read_to_end(&mut data).is_err() {
-                continue;
+            let file_name = file_name.to_string_lossy().into_owned();
+            if !manifest_basenames.insert(file_name.to_lowercase()) {
+                return Err(ProviderError::Transport(format!(
+                    "provider bundle has duplicate manifest member {file_name:?}"
+                )));
             }
+            let data = read_member_bounded(&mut entry, MAX_MEMBER_BYTES)?;
             manifests.push(ManifestFile {
-                name: file_name.to_string_lossy().into_owned(),
+                name: file_name,
                 bytes: data,
             });
         }
     }
 
-    let lua = lua.filter(|text| !text.is_empty()).ok_or_else(|| {
-        tracing::debug!("provider bundle carries no lua member");
-        ProviderError::SourceEmpty
-    })?;
+    let lua = match lua {
+        Some(text) if !text.is_empty() => text,
+        Some(_) => {
+            return Err(ProviderError::Transport(
+                "provider bundle lua member is empty".to_string(),
+            ));
+        }
+        None => {
+            return Err(ProviderError::Transport(
+                "provider bundle carries no lua member".to_string(),
+            ));
+        }
+    };
     let depot_keys = parse_depot_keys(&lua);
     Ok(LuaBundle {
         lua,
