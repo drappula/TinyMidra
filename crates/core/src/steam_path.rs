@@ -192,9 +192,7 @@ mod tests {
     // credential manager, mirroring the settings/secrets tests.
     fn force_mock_keyring() {
         MOCK_KEYRING.call_once(|| {
-            keyring::set_default_credential_builder(
-                keyring::mock::default_credential_builder(),
-            );
+            keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
         });
     }
 
@@ -275,11 +273,7 @@ mod tests {
             vdf_path(root.path()),
             vdf_path(lib2.path())
         );
-        std::fs::write(
-            root.path().join("config").join("libraryfolders.vdf"),
-            vdf,
-        )
-        .unwrap();
+        std::fs::write(root.path().join("config").join("libraryfolders.vdf"), vdf).unwrap();
         assert_eq!(
             libraries(root.path()),
             vec![root.path().to_path_buf(), lib2.path().to_path_buf()]

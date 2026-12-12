@@ -351,12 +351,7 @@ async fn wait_ready(
         }
         if Instant::now() >= deadline {
             tracing::info!("fixes: gave up waiting on {app_id}");
-            return Err(fail(
-                events,
-                timeout_message.to_string(),
-                FixError::Timeout,
-            )
-            .await);
+            return Err(fail(events, timeout_message.to_string(), FixError::Timeout).await);
         }
         emit(
             events,
@@ -470,8 +465,8 @@ fn publish_manifest_members(data: &[u8], dirs: &[PathBuf]) {
             continue;
         }
         for dir in dirs {
-            let result = fs::create_dir_all(dir)
-                .and_then(|()| fs::write(dir.join(&file_name), &bytes));
+            let result =
+                fs::create_dir_all(dir).and_then(|()| fs::write(dir.join(&file_name), &bytes));
             if let Err(err) = result {
                 tracing::debug!(
                     "fixes: could not publish manifest {}: {err}",
@@ -517,9 +512,7 @@ fn find_downloaded(name: &str, dir: &Path) -> Option<PathBuf> {
         .filter(|path| path.is_file() && not_partial(path))
         .collect();
     for item in &entries {
-        let found = item
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase());
+        let found = item.file_name().map(|n| n.to_string_lossy().to_lowercase());
         if found.as_deref() == Some(wanted.as_str()) {
             return Some(item.clone());
         }
@@ -792,7 +785,14 @@ pub async fn apply_fix(
     if !ready {
         emit(&events, FixStage::DownloadRequired { reason }).await;
     }
-    wait_ready(ctx, app_id, &cancel, &events, "Steam never finished the download").await?;
+    wait_ready(
+        ctx,
+        app_id,
+        &cancel,
+        &events,
+        "Steam never finished the download",
+    )
+    .await?;
     if cancel.is_cancelled() {
         return Err(cancelled(&events).await);
     }
@@ -1008,9 +1008,12 @@ pub async fn apply_fix(
             emit(&events, FixStage::Done).await;
             Ok(())
         }
-        Err(message) => {
-            Err(fail(&events, format!("Fix failed: {message}"), FixError::Failed(message)).await)
-        }
+        Err(message) => Err(fail(
+            &events,
+            format!("Fix failed: {message}"),
+            FixError::Failed(message),
+        )
+        .await),
     }
 }
 
@@ -1026,8 +1029,8 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     const READY_FLAGS: u64 = 4;
@@ -1055,11 +1058,7 @@ mod tests {
         let text = format!(
             "\"AppState\"\n{{\n\t\"appid\"\t\t\"400\"\n\t\"name\"\t\t\"Test Game\"\n\t\"installdir\"\t\t\"Game400\"\n\t\"StateFlags\"\t\t\"{flags}\"\n\t\"BytesDownloaded\"\t\t\"{downloaded}\"\n\t\"BytesToDownload\"\t\t\"{total}\"\n}}\n"
         );
-        fs::write(
-            root.join("steamapps").join("appmanifest_400.acf"),
-            text,
-        )
-        .unwrap();
+        fs::write(root.join("steamapps").join("appmanifest_400.acf"), text).unwrap();
     }
 
     fn write_game_lua(root: &Path) {
@@ -1144,18 +1143,14 @@ mod tests {
                                     Ok(0) => break,
                                     Ok(n) => {
                                         request.extend_from_slice(&chunk[..n]);
-                                        if request
-                                            .windows(4)
-                                            .any(|w| w == b"\r\n\r\n")
-                                        {
+                                        if request.windows(4).any(|w| w == b"\r\n\r\n") {
                                             break;
                                         }
                                     }
                                     Err(_) => break,
                                 }
                             }
-                            let request_text =
-                                String::from_utf8_lossy(&request).into_owned();
+                            let request_text = String::from_utf8_lossy(&request).into_owned();
                             let path = request_text
                                 .split_whitespace()
                                 .nth(1)
@@ -1220,8 +1215,7 @@ mod tests {
     }
 
     fn lua_has_active_pin(steam: &Path) -> bool {
-        let text =
-            fs::read_to_string(steam.join("config/stplug-in/400.lua")).unwrap_or_default();
+        let text = fs::read_to_string(steam.join("config/stplug-in/400.lua")).unwrap_or_default();
         text.lines().any(|line| {
             let trimmed = line.trim_start();
             trimmed.starts_with("setManifestid(4001")
@@ -1265,14 +1259,12 @@ mod tests {
 
         assert!(result.is_ok(), "apply_fix failed: {result:?}");
         let start = stage_index(&stages, &FixStage::Start).expect("Start stage");
-        let manifests =
-            stage_index(&stages, &FixStage::Manifests).expect("Manifests stage");
+        let manifests = stage_index(&stages, &FixStage::Manifests).expect("Manifests stage");
         let downloading = stages
             .iter()
             .position(|stage| matches!(stage, FixStage::Downloading { .. }))
             .expect("Downloading stage");
-        let extracting =
-            stage_index(&stages, &FixStage::Extracting).expect("Extracting stage");
+        let extracting = stage_index(&stages, &FixStage::Extracting).expect("Extracting stage");
         let done = stage_index(&stages, &FixStage::Done).expect("Done stage");
         assert!(start < manifests);
         assert!(manifests < downloading);
@@ -1512,14 +1504,7 @@ mod tests {
         let (events_tx, events_rx) = tokio::sync::mpsc::channel(256);
         let spawned_ctx = Arc::clone(&ctx);
         let handle = tokio::spawn(async move {
-            apply_fix(
-                &spawned_ctx,
-                "400",
-                spawned_cancel,
-                supply_rx,
-                events_tx,
-            )
-            .await
+            apply_fix(&spawned_ctx, "400", spawned_cancel, supply_rx, events_tx).await
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
         cancel.cancel();

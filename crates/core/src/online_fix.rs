@@ -106,11 +106,9 @@ impl fmt::Display for OnlineFixError {
             Self::Parse { path, source } => {
                 write!(f, "could not parse {}: {source}", path.display())
             }
-            Self::InvalidStructure { path, segment } => write!(
-                f,
-                "{}: {segment} is not a table",
-                path.display()
-            ),
+            Self::InvalidStructure { path, segment } => {
+                write!(f, "{}: {segment} is not a table", path.display())
+            }
             Self::Write { path, source } => {
                 write!(f, "could not write {}: {source}", path.display())
             }
@@ -216,11 +214,7 @@ fn write_atomic(path: &Path, contents: &str) -> Result<(), OnlineFixError> {
 /// The caller must have closed Steam first: Steam keeps
 /// `localconfig.vdf` in memory and overwrites external edits on exit
 /// (Python refuses outright; this module leaves that to the caller).
-pub fn set_enabled(
-    steam_path: &Path,
-    app_id: &str,
-    enabled: bool,
-) -> Result<(), OnlineFixError> {
+pub fn set_enabled(steam_path: &Path, app_id: &str, enabled: bool) -> Result<(), OnlineFixError> {
     let Some(cfg) = library::find_localconfig(steam_path) else {
         return Err(OnlineFixError::LocalConfigNotFound {
             steam_path: steam_path.to_path_buf(),
@@ -338,10 +332,7 @@ mod tests {
     #[test]
     fn toggle_adds_and_removes_onlinefix_token() {
         let (_dir, root) = make_root();
-        write_loginusers(
-            &root,
-            &[(OLDER_ID64, "0", "100"), (NEWER_ID64, "0", "200")],
-        );
+        write_loginusers(&root, &[(OLDER_ID64, "0", "100"), (NEWER_ID64, "0", "200")]);
         let cfg = write_localconfig(
             &root,
             "2222",
@@ -360,10 +351,7 @@ mod tests {
         );
         // Siblings (other keys in the block, other apps) are untouched.
         assert_eq!(app_key(&cfg, "400", "CustomKey").as_deref(), Some("keepme"));
-        assert_eq!(
-            launch_options(&cfg, "402").as_deref(),
-            Some("-windowed")
-        );
+        assert_eq!(launch_options(&cfg, "402").as_deref(), Some("-windowed"));
 
         // Enabling again is a no-op, not a duplicate token.
         set_enabled(&root, "400", true).unwrap();
@@ -411,39 +399,24 @@ mod tests {
         );
 
         set_enabled(&root, "401", true).unwrap();
-        assert_eq!(
-            launch_options(&cfg, "401").as_deref(),
-            Some("-onlinefix")
-        );
+        assert_eq!(launch_options(&cfg, "401").as_deref(), Some("-onlinefix"));
         assert_eq!(app_key(&cfg, "401", "LastPlayed").as_deref(), Some("123"));
 
         // An app with no block at all gets one created; 401 is untouched.
         set_enabled(&root, "403", true).unwrap();
-        assert_eq!(
-            launch_options(&cfg, "403").as_deref(),
-            Some("-onlinefix")
-        );
-        assert_eq!(
-            launch_options(&cfg, "401").as_deref(),
-            Some("-onlinefix")
-        );
+        assert_eq!(launch_options(&cfg, "403").as_deref(), Some("-onlinefix"));
+        assert_eq!(launch_options(&cfg, "401").as_deref(), Some("-onlinefix"));
 
         // Missing intermediate levels are created too (Python create=True).
         fs::write(&cfg, "\"UserLocalConfigStore\"\n{\n}\n").unwrap();
         set_enabled(&root, "404", true).unwrap();
-        assert_eq!(
-            launch_options(&cfg, "404").as_deref(),
-            Some("-onlinefix")
-        );
+        assert_eq!(launch_options(&cfg, "404").as_deref(), Some("-onlinefix"));
     }
 
     #[test]
     fn active_user_is_newest_loginusers_entry() {
         let (_dir, root) = make_root();
-        write_loginusers(
-            &root,
-            &[(OLDER_ID64, "0", "100"), (NEWER_ID64, "0", "200")],
-        );
+        write_loginusers(&root, &[(OLDER_ID64, "0", "100"), (NEWER_ID64, "0", "200")]);
         // Low 32 bits of the newest entry's SteamID64.
         assert_eq!(active_steam_id3(&root).as_deref(), Some("2222"));
 
@@ -474,10 +447,7 @@ mod tests {
         );
 
         // MostRecent=1 beats a newer Timestamp (Python breaks on the flag).
-        write_loginusers(
-            &root,
-            &[(OLDER_ID64, "1", "100"), (NEWER_ID64, "0", "200")],
-        );
+        write_loginusers(&root, &[(OLDER_ID64, "1", "100"), (NEWER_ID64, "0", "200")]);
         assert_eq!(active_steam_id3(&root).as_deref(), Some("1111"));
 
         // No loginusers.vdf at all -> no active user.

@@ -95,7 +95,11 @@ impl fmt::Display for RemoveError {
                 write!(f, "no install folder is recorded for this game")
             }
             Self::FolderRemovalFailed { path, source } => {
-                write!(f, "could not delete game folder {}: {source}", path.display())
+                write!(
+                    f,
+                    "could not delete game folder {}: {source}",
+                    path.display()
+                )
             }
         }
     }
@@ -290,24 +294,19 @@ fn purge_manifests(steam_path: &Path, app_id: &str, depot_ids: &[String]) {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(err) => {
-                tracing::debug!(
-                    "delete_game: could not list {}: {err}",
-                    dir.display()
-                );
+                tracing::debug!("delete_game: could not list {}: {err}", dir.display());
                 continue;
             }
         };
         let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         paths.sort();
         for path in paths {
-            let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_lowercase())
-            else {
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
                 continue;
             };
             let hit = depots.iter().any(|depot| {
                 name == format!("{depot}.manifest")
-                    || (name.starts_with(&format!("{depot}_"))
-                        && name.ends_with(".manifest"))
+                    || (name.starts_with(&format!("{depot}_")) && name.ends_with(".manifest"))
             });
             if hit && path.is_file() {
                 match std::fs::remove_file(&path) {
@@ -391,10 +390,7 @@ pub fn delete_game(
             remove_saved_lua(&app_id);
             remove_acf(steam_path, &app_id);
 
-            if mode == RemoveMode::Full
-                && !game_path.as_os_str().is_empty()
-                && game_path.is_dir()
-            {
+            if mode == RemoveMode::Full && !game_path.as_os_str().is_empty() && game_path.is_dir() {
                 if let Err(err) = std::fs::remove_dir_all(game_path) {
                     tracing::debug!(
                         "delete_game: folder removal failed for {}: {err}",

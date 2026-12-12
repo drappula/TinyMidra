@@ -30,10 +30,10 @@
 //! are skipped without any HTTP, as is a manually disabled Hubcap
 //! (`hubcap_disabled`, Python's `_hubcap_unavailable`).
 
-use crate::{KeyVerdict, ProviderKind};
 use crate::depotbox::{DEPOTBOX_BASE_URL, DepotBoxClient};
 use crate::hubcap::{HUBCAP_BASE_URL, HubcapClient};
 use crate::ryuu::{RYUU_BASE_URL, RyuuClient};
+use crate::{KeyVerdict, ProviderKind};
 use neomidra_core::settings::{Settings, keys};
 
 /// One definite probe result: `dead` is true exactly when this probe

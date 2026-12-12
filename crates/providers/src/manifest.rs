@@ -50,8 +50,8 @@
 use aes::Aes256;
 use base64::Engine;
 use cipher::block_padding::Pkcs7;
-use cipher::generic_array::typenum::{U16, U32};
 use cipher::generic_array::GenericArray;
+use cipher::generic_array::typenum::{U16, U32};
 use cipher::{BlockDecryptMut, KeyInit, KeyIvInit};
 use prost::Message;
 use std::borrow::Cow;
@@ -182,10 +182,7 @@ struct ParsedManifest {
 /// returning its embedded identity. Filename decryption is
 /// strict: with `filenames_encrypted` set, a wrong depot key is
 /// an error, not a silent pass-through (see module docs).
-pub fn decrypt_manifest(
-    bytes: &[u8],
-    depot_key: &[u8; 32],
-) -> Result<ManifestInfo, ManifestError> {
+pub fn decrypt_manifest(bytes: &[u8], depot_key: &[u8; 32]) -> Result<ManifestInfo, ManifestError> {
     let mut parsed = parse_manifest(bytes)?;
     decrypt_mappings(&mut parsed.payload, &parsed.metadata, depot_key)?;
     Ok(ManifestInfo {
@@ -221,27 +218,12 @@ pub fn decrypt_manifest_bytes(
 fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest, ManifestError> {
     let data = unwrap_zip_entry0(bytes)?;
     let mut pos = 0usize;
-    let payload_bytes = read_section(
-        &data,
-        &mut pos,
-        PROTOBUF_PAYLOAD_MAGIC,
-        "payload",
-    )?;
-    let metadata_bytes = read_section(
-        &data,
-        &mut pos,
-        PROTOBUF_METADATA_MAGIC,
-        "metadata",
-    )?;
+    let payload_bytes = read_section(&data, &mut pos, PROTOBUF_PAYLOAD_MAGIC, "payload")?;
+    let metadata_bytes = read_section(&data, &mut pos, PROTOBUF_METADATA_MAGIC, "metadata")?;
     // Read and magic-check the signature section (contents are
     // discarded, as in the decrypt paths; only `view_manifest`
     // prints it).
-    let _signature = read_section(
-        &data,
-        &mut pos,
-        PROTOBUF_SIGNATURE_MAGIC,
-        "signature",
-    )?;
+    let _signature = read_section(&data, &mut pos, PROTOBUF_SIGNATURE_MAGIC, "signature")?;
     if data.len() - pos < 4 {
         return Err(ManifestError::TruncatedSection { section: "end" });
     }
@@ -373,9 +355,7 @@ fn decrypt_filename(encoded: &str, depot_key: &[u8; 32]) -> Result<String, Manif
         .collect();
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(&cleaned)
-        .map_err(|err| {
-            ManifestError::FilenameDecrypt(format!("base64 decode failed: {err}"))
-        })?;
+        .map_err(|err| ManifestError::FilenameDecrypt(format!("base64 decode failed: {err}")))?;
     if decoded.len() < 32 || decoded.len() % 16 != 0 {
         return Err(ManifestError::FilenameDecrypt(format!(
             "ciphertext too short or not block-aligned: {} bytes",
@@ -390,7 +370,10 @@ fn decrypt_filename(encoded: &str, depot_key: &[u8; 32]) -> Result<String, Manif
         .map_err(|err| {
             ManifestError::FilenameDecrypt(format!("AES-CBC decrypt/unpad failed: {err}"))
         })?;
-    let end = plain.iter().rposition(|byte| *byte != 0).map_or(0, |i| i + 1);
+    let end = plain
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |i| i + 1);
     String::from_utf8(plain[..end].to_vec()).map_err(|err| {
         ManifestError::FilenameDecrypt(format!("decrypted filename is not UTF-8: {err}"))
     })
@@ -415,12 +398,9 @@ mod tests {
     /// under that IV, and the blob is base64'd (`decrypt_filename`).
     fn encrypt_filename(plain: &str, key: &[u8; 32]) -> String {
         let iv = [0xA5u8; 16];
-        let key_arr = GenericArray::<u8, cipher::generic_array::typenum::U32>::clone_from_slice(
-            key,
-        );
-        let iv_arr = GenericArray::<u8, cipher::generic_array::typenum::U16>::clone_from_slice(
-            &iv,
-        );
+        let key_arr =
+            GenericArray::<u8, cipher::generic_array::typenum::U32>::clone_from_slice(key);
+        let iv_arr = GenericArray::<u8, cipher::generic_array::typenum::U16>::clone_from_slice(&iv);
         let ciphertext = cbc::Encryptor::<Aes256>::new(&key_arr, &iv_arr)
             .encrypt_padded_vec_mut::<cipher::block_padding::Pkcs7>(plain.as_bytes());
         let mut enc_iv = iv_arr;
@@ -511,8 +491,8 @@ mod tests {
 
     #[test]
     fn decrypt_minimal_manifest_fixture() {
-        let info = decrypt_manifest(&build_manifest(&KEY, true), &KEY)
-            .expect("fixture manifest decrypts");
+        let info =
+            decrypt_manifest(&build_manifest(&KEY, true), &KEY).expect("fixture manifest decrypts");
         assert_eq!(info.depot_id, "400");
         assert_eq!(info.manifest_gid, GID.to_string());
         assert_eq!(info.size_on_disk, 123_456);
@@ -530,10 +510,7 @@ mod tests {
 
     #[test]
     fn decrypt_zip_wrapped_fixture() {
-        let zipped = zip_wrap(
-            &format!("400_{GID}.manifest"),
-            &build_manifest(&KEY, true),
-        );
+        let zipped = zip_wrap(&format!("400_{GID}.manifest"), &build_manifest(&KEY, true));
         let info = decrypt_manifest(&zipped, &KEY).expect("zip-wrapped manifest decrypts");
         assert_eq!(info.depot_id, "400");
         assert_eq!(info.manifest_gid, GID.to_string());
@@ -576,9 +553,8 @@ mod tests {
 
         // Walk the output sections the way crypto.py writes them:
         // payload, metadata, signature (empty), bare end magic.
-        let read_u32 = |slice: &[u8], pos: usize| {
-            u32::from_le_bytes(slice[pos..pos + 4].try_into().unwrap())
-        };
+        let read_u32 =
+            |slice: &[u8], pos: usize| u32::from_le_bytes(slice[pos..pos + 4].try_into().unwrap());
         let mut pos = 0usize;
         assert_eq!(read_u32(&out, pos), 0x71F6_17D0);
         let payload_len = read_u32(&out, pos + 4) as usize;

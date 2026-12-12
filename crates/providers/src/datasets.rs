@@ -373,9 +373,7 @@ impl Metadata {
                     };
                     let name = match value {
                         Value::String(_) => value.clone(),
-                        Value::Object(_) => {
-                            value.get("name").cloned().unwrap_or(Value::Null)
-                        }
+                        Value::Object(_) => value.get("name").cloned().unwrap_or(Value::Null),
                         _ => continue,
                     };
                     self.insert_name(id, &name);

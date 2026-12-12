@@ -49,7 +49,7 @@ use crate::storage::vdf::{self, VdfValue};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-pub use crate::storage::acf::{status_for, Reason};
+pub use crate::storage::acf::{Reason, status_for};
 
 /// Installed/managed state for one app id. `path` is the game's
 /// install folder (`<root>/steamapps/common/<installdir>`) when its
@@ -321,8 +321,7 @@ fn managed_lua_names_in_roots(roots: &[PathBuf]) -> HashMap<String, Option<Strin
             if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
                 // Numeric stems count even when unreadable; the file
                 // is read only to look for a comment name.
-                let name = read_lua_text(&path)
-                    .and_then(|text| lua_comment_name(&text, &stem));
+                let name = read_lua_text(&path).and_then(|text| lua_comment_name(&text, &stem));
                 remember_managed(&mut managed, stem, name);
                 continue;
             }
@@ -376,9 +375,11 @@ fn managed_lua_names(steam_paths: &[PathBuf]) -> HashMap<String, Option<String>>
 // ── Depotcache manifests ─────────────────────────────────────────
 
 fn has_depotcache_manifest(steam_paths: &[PathBuf], app_id: &str) -> bool {
-    steam_paths
-        .iter()
-        .any(|root| root.join("depotcache").join(format!("{app_id}.manifest")).is_file())
+    steam_paths.iter().any(|root| {
+        root.join("depotcache")
+            .join(format!("{app_id}.manifest"))
+            .is_file()
+    })
 }
 
 /// App ids named by exact `<id>.manifest` files in any depotcache.
@@ -422,12 +423,10 @@ fn acf_map(steam_paths: &[PathBuf]) -> HashMap<String, AcfInfo> {
         let Ok(entries) = std::fs::read_dir(root.join("steamapps")) else {
             continue;
         };
-        let mut paths: Vec<PathBuf> =
-            entries.flatten().map(|e| e.path()).collect();
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         paths.sort();
         for path in paths {
-            let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned())
-            else {
+            let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
             let Some(app_id) = app_id_from_manifest_name(&file_name) else {
@@ -549,7 +548,10 @@ pub(crate) fn online_fix_apps(steam_path: &Path) -> HashSet<String> {
     };
     for (app_id, block) in apps {
         if let Some(options) = block.get("LaunchOptions").and_then(VdfValue::as_str) {
-            if options.split_whitespace().any(|token| token == "-onlinefix") {
+            if options
+                .split_whitespace()
+                .any(|token| token == "-onlinefix")
+            {
                 enabled.insert(app_id.clone());
             }
         }
@@ -583,8 +585,8 @@ pub fn installed_games_for(
             continue;
         }
         let installed = acf.as_ref().map(is_installed).unwrap_or(false);
-        let managed = lua_managed.contains_key(app_id)
-            || has_depotcache_manifest(steam_paths, app_id);
+        let managed =
+            lua_managed.contains_key(app_id) || has_depotcache_manifest(steam_paths, app_id);
         let path = acf
             .as_ref()
             .and_then(AcfInfo::install_path)
@@ -625,9 +627,7 @@ pub fn list_games(steam_paths: &[PathBuf]) -> Vec<LibraryGame> {
         // Python placement: the ACF branch checks tool-ness against
         // the ACF name; the managed tail checks the id alone.
         let is_tool = match acf {
-            Some(acf) => {
-                is_steam_tool_entry(&app_id, acf.name.as_deref().unwrap_or(""))
-            }
+            Some(acf) => is_steam_tool_entry(&app_id, acf.name.as_deref().unwrap_or("")),
             None => is_steam_tool_entry(&app_id, ""),
         };
         if is_tool {
@@ -645,9 +645,7 @@ pub fn list_games(steam_paths: &[PathBuf]) -> Vec<LibraryGame> {
         let (ready, reason) = acf::readiness(acf);
         let online_fix = online_fix.contains(&app_id);
         games.push(LibraryGame {
-            path: acf
-                .and_then(AcfInfo::install_path)
-                .unwrap_or_default(),
+            path: acf.and_then(AcfInfo::install_path).unwrap_or_default(),
             app_id,
             name,
             installed,
@@ -668,7 +666,7 @@ pub fn list_games(steam_paths: &[PathBuf]) -> Vec<LibraryGame> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::acf::{status_for, Reason};
+    use crate::storage::acf::{Reason, status_for};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -714,11 +712,7 @@ mod tests {
         let text = format!(
             "\"UserLocalConfigStore\"\n{{\n\t\"Software\"\n\t{{\n\t\t\"Valve\"\n\t\t{{\n\t\t\t\"Steam\"\n\t\t\t{{\n\t\t\t\t\"apps\"\n\t\t\t\t{{\n\t\t\t\t\t\"{app_id}\"\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"{options}\"\n\t\t\t\t\t}}\n\t\t\t\t}}\n\t\t\t}}\n\t\t}}\n\t}}\n}}\n"
         );
-        fs::write(
-            root.join("userdata/1234/config/localconfig.vdf"),
-            text,
-        )
-        .unwrap();
+        fs::write(root.join("userdata/1234/config/localconfig.vdf"), text).unwrap();
     }
 
     #[test]
@@ -727,13 +721,18 @@ mod tests {
         let paths = vec![root.clone()];
 
         // No ACF at all -> not downloaded.
-        assert_eq!(
-            status_for(&paths, "400"),
-            (false, Reason::NotDownloaded)
-        );
+        assert_eq!(status_for(&paths, "400"), (false, Reason::NotDownloaded));
 
         // StateFlags 4 (fully installed), bytes complete -> ready.
-        write_acf(&root, "400", Some("Test Game"), Some("Game400"), 4, 100, 100);
+        write_acf(
+            &root,
+            "400",
+            Some("Test Game"),
+            Some("Game400"),
+            4,
+            100,
+            100,
+        );
         assert_eq!(status_for(&paths, "400"), (true, Reason::Ready));
 
         // StateDownloading (1048576) is part of Python's busy mask:
@@ -760,17 +759,19 @@ mod tests {
             50,
             100,
         );
-        assert_eq!(
-            status_for(&paths, "400"),
-            (false, Reason::UpdateRequired)
-        );
+        assert_eq!(status_for(&paths, "400"), (false, Reason::UpdateRequired));
 
         // Uninstalled beats update-required.
-        write_acf(&root, "400", Some("Test Game"), Some("Game400"), 1 | 2, 0, 0);
-        assert_eq!(
-            status_for(&paths, "400"),
-            (false, Reason::NotDownloaded)
+        write_acf(
+            &root,
+            "400",
+            Some("Test Game"),
+            Some("Game400"),
+            1 | 2,
+            0,
+            0,
         );
+        assert_eq!(status_for(&paths, "400"), (false, Reason::NotDownloaded));
 
         // Another busy bit (StateValidating 131072) -> busy.
         write_acf(
@@ -794,24 +795,23 @@ mod tests {
             100,
             100,
         );
-        assert_eq!(
-            status_for(&paths, "400"),
-            (false, Reason::Incomplete)
-        );
+        assert_eq!(status_for(&paths, "400"), (false, Reason::Incomplete));
 
         // Fully installed flag but bytes still outstanding -> incomplete.
         write_acf(&root, "400", Some("Test Game"), Some("Game400"), 4, 50, 100);
-        assert_eq!(
-            status_for(&paths, "400"),
-            (false, Reason::Incomplete)
-        );
+        assert_eq!(status_for(&paths, "400"), (false, Reason::Incomplete));
 
         // No fully-installed bit -> incomplete.
-        write_acf(&root, "400", Some("Test Game"), Some("Game400"), 0, 100, 100);
-        assert_eq!(
-            status_for(&paths, "400"),
-            (false, Reason::Incomplete)
+        write_acf(
+            &root,
+            "400",
+            Some("Test Game"),
+            Some("Game400"),
+            0,
+            100,
+            100,
         );
+        assert_eq!(status_for(&paths, "400"), (false, Reason::Incomplete));
 
         // Reason keys are the JS label keys.
         assert_eq!(Reason::NotDownloaded.key(), "not_downloaded");
@@ -834,7 +834,15 @@ mod tests {
         let paths = vec![root.clone()];
 
         // 400: ACF with existing installdir + stplug-in Lua.
-        write_acf(&root, "400", Some("Test Game"), Some("Game400"), 4, 100, 100);
+        write_acf(
+            &root,
+            "400",
+            Some("Test Game"),
+            Some("Game400"),
+            4,
+            100,
+            100,
+        );
         fs::create_dir_all(root.join("steamapps/common/Game400")).unwrap();
         fs::write(
             root.join("config/stplug-in/400.lua"),
@@ -870,10 +878,7 @@ mod tests {
         let info400 = &map["400"];
         assert!(info400.installed);
         assert!(info400.managed);
-        assert_eq!(
-            info400.path,
-            root.join("steamapps/common/Game400")
-        );
+        assert_eq!(info400.path, root.join("steamapps/common/Game400"));
 
         let info401 = &map["401"];
         assert!(!info401.installed);
@@ -894,7 +899,15 @@ mod tests {
         let (_dir, root) = make_tree();
         let paths = vec![root.clone()];
 
-        write_acf(&root, "400", Some("Test Game"), Some("Game400"), 4, 100, 100);
+        write_acf(
+            &root,
+            "400",
+            Some("Test Game"),
+            Some("Game400"),
+            4,
+            100,
+            100,
+        );
         fs::create_dir_all(root.join("steamapps/common/Game400")).unwrap();
         fs::write(
             root.join("config/stplug-in/400.lua"),
@@ -944,18 +957,27 @@ mod tests {
             10,
         );
         fs::create_dir_all(root.join("steamapps/common/SteamLinuxRuntime")).unwrap();
-        fs::write(root.join("config/stplug-in/1628350.lua"), "addappid(1628350)\n").unwrap();
+        fs::write(
+            root.join("config/stplug-in/1628350.lua"),
+            "addappid(1628350)\n",
+        )
+        .unwrap();
         // 777777 is not a tool appid, but its ACF name matches the
         // tool name regex (`\bProton\b`).
-        write_acf(&root, "777777", Some("Proton 9.0"), Some("Game777777"), 4, 10, 10);
+        write_acf(
+            &root,
+            "777777",
+            Some("Proton 9.0"),
+            Some("Game777777"),
+            4,
+            10,
+            10,
+        );
         fs::create_dir_all(root.join("steamapps/common/Game777777")).unwrap();
 
         assert!(list_games(&paths).is_empty());
 
-        let map = installed_games_for(
-            &paths,
-            &["1628350".to_string(), "777777".to_string()],
-        );
+        let map = installed_games_for(&paths, &["1628350".to_string(), "777777".to_string()]);
         assert!(!map.contains_key("1628350"));
         assert!(!map.contains_key("777777"));
     }
@@ -972,11 +994,7 @@ mod tests {
         // … nested one level down, like Python's */*.lua glob.
         fs::write(saved.join("sub/558.lua"), "addappid(558)\n").unwrap();
         // The letupdate override never counts.
-        fs::write(
-            saved.join("00_letupdate_override.lua"),
-            "addappid(557)\n",
-        )
-        .unwrap();
+        fs::write(saved.join("00_letupdate_override.lua"), "addappid(557)\n").unwrap();
 
         let managed = managed_lua_names_in_roots(&[saved]);
         assert!(managed.contains_key("555"));

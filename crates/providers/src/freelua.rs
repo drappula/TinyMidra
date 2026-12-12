@@ -59,10 +59,19 @@ const SEED_MIRROR_TEMPLATES: [&str; 3] = [
 /// download-time manifest path, not this Lua cascade; freelua's own
 /// pinned-manifest seeding uses `SEED_MIRROR_TEMPLATES` above.
 const FREE_CASCADE: [(&str, &str); 5] = [
-    ("steamcmd appinfo (_steamcmd_appinfo)", STEAMCMD_INFO_TEMPLATE),
-    ("trionine depotkey dump (_TRIONINE_KEYS_URL)", TRIONINE_KEYS_URL),
+    (
+        "steamcmd appinfo (_steamcmd_appinfo)",
+        STEAMCMD_INFO_TEMPLATE,
+    ),
+    (
+        "trionine depotkey dump (_TRIONINE_KEYS_URL)",
+        TRIONINE_KEYS_URL,
+    ),
     ("revobd bundle (get_freelua step 3)", REVOBD_TEMPLATE),
-    ("ManifestHub branch lua (_MH_BRANCH_REPOS[0])", MH_LUA_TEMPLATES[0]),
+    (
+        "ManifestHub branch lua (_MH_BRANCH_REPOS[0])",
+        MH_LUA_TEMPLATES[0],
+    ),
     (
         "ManifestHub3 branch lua (_MH_BRANCH_REPOS[1])",
         MH_LUA_TEMPLATES[1],
@@ -96,10 +105,7 @@ impl Default for FreeluaEndpoints {
             steamcmd_template: FREE_CASCADE[0].1.to_string(),
             trionine_keys_url: FREE_CASCADE[1].1.to_string(),
             revobd_template: FREE_CASCADE[2].1.to_string(),
-            mh_lua_templates: vec![
-                FREE_CASCADE[3].1.to_string(),
-                FREE_CASCADE[4].1.to_string(),
-            ],
+            mh_lua_templates: vec![FREE_CASCADE[3].1.to_string(), FREE_CASCADE[4].1.to_string()],
             seed_mirror_templates: SEED_MIRROR_TEMPLATES
                 .iter()
                 .map(|s| s.to_string())
@@ -148,14 +154,9 @@ pub(crate) async fn fetch_bundle_free_at(
     // is only fetched when steamcmd answered (Python fetches both
     // concurrently regardless; with no info there are no depots to
     // key, so the selection outcome is unchanged).
-    if let Some(info) =
-        fetch_steamcmd_info(http, &endpoints.steamcmd_template, app_id).await
-    {
-        let dump_keys =
-            fetch_trionine_keys(http, &endpoints.trionine_keys_url).await;
-        if let Some((lua, pins)) =
-            build_trionine_lua(&info, &dump_keys, metadata, app_id)
-        {
+    if let Some(info) = fetch_steamcmd_info(http, &endpoints.steamcmd_template, app_id).await {
+        let dump_keys = fetch_trionine_keys(http, &endpoints.trionine_keys_url).await;
+        if let Some((lua, pins)) = build_trionine_lua(&info, &dump_keys, metadata, app_id) {
             let mut bundle = bundle_from_lua_text(lua);
             bundle.manifests = seed_pins(http, endpoints, app_id, &pins).await;
             return Ok(bundle);
@@ -223,7 +224,9 @@ async fn fetch_steamcmd_info(
         return None;
     }
     let apps = data.get("data").and_then(|value| value.as_object())?;
-    apps.get(app_id).and_then(|value| value.as_object()).cloned()
+    apps.get(app_id)
+        .and_then(|value| value.as_object())
+        .cloned()
 }
 
 /// `_trionine_depotkeys` fetch half: HTTP 200 JSON object only;
@@ -231,10 +234,7 @@ async fn fetch_steamcmd_info(
 /// `{str(k): v ... if isinstance(v, str) and v}`). Python caches the
 /// dump on disk for 24 h; this fn takes no cache path, so each call
 /// fetches fresh with the same 10 s timeout.
-async fn fetch_trionine_keys(
-    http: &reqwest::Client,
-    url: &str,
-) -> HashMap<String, String> {
+async fn fetch_trionine_keys(http: &reqwest::Client, url: &str) -> HashMap<String, String> {
     let response = match http.get(url).timeout(TRIONINE_TIMEOUT).send().await {
         Ok(response) => response,
         Err(err) => {
@@ -348,10 +348,7 @@ fn build_trionine_lua(
 
 /// `(depots_info.get(depot) or {}).get("manifests")` → public gid as
 /// text (`str(gid or "")`); non-object shapes read as missing.
-fn public_gid(
-    depots_info: &serde_json::Map<String, serde_json::Value>,
-    depot: &str,
-) -> String {
+fn public_gid(depots_info: &serde_json::Map<String, serde_json::Value>, depot: &str) -> String {
     let manifests = depots_info
         .get(depot)
         .filter(|value| py_bool(value))
@@ -362,7 +359,10 @@ fn public_gid(
     let public = manifests
         .and_then(|object| object.get("public"))
         .filter(|value| value.is_object());
-    match public.and_then(|value| value.as_object()).and_then(|object| object.get("gid")) {
+    match public
+        .and_then(|value| value.as_object())
+        .and_then(|object| object.get("gid"))
+    {
         Some(value) => py_str_or(Some(value)),
         None => String::new(),
     }
@@ -393,11 +393,7 @@ fn split_dlc_list(text: &str) -> Vec<String> {
 /// or a manifest member without the payload magic (Python's
 /// `read_lua_from_zip` rejects the whole bundle on an invalid
 /// manifest member) — falls through to the next source.
-async fn fetch_revobd(
-    http: &reqwest::Client,
-    template: &str,
-    app_id: &str,
-) -> Option<LuaBundle> {
+async fn fetch_revobd(http: &reqwest::Client, template: &str, app_id: &str) -> Option<LuaBundle> {
     let url = expand(template, &[("{app_id}", app_id)]);
     let response = match http.get(&url).timeout(REVOBD_TIMEOUT).send().await {
         Ok(response) => response,
@@ -441,11 +437,7 @@ async fn fetch_revobd(
 
 /// ManifestHub branch Lua step: HTTP 200 text whose left-stripped
 /// form starts with `addappid` (Python's acceptance shape).
-async fn fetch_mh_lua_text(
-    http: &reqwest::Client,
-    template: &str,
-    app_id: &str,
-) -> Option<String> {
+async fn fetch_mh_lua_text(http: &reqwest::Client, template: &str, app_id: &str) -> Option<String> {
     let url = expand(template, &[("{app_id}", app_id)]);
     let response = match http.get(&url).timeout(MH_LUA_TIMEOUT).send().await {
         Ok(response) => response,
@@ -601,10 +593,7 @@ fn parse_setmanifestid_pins(text: &str) -> Vec<(String, String)> {
     pins
 }
 
-fn parse_setmanifestid_pin(
-    bytes: &[u8],
-    i: &mut usize,
-) -> Option<(String, String)> {
+fn parse_setmanifestid_pin(bytes: &[u8], i: &mut usize) -> Option<(String, String)> {
     let skip_ws = |i: &mut usize| {
         while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
             *i += 1;
@@ -626,7 +615,9 @@ fn parse_setmanifestid_pin(
         if *i == start {
             return None;
         }
-        std::str::from_utf8(&bytes[start..*i]).ok().map(|s| s.to_string())
+        std::str::from_utf8(&bytes[start..*i])
+            .ok()
+            .map(|s| s.to_string())
     };
 
     skip_ws(i);
@@ -679,9 +670,7 @@ mod tests {
         }
     }
 
-    fn metadata_with_depot_keys(
-        entries: &[(&str, &str)],
-    ) -> (tempfile::TempDir, Metadata) {
+    fn metadata_with_depot_keys(entries: &[(&str, &str)]) -> (tempfile::TempDir, Metadata) {
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("store_metadata");
         std::fs::create_dir_all(&cache_dir).unwrap();
@@ -728,10 +717,8 @@ mod tests {
         let dump_key = "a".repeat(64);
         let db_key_442 = "b".repeat(64);
         let db_key_441_shadow = "9".repeat(64);
-        let (dir, metadata) = metadata_with_depot_keys(&[
-            ("441", &db_key_441_shadow),
-            ("442", &db_key_442),
-        ]);
+        let (dir, metadata) =
+            metadata_with_depot_keys(&[("441", &db_key_441_shadow), ("442", &db_key_442)]);
 
         let server = MockServer::start().await;
         let info = r#"{"status":"success","data":{"440":{
@@ -751,11 +738,9 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/depotkeys.json"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "441": dump_key
-                })),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "441": dump_key
+            })))
             .expect(1)
             .mount(&server)
             .await;
@@ -862,9 +847,7 @@ mod tests {
 
         assert_eq!(
             bundle.lua,
-            format!(
-                "addappid(440)\naddappid(441,0,\"{db_key}\")\nsetManifestid(441,\"111\")\n"
-            )
+            format!("addappid(440)\naddappid(441,0,\"{db_key}\")\nsetManifestid(441,\"111\")\n")
         );
         assert_eq!(bundle.depot_keys.get("441"), Some(&[0xdd; 32]));
         assert_eq!(bundle.manifests.len(), 1);
@@ -877,9 +860,8 @@ mod tests {
     #[tokio::test]
     async fn free_cascade_falls_through_in_python_order() {
         let key = "c".repeat(64);
-        let mh_lua = format!(
-            "addappid(440)\naddappid(441,0,\"{key}\")\nsetManifestid(441,\"999\")\n"
-        );
+        let mh_lua =
+            format!("addappid(440)\naddappid(441,0,\"{key}\")\nsetManifestid(441,\"999\")\n");
 
         let server = MockServer::start().await;
         Mock::given(method("GET"))

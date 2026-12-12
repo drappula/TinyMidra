@@ -110,12 +110,9 @@ pub(crate) struct AcfInfo {
 impl AcfInfo {
     /// `<root>/steamapps/common/<installdir>` when the ACF names one.
     pub fn install_path(&self) -> Option<PathBuf> {
-        self.installdir.as_ref().map(|dir| {
-            self.library_root
-                .join("steamapps")
-                .join("common")
-                .join(dir)
-        })
+        self.installdir
+            .as_ref()
+            .map(|dir| self.library_root.join("steamapps").join("common").join(dir))
     }
 }
 
@@ -162,12 +159,8 @@ pub(crate) fn read_acf(path: &Path, library_root: &Path) -> Option<AcfInfo> {
         name: field("name"),
         installdir: field("installdir"),
         state_flags: as_int(app_state.and_then(|state| state.get("StateFlags"))),
-        bytes_downloaded: as_int(
-            app_state.and_then(|state| state.get("BytesDownloaded")),
-        ),
-        bytes_total: as_int(
-            app_state.and_then(|state| state.get("BytesToDownload")),
-        ),
+        bytes_downloaded: as_int(app_state.and_then(|state| state.get("BytesDownloaded"))),
+        bytes_total: as_int(app_state.and_then(|state| state.get("BytesToDownload"))),
         has_app_state,
     })
 }

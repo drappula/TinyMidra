@@ -242,9 +242,7 @@ impl Settings {
             }
             None => {
                 // Never fall back to storing a secret as plaintext.
-                tracing::warn!(
-                    "Cannot store secret setting {key}: secret store unavailable"
-                );
+                tracing::warn!("Cannot store secret setting {key}: secret store unavailable");
             }
         }
     }
@@ -287,11 +285,7 @@ impl Settings {
 
     fn set_value(&mut self, key: &str, value: Value) {
         let key_value = Value::from(key);
-        if let Some((_, existing)) = self
-            .entries
-            .iter_mut()
-            .find(|(k, _)| *k == key_value)
-        {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| *k == key_value) {
             *existing = value;
         } else {
             self.entries.push((key_value, value));
@@ -392,12 +386,7 @@ fn temp_path_for(path: &Path) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let name = format!(
-        "settings.{}.{}.{}.tmp",
-        std::process::id(),
-        nanos,
-        counter
-    );
+    let name = format!("settings.{}.{}.{}.tmp", std::process::id(), nanos, counter);
     path.with_file_name(name)
 }
 
@@ -490,10 +479,7 @@ mod tests {
 
         s.save().unwrap();
         let pairs = read_map(dir.path());
-        assert_eq!(
-            map_get(&pairs, "some_future_key"),
-            Some(&Value::from(42))
-        );
+        assert_eq!(map_get(&pairs, "some_future_key"), Some(&Value::from(42)));
         assert_eq!(map_get(&pairs, "_version"), Some(&str_value("9.9.9")));
     }
 
@@ -519,10 +505,7 @@ mod tests {
         s.save().unwrap();
 
         let pairs = read_map(dir.path());
-        assert_eq!(
-            map_get(&pairs, "ui_mode"),
-            Some(&str_value("advanced"))
-        );
+        assert_eq!(map_get(&pairs, "ui_mode"), Some(&str_value("advanced")));
         assert_eq!(
             map_get(&pairs, "window_geometry"),
             Some(&Value::Array(vec![
@@ -532,10 +515,7 @@ mod tests {
             ]))
         );
         assert_eq!(map_get(&pairs, "flag_str"), Some(&str_value("False")));
-        assert_eq!(
-            map_get(&pairs, "flag_bool"),
-            Some(&Value::Boolean(false))
-        );
+        assert_eq!(map_get(&pairs, "flag_bool"), Some(&Value::Boolean(false)));
         assert_eq!(
             map_get(&pairs, "close_to_tray"),
             Some(&Value::Boolean(false))
@@ -589,10 +569,7 @@ mod tests {
         s.save().unwrap();
 
         let mut reloaded = Settings::load(dir.path());
-        assert_eq!(
-            reloaded.get_secret("morrenus_key").as_deref(),
-            Some("abc")
-        );
+        assert_eq!(reloaded.get_secret("morrenus_key").as_deref(), Some("abc"));
 
         reloaded.set_bool("hubcap_key_dead", true);
         assert!(reloaded.is_key_dead("hubcap_key_dead"));

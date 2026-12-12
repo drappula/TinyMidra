@@ -179,11 +179,7 @@ mod tests {
     }
 
     fn write_fixed_key_file(dir: &std::path::Path) {
-        std::fs::write(
-            dir.join(".sff_encryption_key"),
-            STANDARD.encode([7u8; 32]),
-        )
-        .unwrap();
+        std::fs::write(dir.join(".sff_encryption_key"), STANDARD.encode([7u8; 32])).unwrap();
     }
 
     #[test]

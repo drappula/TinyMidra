@@ -106,7 +106,10 @@ impl fmt::Display for VdfError {
                 write!(f, "unterminated quoted string at {line}:{column}")
             }
             Self::UnclosedTable { line, column } => {
-                write!(f, "unclosed table: expected '}}' before end of input at {line}:{column}")
+                write!(
+                    f,
+                    "unclosed table: expected '}}' before end of input at {line}:{column}"
+                )
             }
             Self::UnmatchedCloseBrace { line, column } => {
                 write!(f, "unmatched '}}' at {line}:{column}")
@@ -407,8 +410,19 @@ mod tests {
 
     #[test]
     fn vdf_parses_libraryfolders() {
-        let v = parse("\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Steam\"\n\t}\n}\n").unwrap();
-        assert_eq!(v.get("LIBRARYFOLDERS").unwrap().get("0").unwrap().get("Path").unwrap().as_str(), Some("C:\\Steam"));
+        let v =
+            parse("\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Steam\"\n\t}\n}\n")
+                .unwrap();
+        assert_eq!(
+            v.get("LIBRARYFOLDERS")
+                .unwrap()
+                .get("0")
+                .unwrap()
+                .get("Path")
+                .unwrap()
+                .as_str(),
+            Some("C:\\Steam")
+        );
     }
 
     #[test]
@@ -416,7 +430,15 @@ mod tests {
         let src = "\"AppState\"\n{\n\t\"appid\"\t\t\"400\"\n\t\"StateFlags\"\t\t\"4\"\n}\n";
         let v = parse(src).unwrap();
         let again = parse(&render(&v)).unwrap();
-        assert_eq!(again.get("appstate").unwrap().get("stateflags").unwrap().as_str(), Some("4"));
+        assert_eq!(
+            again
+                .get("appstate")
+                .unwrap()
+                .get("stateflags")
+                .unwrap()
+                .as_str(),
+            Some("4")
+        );
     }
 
     #[test]
@@ -471,10 +493,7 @@ mod tests {
     #[test]
     fn vdf_render_escapes_and_roundtrips() {
         let value = "Assassin's Creed\t\"x\" \\ path\nnext ?end";
-        let v = VdfValue::Table(vec![(
-            "name".to_string(),
-            VdfValue::Str(value.to_string()),
-        )]);
+        let v = VdfValue::Table(vec![("name".to_string(), VdfValue::Str(value.to_string()))]);
         let out = render(&v);
         // Apostrophe stays plain, like NeoMidra's Python vdf_dump output.
         assert!(out.contains("Assassin's Creed"), "got: {out}");
@@ -491,7 +510,10 @@ mod tests {
         let src = "\"AppState\"\n{\n\t\"appid\"\t\t\"400\"\n\t\"name\"\t\t\"Assassin's Creed IV: Black Flag\"\n\t\"installdir\"\t\t\"C:\\\\Steam\\\\steamapps\\\\common\\\\Assassin's Creed IV\"\n\t\"StateFlags\"\t\t\"4\"\n\t\"LaunchOptions\"\t\t\"-onlinefix -windowed \\\"quoted\\\"\"\n\t\"UserConfig\"\n\t{\n\t\t\"language\"\t\t\"english\"\n\t}\n}\n";
         let v = parse(src).unwrap();
         let app = v.get("appstate").unwrap();
-        assert_eq!(app.get("name").unwrap().as_str(), Some("Assassin's Creed IV: Black Flag"));
+        assert_eq!(
+            app.get("name").unwrap().as_str(),
+            Some("Assassin's Creed IV: Black Flag")
+        );
         assert_eq!(
             app.get("installdir").unwrap().as_str(),
             Some("C:\\Steam\\steamapps\\common\\Assassin's Creed IV")
@@ -500,7 +522,14 @@ mod tests {
             app.get("launchoptions").unwrap().as_str(),
             Some("-onlinefix -windowed \"quoted\"")
         );
-        assert_eq!(app.get("userconfig").unwrap().get("language").unwrap().as_str(), Some("english"));
+        assert_eq!(
+            app.get("userconfig")
+                .unwrap()
+                .get("language")
+                .unwrap()
+                .as_str(),
+            Some("english")
+        );
         assert_eq!(render(&v), src);
     }
 
@@ -555,10 +584,10 @@ mod tests {
             parse("\"a\" { \"b\" }"),
             Err(VdfError::MissingValue { .. })
         ));
-        assert!(matches!(parse("\"lonely\""), Err(VdfError::MissingValue { .. })));
         assert!(matches!(
-            parse("{"),
-            Err(VdfError::UnexpectedToken { .. })
+            parse("\"lonely\""),
+            Err(VdfError::MissingValue { .. })
         ));
+        assert!(matches!(parse("{"), Err(VdfError::UnexpectedToken { .. })));
     }
 }
