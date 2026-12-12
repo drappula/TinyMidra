@@ -470,7 +470,10 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, SyncError> {
     }
 }
 
-#[cfg(all(not(test), windows))]
+// Compiled under `cfg(test)` too (Windows only) so the ignored
+// manual test below can exercise the real FFI; the `protect` wrapper
+// above still substitutes the identity seam in test builds.
+#[cfg(windows)]
 fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>, SyncError> {
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Cryptography::{
@@ -508,7 +511,7 @@ fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>, SyncError> {
     Ok(protected)
 }
 
-#[cfg(all(not(test), windows))]
+#[cfg(windows)]
 fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, SyncError> {
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Cryptography::{
@@ -746,5 +749,44 @@ mod tests {
         expected.extend_from_slice(b"payload");
         assert_eq!(protected, expected);
         assert_eq!(unprotect(&protected).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn plaintext_payload_quoting_matches_python_json_dumps() {
+        // A secret containing `"` and `\` (both legal in the validated
+        // 32..127 alphabet) must serialize byte-exactly like Python's
+        // `json.dumps(value, ensure_ascii=False)`: `"` -> `\"` and
+        // `\` -> `\\`. Expected bytes verified against CPython's
+        // json.dumps for this exact input.
+        let values = vec![
+            ("hubcap_api_key".to_string(), "a\"b\\c".to_string()),
+            ("ryuu_premium_key".to_string(), String::new()),
+            ("depotbox_api_key".to_string(), String::new()),
+        ];
+        let plaintext = build_plaintext(&values);
+        assert_eq!(
+            String::from_utf8(plaintext).unwrap(),
+            "schema_version = 1\n\
+             hubcap_api_key = \"a\\\"b\\\\c\"\n\
+             ryuu_premium_key = \"\"\n\
+             depotbox_api_key = \"\"\n"
+        );
+    }
+
+    /// Manual acceptance for the real DPAPI path: the unit suite uses
+    /// the identity seam in `protect`/`unprotect`, so the actual
+    /// `CryptProtectData`/`CryptUnprotectData` FFI (blob handling,
+    /// `LocalFree`) is only compile-checked by `cargo test`. Run
+    /// explicitly on a Windows dev box:
+    /// `cargo test -p neomidra-core real_dpapi -- --ignored`
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "manual: real DPAPI on Windows"]
+    fn real_dpapi_roundtrip_manual() {
+        let plaintext = b"schema_version = 1\nhubcap_api_key = \"manual-check\"\n";
+        let protected = dpapi_protect(plaintext).expect("CryptProtectData should succeed");
+        assert_ne!(protected, plaintext, "protected output must be ciphertext");
+        let recovered = dpapi_unprotect(&protected).expect("CryptUnprotectData should succeed");
+        assert_eq!(recovered, plaintext);
     }
 }

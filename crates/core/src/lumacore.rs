@@ -80,12 +80,38 @@ const VERSION_CHECK_INTERVAL_SECS: f64 = 6.0 * 60.0 * 60.0;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Result of [`check_update`]; mirrors the dict returned by Python's
-/// `check_for_lumacore_update` (empty versions become `None`).
+/// Where a [`LcStatus`] answer came from, mirroring Python's `source`
+/// values in `check_for_lumacore_update`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckSource {
+    /// This call fetched the latest tag from GitHub.
+    Remote,
+    /// The cached tag was reused (fresh cache, or a failed fetch
+    /// falling back to whatever was already cached).
+    Cache,
+}
+
+impl CheckSource {
+    /// The Python string value (`"remote"` / `"cache"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::Cache => "cache",
+        }
+    }
+}
+
+/// Result of [`check_update`] / [`check_update_forced`]; mirrors the dict
+/// returned by Python's `check_for_lumacore_update` (empty versions
+/// become `None`).
 pub struct LcStatus {
     pub installed: Option<String>,
     pub latest: Option<String>,
     pub update_available: bool,
+    /// Unix timestamp of the network probe, or of the cache hit
+    /// (`lumacore_last_check`) when the answer came from cache.
+    pub checked_at: f64,
+    pub source: CheckSource,
 }
 
 /// Errors returned by [`install`]. Python's `install_lumacore` returns
@@ -276,24 +302,26 @@ async fn fetch_latest_release_tag_inner(timeout_secs: u64) -> Option<String> {
         .await
         .ok()?;
     let payload: serde_json::Value = response.error_for_status().ok()?.json().await.ok()?;
-    // Python: `payload.get("tag_name") or payload.get("name") or ""` —
-    // an empty tag falls through to the release name, like a missing one.
-    let raw = payload
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .filter(|tag| !tag.is_empty())
-        .or_else(|| payload.get("name").and_then(|v| v.as_str()))
-        .unwrap_or("");
-    let normalised = normalise_version(raw);
-    (!normalised.is_empty()).then_some(normalised)
+    let tag = release_tag(&payload);
+    (!tag.is_empty()).then_some(tag)
 }
 
 /// Compare the installed LumaCore version against the latest GitHub
 /// release, honouring the 6-hour cache cooldown exactly like Python's
-/// `check_for_lumacore_update` (with `force=False`). Successful remote
-/// probes persist `lumacore_latest_version` / `lumacore_last_check` and
-/// save the settings file, mirroring Python's `set_setting`.
+/// `check_for_lumacore_update` (with `force=False`). Equivalent to
+/// `check_update_forced(settings, false)`; kept as the default entry
+/// point. Successful remote probes persist `lumacore_latest_version` /
+/// `lumacore_last_check` and save the settings file, mirroring Python's
+/// `set_setting`.
 pub async fn check_update(settings: &mut Settings) -> LcStatus {
+    check_update_forced(settings, false).await
+}
+
+/// [`check_update`] with Python's `force` parameter: when `force` is
+/// true the 6-hour cache cooldown is bypassed and GitHub is probed
+/// again (a failed probe still falls back to the cached tag, with
+/// `source = Cache` and the old `checked_at`).
+pub async fn check_update_forced(settings: &mut Settings, force: bool) -> LcStatus {
     let steam_path = settings.steam_path();
     let installed = get_installed_version(settings, steam_path.as_deref());
     let cached_latest = normalise_version(
@@ -305,9 +333,10 @@ pub async fn check_update(settings: &mut Settings) -> LcStatus {
     let last_check = parse_last_check(settings);
     let now = now_unix_secs();
 
-    let use_cache = !cached_latest.is_empty() && (now - last_check) < VERSION_CHECK_INTERVAL_SECS;
-    let latest = if use_cache {
-        cached_latest
+    let use_cache =
+        !force && !cached_latest.is_empty() && (now - last_check) < VERSION_CHECK_INTERVAL_SECS;
+    let (latest, checked_at, source) = if use_cache {
+        (cached_latest, last_check, CheckSource::Cache)
     } else {
         match fetch_latest_release_tag(10).await {
             Some(fetched) => {
@@ -316,20 +345,23 @@ pub async fn check_update(settings: &mut Settings) -> LcStatus {
                 if let Err(err) = settings.save() {
                     tracing::warn!("Failed to save LumaCore version check in settings: {err}");
                 }
-                fetched
+                (fetched, now, CheckSource::Remote)
             }
-            None => cached_latest,
+            None => (cached_latest, last_check, CheckSource::Cache),
         }
     };
 
     let update_available = update_is_available(&installed, &latest);
     tracing::debug!(
-        "LumaCore version check: installed={installed} latest={latest} update_available={update_available}"
+        "LumaCore version check: installed={installed} latest={latest} update_available={update_available} source={}",
+        source.as_str()
     );
     LcStatus {
         installed: (!installed.is_empty()).then_some(installed),
         latest: (!latest.is_empty()).then_some(latest),
         update_available,
+        checked_at,
+        source,
     }
 }
 
@@ -526,6 +558,7 @@ fn looks_like_pattern_toml(body: &str, subdir: &str) -> bool {
     body.contains("rva") && body.contains("sig")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PatternFetch {
     Body(String),
     /// 404: the pattern tree has nothing for this Steam build.
@@ -534,29 +567,57 @@ enum PatternFetch {
     Error,
 }
 
-fn download_pattern_body_sync(subdir: &str, sha: &str, remote_dir: &str) -> PatternFetch {
-    if remote_dir.is_empty() {
-        return PatternFetch::Error;
+/// Pure status/body classification shared by every pattern source,
+/// mirroring the outcome mapping of Python's `_download_pattern_body`:
+/// 404 → `Absent`, 200 with a body that passes
+/// [`looks_like_pattern_toml`] → `Body`, everything else → `Error`.
+fn pattern_fetch_from_status(status: u16, body: &str, subdir: &str) -> PatternFetch {
+    match status {
+        404 => PatternFetch::Absent,
+        200 if looks_like_pattern_toml(body, subdir) => PatternFetch::Body(body.to_string()),
+        _ => PatternFetch::Error,
     }
-    let url = format!("{PATTERN_REPO_RAW}/{remote_dir}/{sha}.toml");
-    let response = ureq::get(&url)
-        .set("Cache-Control", "no-cache")
-        .set("Accept", "text/plain,*/*")
-        .timeout(Duration::from_secs(10))
-        .call();
-    match response {
-        Ok(response) => {
-            let mut bytes = Vec::new();
-            if response.into_reader().read_to_end(&mut bytes).is_err() {
-                return PatternFetch::Error;
-            }
-            match String::from_utf8(bytes) {
-                Ok(body) if looks_like_pattern_toml(&body, subdir) => PatternFetch::Body(body),
-                _ => PatternFetch::Error,
-            }
+}
+
+/// Seam between the prewarm core and the pattern-tree transport. The
+/// production implementation ([`UreqPatternSource`]) keeps today's
+/// sync `ureq` GET; tests substitute a programmable fake so the
+/// ready/404/error/write-failure matrix runs without network. A
+/// future transport swap (e.g. `reqwest::blocking`) changes only the
+/// implementation behind this trait, not the prewarm logic.
+trait PatternSource: Send + Sync {
+    fn fetch(&self, subdir: &str, sha: &str, remote_dir: &str) -> PatternFetch;
+}
+
+/// Production pattern source: the sync `ureq` path, unchanged.
+struct UreqPatternSource;
+
+impl PatternSource for UreqPatternSource {
+    fn fetch(&self, subdir: &str, sha: &str, remote_dir: &str) -> PatternFetch {
+        if remote_dir.is_empty() {
+            return PatternFetch::Error;
         }
-        Err(ureq::Error::Status(404, _)) => PatternFetch::Absent,
-        Err(_) => PatternFetch::Error,
+        let url = format!("{PATTERN_REPO_RAW}/{remote_dir}/{sha}.toml");
+        let response = ureq::get(&url)
+            .set("Cache-Control", "no-cache")
+            .set("Accept", "text/plain,*/*")
+            .timeout(Duration::from_secs(10))
+            .call();
+        match response {
+            Ok(response) => {
+                let status = response.status();
+                let mut bytes = Vec::new();
+                if response.into_reader().read_to_end(&mut bytes).is_err() {
+                    return PatternFetch::Error;
+                }
+                match String::from_utf8(bytes) {
+                    Ok(body) => pattern_fetch_from_status(status, &body, subdir),
+                    Err(_) => PatternFetch::Error,
+                }
+            }
+            Err(ureq::Error::Status(404, _)) => PatternFetch::Absent,
+            Err(_) => PatternFetch::Error,
+        }
     }
 }
 
@@ -566,7 +627,13 @@ fn write_pattern_cache(target: &Path, body: &str) -> std::io::Result<()> {
 
 /// Mirror of `_prewarm_lumacore_patterns`: best-effort cache fill,
 /// returning `(all_ready, files_written, labels_with_no_pattern)`.
-fn prewarm_core(steam_path: &Path, progress: Option<&(dyn Fn(String) + Sync)>) -> PrewarmOutcome {
+/// The transport is the injected [`PatternSource`] (production:
+/// [`UreqPatternSource`]; tests: a fake).
+fn prewarm_core(
+    steam_path: &Path,
+    progress: Option<&(dyn Fn(String) + Sync)>,
+    src: &dyn PatternSource,
+) -> PrewarmOutcome {
     // (label, binary, local subdir, remote folder)
     let jobs: [(&str, &str, &str, &str); 3] = [
         ("steamclient", "steamclient64.dll", "", "steamclient"),
@@ -620,7 +687,7 @@ fn prewarm_core(steam_path: &Path, progress: Option<&(dyn Fn(String) + Sync)>) -
             continue;
         }
 
-        match download_pattern_body_sync(subdir, &sha, remote_dir) {
+        match src.fetch(subdir, &sha, remote_dir) {
             PatternFetch::Body(body) => match write_pattern_cache(&target, &body) {
                 Ok(()) => {
                     wrote += 1;
@@ -672,30 +739,70 @@ pub fn prewarm_pattern_cache(steam_path: &Path) -> PrewarmOutcome {
             absent: Vec::new(),
         };
     }
-    prewarm_core(steam_path, None)
+    prewarm_core(steam_path, None, &UreqPatternSource)
 }
 
 // ── Release download and extraction ─────────────────────────────────────
+
+/// Which LumaCore build flavour [`install`] fetches, mirroring
+/// Python's `install_lumacore(variant=...)` / `_fetch_release_asset`
+/// parameter. Python has no separate debug build-from-source path:
+/// the variant only changes asset selection (debug.zip/debug.rar
+/// first), and every other install step is identical — so variant
+/// selection is the whole debug behaviour here too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LcVariant {
+    Release,
+    Debug,
+}
+
+impl LcVariant {
+    fn asset_token(&self) -> &'static str {
+        match self {
+            Self::Release => "release",
+            Self::Debug => "debug",
+        }
+    }
+}
 
 struct ReleaseAsset {
     url: String,
     name: String,
 }
 
-/// Mirror of `_fetch_release_asset(variant="release")`.
-async fn fetch_release_asset() -> Option<ReleaseAsset> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .ok()?;
-    let response = client
-        .get(RELEASE_API)
-        .header("Accept", "application/vnd.github+json")
-        .header("Cache-Control", "no-cache")
-        .send()
-        .await
-        .ok()?;
-    let payload: serde_json::Value = response.error_for_status().ok()?.json().await.ok()?;
+/// One `/releases/latest` payload, reduced to what install needs: the
+/// (normalised) release tag to remember afterwards and the asset to
+/// download. Fetched once for both, so the remembered version is
+/// always the downloaded asset's release.
+struct ReleaseInfo {
+    tag: String,
+    asset: ReleaseAsset,
+}
+
+/// Extract the release version from a GitHub release payload,
+/// mirroring Python's `_fetch_latest_release_tag` tail:
+/// `payload.get("tag_name") or payload.get("name") or ""`, normalised
+/// with [`normalise_version`]. An empty `tag_name` falls through to
+/// the release `name`, like a missing one. Returns `""` when neither
+/// yields a version.
+fn release_tag(payload: &serde_json::Value) -> String {
+    let raw = payload
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .filter(|tag| !tag.is_empty())
+        .or_else(|| payload.get("name").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    normalise_version(raw)
+}
+
+/// Pick the download asset from a GitHub release payload, mirroring
+/// Python's `_fetch_release_asset` tiers for the given variant:
+/// exact `{variant}.zip`, then `{variant}.rar`, then any `.zip` whose
+/// name starts with the variant token, then any `.zip` that is not a
+/// source-code archive. All matching is case-insensitive; the
+/// asset's original name/URL are preserved.
+fn select_release_asset(payload: &serde_json::Value, variant: LcVariant) -> Option<ReleaseAsset> {
+    let token = variant.asset_token();
     let tag = payload
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -715,28 +822,26 @@ async fn fetch_release_asset() -> Option<ReleaseAsset> {
             .unwrap_or("")
             .to_string()
     };
+    let found = |asset: &serde_json::Value| ReleaseAsset {
+        url: asset_url(asset),
+        name: asset_name(asset),
+    };
 
-    for priority_name in ["release.zip", "release.rar"] {
+    for priority_name in [format!("{token}.zip"), format!("{token}.rar")] {
         for asset in assets {
             let name = asset_name(asset);
             if name.to_lowercase() == priority_name {
                 tracing::debug!("LumaCore release asset: {name} (tag={tag})");
-                return Some(ReleaseAsset {
-                    url: asset_url(asset),
-                    name,
-                });
+                return Some(found(asset));
             }
         }
     }
     for asset in assets {
         let name = asset_name(asset);
         let lower = name.to_lowercase();
-        if lower.ends_with(".zip") && lower.starts_with("release") {
+        if lower.ends_with(".zip") && lower.starts_with(token) {
             tracing::debug!("LumaCore release asset (loose match): {name} (tag={tag})");
-            return Some(ReleaseAsset {
-                url: asset_url(asset),
-                name,
-            });
+            return Some(found(asset));
         }
     }
     for asset in assets {
@@ -744,13 +849,33 @@ async fn fetch_release_asset() -> Option<ReleaseAsset> {
         let lower = name.to_lowercase();
         if lower.ends_with(".zip") && !lower.contains("source code") {
             tracing::debug!("LumaCore release asset (fallback): {name} (tag={tag})");
-            return Some(ReleaseAsset {
-                url: asset_url(asset),
-                name,
-            });
+            return Some(found(asset));
         }
     }
     None
+}
+
+/// Mirror of `_fetch_release_asset(variant=...)` plus the tag carry:
+/// a single GET of `/releases/latest` yields both the asset to
+/// download and the [`release_tag`] to remember after installing.
+async fn fetch_release_asset(variant: LcVariant) -> Option<ReleaseInfo> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let response = client
+        .get(RELEASE_API)
+        .header("Accept", "application/vnd.github+json")
+        .header("Cache-Control", "no-cache")
+        .send()
+        .await
+        .ok()?;
+    let payload: serde_json::Value = response.error_for_status().ok()?.json().await.ok()?;
+    let asset = select_release_asset(&payload, variant)?;
+    Some(ReleaseInfo {
+        tag: release_tag(&payload),
+        asset,
+    })
 }
 
 async fn download_to_file(
@@ -1182,14 +1307,22 @@ fn extract_rar(archive: &Path, steam_path: &Path, progress: &(dyn Fn(String) + S
     extract_via_subprocess(archive, steam_path, progress)
 }
 
-/// Full LumaCore setup, mirroring `install_lumacore` (release variant):
-/// close Steam, one-time GreenLuma cleanup, reset old LumaCore files,
-/// download the latest release asset, extract the three DLLs, prewarm
-/// the pattern cache, sync provider configuration, and remember the
-/// installed version. Python returns `(False, msg)` on failure; the
-/// messages are preserved as `LumacoreError::Message`.
+/// Full LumaCore setup, mirroring `install_lumacore`: close Steam,
+/// one-time GreenLuma cleanup, reset old LumaCore files, download the
+/// latest release asset for `variant`, extract the three DLLs,
+/// prewarm the pattern cache, sync provider configuration, and
+/// remember the installed version. Python returns `(False, msg)` on
+/// failure; the messages are preserved as `LumacoreError::Message`.
+///
+/// The post-install credential sync and version remember use the
+/// caller's `settings` — never a reload from disk — so unsaved
+/// in-memory changes (e.g. a just-entered provider key) are the ones
+/// exported. The remembered version is the tag from the same release
+/// fetch that selected the asset (single GET).
 pub async fn install(
     steam_path: &Path,
+    settings: &mut Settings,
+    variant: LcVariant,
     progress: &(dyn Fn(String) + Sync),
 ) -> Result<(), LumacoreError> {
     if !steam_path.is_dir() {
@@ -1216,11 +1349,12 @@ pub async fn install(
 
     reset_lumacore_files(steam_path, progress);
 
-    let Some(asset) = fetch_release_asset().await else {
+    let Some(release) = fetch_release_asset(variant).await else {
         let msg = "Could not reach GitHub releases. Check your internet connection.";
         tracing::error!("{msg}");
         return Err(LumacoreError::Message(msg.to_string()));
     };
+    let asset = release.asset;
     report(progress, format!("Downloading {}...", asset.name));
 
     let archive_name = Path::new(&asset.name)
@@ -1258,10 +1392,9 @@ pub async fn install(
     }
 
     report(progress, "Checking LumaCore pattern cache...".to_string());
-    let _ = prewarm_core(steam_path, Some(progress));
+    let _ = prewarm_core(steam_path, Some(progress), &UreqPatternSource);
 
-    let mut settings = Settings::load(&crate::settings::data_dir());
-    let synced = crate::provider_credentials::sync_provider_credentials(steam_path, &settings);
+    let synced = crate::provider_credentials::sync_provider_credentials(steam_path, settings);
     if synced.is_err() {
         tracing::warn!("LumaCore provider configuration could not be synchronized");
     }
@@ -1273,9 +1406,12 @@ pub async fn install(
     report(progress, msg.to_string());
 
     // Record the version just installed so the next version check can
-    // compare against the latest GitHub release. Best effort.
-    if let Some(tag) = fetch_latest_release_tag(5).await {
-        settings.set_string(keys::LUMACORE_INSTALLED_VERSION, &normalise_version(&tag));
+    // compare against the latest GitHub release. The tag comes from
+    // the same release fetch that selected the downloaded asset
+    // (already normalised by `release_tag`). Best effort, as in
+    // Python's `remember_installed_lumacore_version` call.
+    if !release.tag.is_empty() {
+        settings.set_string(keys::LUMACORE_INSTALLED_VERSION, &release.tag);
         let _ = settings.save();
     }
     Ok(())
@@ -1548,5 +1684,547 @@ mod tests {
         assert_eq!(normalise_version("LumaCore V4"), "V4");
         assert_eq!(normalise_version("lumacore v9"), "V9");
         assert_eq!(normalise_version("  v10 "), "V10");
+    }
+
+    // ── Retro-T10: PatternSource seam + fixture tests ─────────────────────
+
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    /// Programmable [`PatternSource`] fake: returns queued responses in
+    /// job order (steamclient, steamui, steamclient IPC) and records
+    /// every call's `(subdir, sha, remote_dir)` arguments. An exhausted
+    /// queue yields `PatternFetch::Error` (and the recorded call makes
+    /// unexpected fetches fail assertions loudly).
+    struct FakePatternSource {
+        responses: Mutex<VecDeque<PatternFetch>>,
+        calls: Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl FakePatternSource {
+        fn new(responses: Vec<PatternFetch>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, String, String)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl PatternSource for FakePatternSource {
+        fn fetch(&self, subdir: &str, sha: &str, remote_dir: &str) -> PatternFetch {
+            self.calls.lock().unwrap().push((
+                subdir.to_string(),
+                sha.to_string(),
+                remote_dir.to_string(),
+            ));
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(PatternFetch::Error)
+        }
+    }
+
+    const VALID_PATTERN: &str = "# steamclient pattern\nrva = 0x1234\nsig = \"48 8B C7\"\n";
+    const VALID_IPC_PATTERN: &str = "interface_id = \"SteamClient012\"\nfuncHash = 1234\n";
+
+    /// Write dummy Steam binaries (+ a LumaCore.dll for the startup
+    /// guard) into `root`; returns `(steamclient64 sha, steamui sha)`.
+    fn make_prewarm_steam(root: &Path) -> (String, String) {
+        std::fs::write(
+            root.join("steamclient64.dll"),
+            b"fake steamclient64 dll bytes",
+        )
+        .unwrap();
+        std::fs::write(root.join("steamui.dll"), b"fake steamui dll bytes").unwrap();
+        std::fs::write(root.join("LumaCore.dll"), b"fake lumacore dll bytes").unwrap();
+        (
+            sha256_file(&root.join("steamclient64.dll")).unwrap(),
+            sha256_file(&root.join("steamui.dll")).unwrap(),
+        )
+    }
+
+    #[test]
+    fn prewarm_ready_cache_skips_fetch() {
+        let steam = tempfile::tempdir().unwrap();
+        let (client_sha, ui_sha) = make_prewarm_steam(steam.path());
+        let pattern_dir = steam.path().join("lumacore/pattern");
+        std::fs::create_dir_all(pattern_dir.join("steamclientipc")).unwrap();
+        std::fs::write(pattern_dir.join(format!("{client_sha}.toml")), b"cached").unwrap();
+        std::fs::write(pattern_dir.join(format!("{ui_sha}.toml")), b"cached").unwrap();
+        std::fs::write(
+            pattern_dir
+                .join("steamclientipc")
+                .join(format!("{client_sha}.toml")),
+            b"cached",
+        )
+        .unwrap();
+
+        let fake = FakePatternSource::new(Vec::new());
+        let outcome = prewarm_core(steam.path(), None, &fake);
+        assert!(outcome.complete, "ready cache must be complete");
+        assert_eq!(outcome.wrote, 0);
+        assert!(outcome.absent.is_empty());
+        assert!(
+            fake.calls().is_empty(),
+            "ready cache must not fetch: {:?}",
+            fake.calls()
+        );
+    }
+
+    #[test]
+    fn prewarm_writes_valid_bodies_to_flat_and_ipc_paths() {
+        let steam = tempfile::tempdir().unwrap();
+        let (client_sha, ui_sha) = make_prewarm_steam(steam.path());
+        let fake = FakePatternSource::new(vec![
+            PatternFetch::Body(VALID_PATTERN.to_string()),
+            PatternFetch::Body(VALID_PATTERN.to_string()),
+            PatternFetch::Body(VALID_IPC_PATTERN.to_string()),
+        ]);
+
+        let outcome = prewarm_core(steam.path(), None, &fake);
+        assert!(outcome.complete);
+        assert_eq!(outcome.wrote, 3);
+        assert!(outcome.absent.is_empty());
+        // Job order and fetch arguments are pinned: flat steamclient,
+        // flat steamui, then the IPC subdir with its own remote folder.
+        assert_eq!(
+            fake.calls(),
+            vec![
+                (String::new(), client_sha.clone(), "steamclient".to_string()),
+                (String::new(), ui_sha.clone(), "steamui".to_string()),
+                (
+                    "steamclientipc".to_string(),
+                    client_sha.clone(),
+                    "steamclientipc".to_string()
+                ),
+            ]
+        );
+
+        let pattern_dir = steam.path().join("lumacore/pattern");
+        assert_eq!(
+            std::fs::read_to_string(pattern_dir.join(format!("{client_sha}.toml"))).unwrap(),
+            VALID_PATTERN
+        );
+        assert_eq!(
+            std::fs::read_to_string(pattern_dir.join(format!("{ui_sha}.toml"))).unwrap(),
+            VALID_PATTERN
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                pattern_dir
+                    .join("steamclientipc")
+                    .join(format!("{client_sha}.toml"))
+            )
+            .unwrap(),
+            VALID_IPC_PATTERN
+        );
+    }
+
+    #[test]
+    fn prewarm_404_marks_only_that_label_absent() {
+        let steam = tempfile::tempdir().unwrap();
+        let (client_sha, _ui_sha) = make_prewarm_steam(steam.path());
+        let fake = FakePatternSource::new(vec![
+            PatternFetch::Absent,
+            PatternFetch::Body(VALID_PATTERN.to_string()),
+            PatternFetch::Body(VALID_IPC_PATTERN.to_string()),
+        ]);
+
+        let outcome = prewarm_core(steam.path(), None, &fake);
+        assert!(!outcome.complete);
+        assert_eq!(outcome.wrote, 2);
+        assert_eq!(outcome.absent, vec!["steamclient".to_string()]);
+        let pattern_dir = steam.path().join("lumacore/pattern");
+        assert!(
+            !pattern_dir.join(format!("{client_sha}.toml")).exists(),
+            "the 404 job must not write a cache file"
+        );
+    }
+
+    #[test]
+    fn prewarm_error_marks_incomplete_not_absent() {
+        let steam = tempfile::tempdir().unwrap();
+        let (_client_sha, ui_sha) = make_prewarm_steam(steam.path());
+        let fake = FakePatternSource::new(vec![
+            PatternFetch::Body(VALID_PATTERN.to_string()),
+            PatternFetch::Error,
+            PatternFetch::Body(VALID_IPC_PATTERN.to_string()),
+        ]);
+
+        let outcome = prewarm_core(steam.path(), None, &fake);
+        assert!(!outcome.complete);
+        assert_eq!(outcome.wrote, 2);
+        assert!(
+            outcome.absent.is_empty(),
+            "network errors are not proof of an unsupported build: {:?}",
+            outcome.absent
+        );
+        assert!(
+            !steam
+                .path()
+                .join("lumacore/pattern")
+                .join(format!("{ui_sha}.toml"))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn prewarm_missing_binary_is_incomplete_not_absent() {
+        // steamclient64.dll present (covers the steamclient + IPC jobs),
+        // steamui.dll missing: the steamui job short-circuits without a
+        // fetch and must not land in `absent`.
+        let steam = tempfile::tempdir().unwrap();
+        std::fs::write(
+            steam.path().join("steamclient64.dll"),
+            b"fake steamclient64 dll bytes",
+        )
+        .unwrap();
+        let fake = FakePatternSource::new(vec![
+            PatternFetch::Body(VALID_PATTERN.to_string()),
+            PatternFetch::Body(VALID_IPC_PATTERN.to_string()),
+        ]);
+
+        let outcome = prewarm_core(steam.path(), None, &fake);
+        assert!(!outcome.complete);
+        assert_eq!(outcome.wrote, 2);
+        assert!(outcome.absent.is_empty(), "absent: {:?}", outcome.absent);
+        assert_eq!(fake.calls().len(), 2, "missing-binary job must not fetch");
+    }
+
+    #[test]
+    fn prewarm_startup_guard_without_lumacore_dlls_is_complete_noop() {
+        // Neither LumaCore.dll nor xinput1_4.dll: the public startup
+        // entry point is a complete no-op (Python
+        // `prewarm_pattern_cache_if_missing` guard).
+        let steam = tempfile::tempdir().unwrap();
+        std::fs::write(
+            steam.path().join("steamclient64.dll"),
+            b"fake steamclient64 dll bytes",
+        )
+        .unwrap();
+        std::fs::write(steam.path().join("steamui.dll"), b"fake steamui dll bytes").unwrap();
+
+        let outcome = prewarm_pattern_cache(steam.path());
+        assert!(outcome.complete);
+        assert_eq!(outcome.wrote, 0);
+        assert!(outcome.absent.is_empty());
+        assert!(
+            !steam.path().join("lumacore/pattern").exists(),
+            "the guard must return before touching the pattern cache"
+        );
+    }
+
+    #[test]
+    fn prewarm_write_failure_marks_incomplete_not_absent() {
+        // A regular file where the pattern directory belongs: every
+        // cache write fails, which clears `complete` but proves nothing
+        // about pattern-tree support.
+        let steam = tempfile::tempdir().unwrap();
+        make_prewarm_steam(steam.path());
+        std::fs::create_dir(steam.path().join("lumacore")).unwrap();
+        std::fs::write(steam.path().join("lumacore/pattern"), b"not a directory").unwrap();
+        let fake = FakePatternSource::new(vec![
+            PatternFetch::Body(VALID_PATTERN.to_string()),
+            PatternFetch::Body(VALID_PATTERN.to_string()),
+            PatternFetch::Body(VALID_IPC_PATTERN.to_string()),
+        ]);
+
+        let outcome = prewarm_core(steam.path(), None, &fake);
+        assert!(!outcome.complete);
+        assert_eq!(outcome.wrote, 0);
+        assert!(outcome.absent.is_empty(), "absent: {:?}", outcome.absent);
+        assert_eq!(fake.calls().len(), 3);
+    }
+
+    #[test]
+    fn pattern_response_classifier_pins_status_and_validation() {
+        // 200 + valid body -> Body (per-subdir validation rules).
+        assert_eq!(
+            pattern_fetch_from_status(200, VALID_PATTERN, ""),
+            PatternFetch::Body(VALID_PATTERN.to_string())
+        );
+        assert_eq!(
+            pattern_fetch_from_status(200, VALID_IPC_PATTERN, "steamclientipc"),
+            PatternFetch::Body(VALID_IPC_PATTERN.to_string())
+        );
+        // Invalid bodies -> Error (200 with a too-short body, a body
+        // missing `sig`, or a flat pattern served to the IPC job).
+        assert_eq!(
+            pattern_fetch_from_status(200, "short", ""),
+            PatternFetch::Error
+        );
+        assert_eq!(
+            pattern_fetch_from_status(200, "rva = 0x1234 but nothing else", ""),
+            PatternFetch::Error
+        );
+        assert_eq!(
+            pattern_fetch_from_status(200, VALID_PATTERN, "steamclientipc"),
+            PatternFetch::Error
+        );
+        // 404 -> Absent; any other status -> Error.
+        assert_eq!(pattern_fetch_from_status(404, "", ""), PatternFetch::Absent);
+        assert_eq!(
+            pattern_fetch_from_status(500, VALID_PATTERN, ""),
+            PatternFetch::Error
+        );
+    }
+
+    // ── Retro-T10: release asset selection fixtures ───────────────────────
+
+    fn release_payload(
+        assets: &[&str],
+        tag: Option<&str>,
+        name: Option<&str>,
+    ) -> serde_json::Value {
+        let assets: Vec<serde_json::Value> = assets
+            .iter()
+            .map(|n| {
+                serde_json::json!({
+                    "name": n,
+                    "browser_download_url": format!("https://example.invalid/{n}"),
+                })
+            })
+            .collect();
+        let mut payload = serde_json::json!({ "assets": assets });
+        if let Some(tag) = tag {
+            payload["tag_name"] = serde_json::json!(tag);
+        }
+        if let Some(name) = name {
+            payload["name"] = serde_json::json!(name);
+        }
+        payload
+    }
+
+    fn selected_name(payload: &serde_json::Value, variant: LcVariant) -> Option<String> {
+        select_release_asset(payload, variant).map(|asset| asset.name)
+    }
+
+    #[test]
+    fn select_release_asset_priority_for_release_variant() {
+        // Exact primary names win in tier order (zip before rar),
+        // regardless of list order.
+        let payload = release_payload(&["release.rar", "release.zip"], Some("V1"), None);
+        let asset = select_release_asset(&payload, LcVariant::Release).unwrap();
+        assert_eq!(asset.name, "release.zip");
+        assert_eq!(asset.url, "https://example.invalid/release.zip");
+
+        // release.rar (primary) beats a loose release*.zip.
+        let payload = release_payload(&["release-v8.zip", "release.rar"], None, None);
+        assert_eq!(
+            selected_name(&payload, LcVariant::Release).as_deref(),
+            Some("release.rar")
+        );
+
+        // Loose release*.zip beats the any-zip fallback.
+        let payload = release_payload(&["debug.zip", "release-v9.zip"], None, None);
+        assert_eq!(
+            selected_name(&payload, LcVariant::Release).as_deref(),
+            Some("release-v9.zip")
+        );
+
+        // Fallback: first non-source .zip; the GitHub source archive is
+        // skipped (it contains headers, not DLLs), case-insensitively.
+        let payload = release_payload(&["Source Code.zip", "other.zip"], None, None);
+        assert_eq!(
+            selected_name(&payload, LcVariant::Release).as_deref(),
+            Some("other.zip")
+        );
+        let payload = release_payload(&["SOURCE CODE.zip"], None, None);
+        assert_eq!(selected_name(&payload, LcVariant::Release), None);
+        let payload = release_payload(&[], None, None);
+        assert_eq!(selected_name(&payload, LcVariant::Release), None);
+
+        // Primary matching is case-insensitive; the original name and
+        // URL are preserved.
+        let payload = release_payload(&["RELEASE.ZIP"], None, None);
+        assert_eq!(
+            selected_name(&payload, LcVariant::Release).as_deref(),
+            Some("RELEASE.ZIP")
+        );
+    }
+
+    #[test]
+    fn select_release_asset_priority_for_debug_variant() {
+        // Python `_fetch_release_asset(variant="debug")`: debug.zip /
+        // debug.rar primary, loose debug*.zip, then any non-source zip.
+        // There is no separate debug build-from-source path in Python;
+        // variant selection is the whole debug behaviour.
+        let payload = release_payload(&["release.zip", "debug.zip"], None, None);
+        assert_eq!(
+            selected_name(&payload, LcVariant::Debug).as_deref(),
+            Some("debug.zip")
+        );
+
+        let payload = release_payload(&["debug-2.zip", "debug.rar"], None, None);
+        assert_eq!(
+            selected_name(&payload, LcVariant::Debug).as_deref(),
+            Some("debug.rar")
+        );
+
+        let payload = release_payload(&["debug-2.zip", "release.zip"], None, None);
+        assert_eq!(
+            selected_name(&payload, LcVariant::Debug).as_deref(),
+            Some("debug-2.zip")
+        );
+
+        // Fallback mirrors Python: with only release.zip present, the
+        // debug variant still takes the any-non-source-zip fallback.
+        let payload = release_payload(&["release.zip"], None, None);
+        assert_eq!(
+            selected_name(&payload, LcVariant::Debug).as_deref(),
+            Some("release.zip")
+        );
+    }
+
+    #[test]
+    fn release_tag_falls_back_to_name_when_tag_missing_or_empty() {
+        // Present tag_name wins and is normalised.
+        let payload = release_payload(&[], Some("V37"), Some("LumaCore V99"));
+        assert_eq!(release_tag(&payload), "V37");
+        // Empty tag_name falls through to the release name (Fix round
+        // 1) — Python: `payload.get("tag_name") or payload.get("name")`.
+        let payload = release_payload(&[], Some(""), Some("LumaCore V9"));
+        assert_eq!(release_tag(&payload), "V9");
+        // Missing tag_name likewise; the name is normalised.
+        let payload = release_payload(&[], None, Some("v10"));
+        assert_eq!(release_tag(&payload), "V10");
+        // Neither present -> empty (callers treat it as "no version").
+        let payload = release_payload(&[], None, None);
+        assert_eq!(release_tag(&payload), "");
+        // Surrounding whitespace is trimmed by normalisation.
+        let payload = release_payload(&[], Some("  v12 "), None);
+        assert_eq!(release_tag(&payload), "V12");
+    }
+
+    #[test]
+    fn extract_zip_fixture_installs_three_dlls_and_skips_dwmapi() {
+        fn add_member(writer: &mut zip::ZipWriter<std::fs::File>, name: &str, bytes: &[u8]) {
+            use std::io::Write as _;
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file(name, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+
+        let work = tempfile::tempdir().unwrap();
+        let steam = work.path().join("steam");
+        std::fs::create_dir(&steam).unwrap();
+        let archive_path = work.path().join("release.zip");
+        {
+            let file = std::fs::File::create(&archive_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            // Nested members with mixed case must match the three DLLs
+            // case-insensitively; the legacy dwmapi.dll is skipped.
+            add_member(&mut writer, "nested/deep/XINPUT1_4.DLL", b"xinput-bytes");
+            add_member(&mut writer, "sub/LumaCore.dll", b"lumacore-bytes");
+            add_member(&mut writer, "LumaCorePayload.DLL", b"payload-bytes");
+            add_member(&mut writer, "dwmapi.dll", b"legacy-dwmapi");
+            add_member(&mut writer, "readme.txt", b"not a dll");
+            writer.finish().unwrap();
+        }
+
+        let ok = extract_zip(&archive_path, &steam, &|_msg: String| {});
+        assert!(ok, "fixture zip extraction must succeed");
+        assert_eq!(
+            std::fs::read(steam.join("xinput1_4.dll")).unwrap(),
+            b"xinput-bytes"
+        );
+        assert_eq!(
+            std::fs::read(steam.join("LumaCore.dll")).unwrap(),
+            b"lumacore-bytes"
+        );
+        assert_eq!(
+            std::fs::read(steam.join("LumaCorePayload.dll")).unwrap(),
+            b"payload-bytes"
+        );
+        assert!(
+            !steam.join("dwmapi.dll").exists(),
+            "dwmapi.dll is legacy cleanup only and must never be installed"
+        );
+        let installed: Vec<_> = std::fs::read_dir(&steam)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            installed.len(),
+            3,
+            "exactly the three DLLs land: {installed:?}"
+        );
+    }
+
+    // ── Retro-T10: version table ──────────────────────────────────────────
+
+    #[test]
+    fn version_table_normalise_and_parts() {
+        // (raw, normalised, parts). "VV4" is pinned, not "fixed":
+        // Python's `_lc_version_parts` fullmatch `V?[0-9]+...` rejects
+        // "VV4" -> (), and the Rust port rejects it too (a single-V
+        // strip leaves the non-numeric "V4"). Verified against Python:
+        // both yield no parts, so outcomes are identical and the
+        // behaviour is pinned as-is.
+        let cases: &[(&str, &str, &[u64])] = &[
+            ("", "", &[]),
+            ("   ", "", &[]),
+            ("LumaCore V4", "V4", &[4]),
+            ("v9", "V9", &[9]),
+            ("4.5.0", "4.5.0", &[4, 5, 0]),
+            ("€€€V4", "€€€V4", &[]),
+            ("VV4", "VV4", &[]),
+            ("Vv4", "Vv4", &[]),
+        ];
+        for (raw, normalised, parts) in cases {
+            assert_eq!(normalise_version(raw), *normalised, "normalise {raw:?}");
+            assert_eq!(version_parts(raw).as_slice(), *parts, "parts {raw:?}");
+        }
+
+        // u64 boundary: the exact maximum parses; anything above
+        // saturates to u64::MAX (Python's arbitrary-precision ints are
+        // the documented divergence on absurd inputs).
+        assert_eq!(version_parts("18446744073709551615"), vec![u64::MAX]);
+        assert_eq!(version_parts("18446744073709551616"), vec![u64::MAX]);
+        assert_eq!(version_parts("V99999999999999999999999"), vec![u64::MAX]);
+    }
+
+    #[test]
+    fn version_compare_padding_and_overflow() {
+        // Zero-padding: missing components compare as 0.
+        assert!(!update_is_available("4.5", "4.5.0"));
+        assert!(!update_is_available("4.5.0", "4.5"));
+        assert!(update_is_available("V4", "V4.0.1"));
+        assert!(update_is_available("V4.9", "V5"));
+        // Python requires both sides to have recognisable parts.
+        assert!(!update_is_available("", "V1"));
+        assert!(!update_is_available("V1", ""));
+        assert!(!update_is_available("VV4", "V5"));
+        // Saturating overflow: MAX+1 collapses onto MAX, so no update.
+        assert!(!update_is_available(
+            "V18446744073709551615",
+            "V18446744073709551616"
+        ));
+    }
+
+    #[tokio::test]
+    async fn check_update_uses_cache_within_interval() {
+        // Cached latest + fresh last-check: the cache branch answers
+        // with source=Cache and checked_at=last_check, no network.
+        // (The remote/force branches need a live GitHub probe and stay
+        // manual-acceptance, as before.)
+        let data = tempfile::tempdir().unwrap();
+        let mut settings = make_settings(data.path());
+        settings.set_string(keys::LUMACORE_LATEST_VERSION, "V9");
+        let last_check = now_unix_secs();
+        settings.set_string(keys::LUMACORE_LAST_CHECK, &format!("{last_check}"));
+
+        let status = check_update(&mut settings).await;
+        assert_eq!(status.source, CheckSource::Cache);
+        assert_eq!(status.checked_at, last_check);
+        assert_eq!(status.latest.as_deref(), Some("V9"));
+        assert_eq!(status.installed, None);
+        assert!(!status.update_available);
     }
 }
