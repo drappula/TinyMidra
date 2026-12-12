@@ -21,6 +21,7 @@
 //! `_trionine_depotkeys` and `_seed_free_manifest` there).
 
 use crate::datasets::{Metadata, py_bool, py_str_or};
+use crate::manifest::has_manifest_magic;
 use crate::{
     LuaBundle, ManifestFile, ProviderError, bundle_from_lua_text, bundle_from_zip_bytes,
     is_digit_str,
@@ -78,11 +79,6 @@ const MH_LUA_TIMEOUT: Duration = Duration::from_secs(8);
 /// the 64 MiB default cap (`sff/network/manifest_transport.py`).
 const SEED_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_SEED_BYTES: usize = 64 * 1024 * 1024;
-/// Little-endian `0x71F617D0` payload magic (`_MANIFEST_MAGIC_BYTES`
-/// in `sff/manifest/crypto.py`). Task 18 owns the shared
-/// `manifest::has_manifest_magic`; until it lands, the bytes check
-/// lives here (same semantics, pinned by tests).
-const MANIFEST_MAGIC: [u8; 4] = [0xD0, 0x17, 0xF6, 0x71];
 
 /// Endpoint templates for the cascade; production uses the consts
 /// above, tests point them at a wiremock server.
@@ -529,10 +525,13 @@ async fn seed_pins(
     manifests
 }
 
-/// Python's `decode_exact` narrowed to the pre-Task-18 check: raw
-/// magic-carrying bytes pass through; zip-wrapped bodies unwrap via
-/// the named member (or the sole member, for CDN containers).
-/// Embedded depot/gid identity validation belongs to Task 18/20.
+/// Python's `decode_exact` narrowed to the magic check: raw
+/// magic-carrying bytes pass through; zip-wrapped bodies unwrap
+/// via the named member (or the sole member, for CDN containers).
+/// The shared payload-magic test is `manifest::has_manifest_magic`
+/// (Task 18, `crypto.py`); embedded depot/gid identity validation
+/// (`identity.py::validate_manifest`) is still narrowed out here
+/// pending Tasks 11b/20 — seeding stays best-effort.
 fn decode_seeded_manifest(raw: &[u8], depot_id: &str, gid: &str) -> Option<Vec<u8>> {
     use std::io::Read;
 
@@ -578,13 +577,6 @@ fn decode_seeded_manifest(raw: &[u8], depot_id: &str, gid: &str) -> Option<Vec<u
     } else {
         None
     }
-}
-
-/// True when the bytes start with the Steam manifest payload magic
-/// (`crypto.py::has_manifest_magic`, bytes form). HTML/error bodies
-/// saved as manifests fail this check.
-fn has_manifest_magic(bytes: &[u8]) -> bool {
-    bytes.len() >= MANIFEST_MAGIC.len() && bytes[..MANIFEST_MAGIC.len()] == MANIFEST_MAGIC
 }
 
 /// `setManifestid(<depot>,"<gid>")` pins in Lua text, mirroring the
