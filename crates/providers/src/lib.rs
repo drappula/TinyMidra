@@ -17,3 +17,5 @@
 // along with NeoMidra.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Provider clients and install orchestration for NeoMidra.
+
+pub mod datasets;
