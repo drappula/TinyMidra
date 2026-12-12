@@ -17,3 +17,5 @@
 // along with NeoMidra.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Core settings, Steam storage, and library logic for NeoMidra.
+
+pub mod secrets;
