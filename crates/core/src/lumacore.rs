@@ -29,9 +29,9 @@
 //! Progress strings mirror Python's `_progress` calls: every message is
 //! logged at info level, then forwarded to the caller's closure.
 //!
-//! One deliberate deviation from Python: a job whose Steam binary is
-//! missing entirely also lands in `PrewarmOutcome.absent` (Python only
-//! records 404s there). Flagged for the controller; see the task report.
+//! `PrewarmOutcome.absent` records only labels the pattern tree
+//! answered 404 for, exactly like Python; a missing Steam binary just
+//! clears `complete`.
 
 use crate::settings::{Settings, keys};
 use sha2::{Digest, Sha256};
@@ -155,8 +155,17 @@ fn normalise_version(raw: &str) -> String {
         return String::new();
     }
     let mut token = raw.trim().to_string();
-    if token.len() >= "lumacore".len() && token[..8].eq_ignore_ascii_case("lumacore") {
-        token = token[8..].trim().to_string();
+    // Probe with `get(..8)`, never slicing directly: byte index 8 can
+    // fall inside a multibyte character (Python indexes by code point
+    // and simply does not match the label there). On `None` the token
+    // falls through unmodified, as in Python.
+    if token
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("lumacore"))
+    {
+        if let Some(rest) = token.get(8..) {
+            token = rest.trim().to_string();
+        }
     }
     if token.starts_with('v') || token.starts_with('V') {
         token = format!("V{}", &token[1..]);
@@ -267,9 +276,12 @@ async fn fetch_latest_release_tag_inner(timeout_secs: u64) -> Option<String> {
         .await
         .ok()?;
     let payload: serde_json::Value = response.error_for_status().ok()?.json().await.ok()?;
+    // Python: `payload.get("tag_name") or payload.get("name") or ""` —
+    // an empty tag falls through to the release name, like a missing one.
     let raw = payload
         .get("tag_name")
         .and_then(|v| v.as_str())
+        .filter(|tag| !tag.is_empty())
         .or_else(|| payload.get("name").and_then(|v| v.as_str()))
         .unwrap_or("");
     let normalised = normalise_version(raw);
@@ -344,7 +356,8 @@ fn steam_running() -> bool {
 }
 
 /// Mirror of the Steam-close block at the top of `install_lumacore`:
-/// `taskkill /F /IM steam.exe`, poll up to 30 s, then a 3 s settle.
+/// `taskkill /F /IM steam.exe` (10 s timeout, as in `SteamProcess.kill`),
+/// poll up to 30 s, then a 3 s settle.
 fn close_steam(progress: &(dyn Fn(String) + Sync)) -> Result<(), LumacoreError> {
     if !steam_running() {
         return Ok(());
@@ -353,15 +366,27 @@ fn close_steam(progress: &(dyn Fn(String) + Sync)) -> Result<(), LumacoreError> 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        if let Err(err) = std::process::Command::new("taskkill")
-            .args(["/F", "/IM", "steam.exe"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            report(progress, format!("Could not close Steam: {err}"));
-            return Err(LumacoreError::Message(format!(
-                "Failed to close Steam: {err}"
-            )));
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/F", "/IM", "steam.exe"])
+            .creation_flags(CREATE_NO_WINDOW);
+        // Mirror `SteamProcess.kill()`: 10 s timeout, and every failure
+        // (non-zero exit other than 128 "not found", timeout, spawn
+        // error) falls through to the 30 s poll below — the poll, not
+        // taskkill's exit status, decides success.
+        match run_with_timeout(cmd, Duration::from_secs(10)) {
+            Ok(output) if matches!(output.code, Some(0) | Some(128)) => {}
+            Ok(output) => {
+                tracing::debug!(
+                    "taskkill exited with {:?}; polling for Steam to exit",
+                    output.code
+                );
+            }
+            Err(CmdError::Timeout) => {
+                tracing::debug!("taskkill timed out; polling for Steam to exit");
+            }
+            Err(CmdError::Io(err)) => {
+                tracing::debug!("taskkill failed: {err}; polling for Steam to exit");
+            }
         }
     }
     let mut waited = 0.0f64;
@@ -575,7 +600,6 @@ fn prewarm_core(steam_path: &Path, progress: Option<&(dyn Fn(String) + Sync)>) -
                 format!("Pattern cache skipped for {label}: Steam DLL not found."),
             );
             complete = false;
-            absent.push(label.to_string());
             continue;
         }
         let sha = match sha256_file(&binary_path) {
@@ -1500,10 +1524,13 @@ mod tests {
     }
 
     #[test]
-    fn prewarm_reports_absent_for_empty_steam_dir() {
+    fn prewarm_missing_binaries_marks_incomplete_not_absent() {
         // LumaCore present (so the startup guard passes) but none of the
         // Steam binaries the pattern cache is keyed to. No network is
         // touched: every job short-circuits on the missing binary.
+        // Python records labels in `absent` only on a pattern-tree 404;
+        // missing binaries just clear `complete` (controller ruling,
+        // fix round 1 — the original brief sketch was wrong here).
         let steam = tempfile::tempdir().unwrap();
         std::fs::write(steam.path().join("LumaCore.dll"), b"").unwrap();
 
@@ -1511,14 +1538,24 @@ mod tests {
         assert!(!outcome.complete);
         assert_eq!(outcome.wrote, 0);
         assert!(
-            outcome.absent.iter().any(|label| label == "steamclient"),
-            "absent: {:?}",
+            outcome.absent.is_empty(),
+            "missing binaries must not land in absent: {:?}",
             outcome.absent
         );
-        assert!(
-            outcome.absent.iter().any(|label| label == "steamui"),
-            "absent: {:?}",
-            outcome.absent
-        );
+    }
+
+    #[test]
+    fn normalise_version_multibyte_leading_input_does_not_panic() {
+        // Regression: probing the first 8 bytes for the "lumacore" label
+        // must not slice mid-character. "€€€V4" puts byte index 8 inside
+        // the third € (3 bytes each). Python's `_normalise_lc_version`
+        // (code-point indexing) returns such input trimmed but otherwise
+        // unmodified: it neither starts with "lumacore" nor with v/V.
+        assert_eq!(normalise_version("€€€V4"), "€€€V4");
+        assert_eq!(normalise_version("  €€€V4  "), "€€€V4");
+        // The ASCII label path still works.
+        assert_eq!(normalise_version("LumaCore V4"), "V4");
+        assert_eq!(normalise_version("lumacore v9"), "V9");
+        assert_eq!(normalise_version("  v10 "), "V10");
     }
 }
