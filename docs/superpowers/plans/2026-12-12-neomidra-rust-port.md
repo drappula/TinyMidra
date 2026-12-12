@@ -132,7 +132,7 @@ version = "0.1.0"
 Every `.rs` file starts with this exact block (the Python repo's header, `//` comments):
 ```rust
 // NeoMidra - Steam game setup and manifest tool
-// Copyright (c) 2025-2026 Midrag (https://github.com/Midrags)
+// Copyright (c) 2025-2026 drappula (https://github.com/drappula)
 //
 // This file is part of NeoMidra.
 //
