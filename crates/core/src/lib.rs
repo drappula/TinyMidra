@@ -20,4 +20,5 @@
 
 pub mod secrets;
 pub mod settings;
+pub mod steam_path;
 pub mod storage;
