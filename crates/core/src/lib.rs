@@ -19,7 +19,9 @@
 //! Core settings, Steam storage, and library logic for NeoMidra.
 
 pub mod library;
+pub mod lumacore;
 pub mod online_fix;
+pub mod provider_credentials;
 pub mod remove;
 pub mod secrets;
 pub mod settings;

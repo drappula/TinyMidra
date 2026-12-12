@@ -1,0 +1,1524 @@
+// NeoMidra - Steam game setup and manifest tool
+// Copyright (c) 2025-2026 drappula (https://github.com/drappula)
+//
+// This file is part of NeoMidra.
+//
+// NeoMidra is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// NeoMidra is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with NeoMidra.  If not, see <https://www.gnu.org/licenses/>.
+
+//! LumaCore version check, installation, and pattern-cache prewarm.
+//!
+//! Transliterates `sff/lumacore/lumacore_setup.py`
+//! (`check_for_lumacore_update`, `get_installed_lumacore_version`,
+//! `remember_installed_lumacore_version`, `install_lumacore`,
+//! `prewarm_pattern_cache_if_missing` / `_prewarm_lumacore_patterns`).
+//! The legacy GreenLuma removal lists live in that module
+//! (`_GL_ROOT_FILES`, `_GL_BIN_FILES`, `_GL_ROOT_DIRS`,
+//! `_LC_RESET_FILES`) and are copied verbatim below.
+//!
+//! Progress strings mirror Python's `_progress` calls: every message is
+//! logged at info level, then forwarded to the caller's closure.
+//!
+//! One deliberate deviation from Python: a job whose Steam binary is
+//! missing entirely also lands in `PrewarmOutcome.absent` (Python only
+//! records 404s there). Flagged for the controller; see the task report.
+
+use crate::settings::{Settings, keys};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const RELEASE_API: &str = "https://api.github.com/repos/drappula/LumaCore/releases/latest";
+const PATTERN_REPO_RAW: &str =
+    "https://raw.githubusercontent.com/michelegoku3/MigoReleases/pattern";
+
+const LC_DLLS: [&str; 3] = ["xinput1_4.dll", "LumaCore.dll", "LumaCorePayload.dll"];
+
+const GL_MARKER: &str = ".steamidra_gl_cleaned";
+const LEGACY_MARKER_DIR: &str = "lumacore";
+const LEGACY_MARKER_NAME: &str = ".gl_cleaned";
+
+const GL_ROOT_FILES: [&str; 9] = [
+    "GreenLuma_2024_x64.dll",
+    "GreenLuma_2024_x86.dll",
+    "GreenLuma_2025_x64.dll",
+    "GreenLuma_2025_x86.dll",
+    "GreenLuma.dll",
+    "GreenLumaSettings_2025.exe",
+    "DLLInjector.exe",
+    "DLLInjector.ini",
+    "SteamKillInject.exe",
+];
+
+const GL_BIN_FILES: [&str; 1] = ["x86launcher.exe"];
+
+const GL_ROOT_DIRS: [&str; 2] = ["AppList", "GreenLuma2025_Files"];
+
+const LC_RESET_FILES: [(&str, &str); 5] = [
+    // dwmapi.dll is legacy cleanup only: removed when found, never installed.
+    ("", "dwmapi.dll"),
+    ("", "xinput1_4.dll"),
+    ("", "LumaCore.dll"),
+    ("", "LumaCorePayload.dll"),
+    ("bin", "lcoverlay.dll"),
+];
+
+/// Six hours between remote version probes, as in Python.
+const VERSION_CHECK_INTERVAL_SECS: f64 = 6.0 * 60.0 * 60.0;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Result of [`check_update`]; mirrors the dict returned by Python's
+/// `check_for_lumacore_update` (empty versions become `None`).
+pub struct LcStatus {
+    pub installed: Option<String>,
+    pub latest: Option<String>,
+    pub update_available: bool,
+}
+
+/// Errors returned by [`install`]. Python's `install_lumacore` returns
+/// `(success, message)` pairs; the message strings are preserved verbatim.
+#[derive(Debug)]
+pub enum LumacoreError {
+    Message(String),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for LumacoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Message(msg) => write!(f, "{msg}"),
+            Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for LumacoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Message(_) => None,
+            Self::Io(err) => Some(err),
+        }
+    }
+}
+
+impl From<std::io::Error> for LumacoreError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<String> for LumacoreError {
+    fn from(msg: String) -> Self {
+        Self::Message(msg)
+    }
+}
+
+/// Outcome of [`prewarm_pattern_cache`], mirroring Python's
+/// `(complete, wrote, absent)` tuple.
+pub struct PrewarmOutcome {
+    pub complete: bool,
+    pub wrote: usize,
+    pub absent: Vec<String>,
+}
+
+fn report(progress: &(dyn Fn(String) + Sync), msg: String) {
+    tracing::info!("{msg}");
+    progress(msg);
+}
+
+fn report_opt(progress: Option<&(dyn Fn(String) + Sync)>, msg: String) {
+    tracing::info!("{msg}");
+    if let Some(progress) = progress {
+        progress(msg);
+    }
+}
+
+// ── Version handling ────────────────────────────────────────────────────
+
+/// Mirror of Python's `_normalise_lc_version`: trim, drop a leading
+/// "LumaCore" label, uppercase the leading V.
+fn normalise_version(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut token = raw.trim().to_string();
+    if token.len() >= "lumacore".len() && token[..8].eq_ignore_ascii_case("lumacore") {
+        token = token[8..].trim().to_string();
+    }
+    if token.starts_with('v') || token.starts_with('V') {
+        token = format!("V{}", &token[1..]);
+    }
+    token
+}
+
+/// Mirror of Python's `_lc_version_parts`: digits-and-dots versions split
+/// into integers; anything else is unrecognised (empty). Manual
+/// equivalent of the `V?[0-9]+(?:\.[0-9]+)*` fullmatch.
+fn version_parts(raw: &str) -> Vec<u64> {
+    let version = normalise_version(raw);
+    if version.is_empty() {
+        return Vec::new();
+    }
+    let digits = version.strip_prefix('V').unwrap_or(&version);
+    let mut parts = Vec::new();
+    for part in digits.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            tracing::debug!("Unrecognised LumaCore version: {raw:?}");
+            return Vec::new();
+        }
+        // Saturate on overflow; real tags ("V37") are tiny, and Python's
+        // arbitrary-precision ints only matter for absurd inputs.
+        parts.push(part.parse::<u64>().unwrap_or(u64::MAX));
+    }
+    parts
+}
+
+fn update_is_available(installed: &str, latest: &str) -> bool {
+    let mut installed_parts = version_parts(installed);
+    let mut latest_parts = version_parts(latest);
+    if installed_parts.is_empty() || latest_parts.is_empty() {
+        return false;
+    }
+    let width = installed_parts.len().max(latest_parts.len());
+    installed_parts.resize(width, 0);
+    latest_parts.resize(width, 0);
+    installed_parts < latest_parts
+}
+
+fn now_unix_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn parse_last_check(settings: &Settings) -> f64 {
+    use rmpv::Value;
+    match settings.raw_get(keys::LUMACORE_LAST_CHECK) {
+        Some(Value::String(s)) => s.as_str().and_then(|t| t.parse().ok()).unwrap_or(0.0),
+        Some(Value::Integer(i)) => i.as_f64().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Mirror of Python's `get_installed_lumacore_version`: the cached
+/// setting wins only while every installed DLL is still on disk;
+/// otherwise fall back to LumaCore's own `status.json`.
+fn get_installed_version(settings: &Settings, steam_path: Option<&Path>) -> String {
+    let Some(steam_path) = steam_path else {
+        return String::new();
+    };
+    for dll in LC_DLLS {
+        if !steam_path.join(dll).is_file() {
+            return String::new();
+        }
+    }
+    if let Some(saved) = settings.get_string(keys::LUMACORE_INSTALLED_VERSION) {
+        if !saved.is_empty() {
+            return normalise_version(&saved);
+        }
+    }
+    let status_path = steam_path.join("lumacore/status.json");
+    if let Ok(text) = std::fs::read_to_string(&status_path) {
+        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(version) = payload
+                .get("lumacore_version")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                return normalise_version(version);
+            }
+        }
+    }
+    String::new()
+}
+
+async fn fetch_latest_release_tag(timeout_secs: u64) -> Option<String> {
+    let fetched = fetch_latest_release_tag_inner(timeout_secs).await;
+    if fetched.is_none() {
+        tracing::debug!("LumaCore release tag fetch failed");
+    }
+    fetched
+}
+
+async fn fetch_latest_release_tag_inner(timeout_secs: u64) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .ok()?;
+    let response = client
+        .get(RELEASE_API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .ok()?;
+    let payload: serde_json::Value = response.error_for_status().ok()?.json().await.ok()?;
+    let raw = payload
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .or_else(|| payload.get("name").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let normalised = normalise_version(raw);
+    (!normalised.is_empty()).then_some(normalised)
+}
+
+/// Compare the installed LumaCore version against the latest GitHub
+/// release, honouring the 6-hour cache cooldown exactly like Python's
+/// `check_for_lumacore_update` (with `force=False`). Successful remote
+/// probes persist `lumacore_latest_version` / `lumacore_last_check` and
+/// save the settings file, mirroring Python's `set_setting`.
+pub async fn check_update(settings: &mut Settings) -> LcStatus {
+    let steam_path = settings.steam_path();
+    let installed = get_installed_version(settings, steam_path.as_deref());
+    let cached_latest = normalise_version(
+        settings
+            .get_string(keys::LUMACORE_LATEST_VERSION)
+            .as_deref()
+            .unwrap_or(""),
+    );
+    let last_check = parse_last_check(settings);
+    let now = now_unix_secs();
+
+    let use_cache = !cached_latest.is_empty() && (now - last_check) < VERSION_CHECK_INTERVAL_SECS;
+    let latest = if use_cache {
+        cached_latest
+    } else {
+        match fetch_latest_release_tag(10).await {
+            Some(fetched) => {
+                settings.set_string(keys::LUMACORE_LATEST_VERSION, &fetched);
+                settings.set_string(keys::LUMACORE_LAST_CHECK, &format!("{now}"));
+                if let Err(err) = settings.save() {
+                    tracing::warn!("Failed to save LumaCore version check in settings: {err}");
+                }
+                fetched
+            }
+            None => cached_latest,
+        }
+    };
+
+    let update_available = update_is_available(&installed, &latest);
+    tracing::debug!(
+        "LumaCore version check: installed={installed} latest={latest} update_available={update_available}"
+    );
+    LcStatus {
+        installed: (!installed.is_empty()).then_some(installed),
+        latest: (!latest.is_empty()).then_some(latest),
+        update_available,
+    }
+}
+
+// ── Steam process handling ──────────────────────────────────────────────
+
+#[cfg(windows)]
+fn steam_running() -> bool {
+    use std::os::windows::process::CommandExt;
+    match std::process::Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq steam.exe", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(output) => String::from_utf8_lossy(&output.stdout)
+            .to_lowercase()
+            .contains("steam.exe"),
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn steam_running() -> bool {
+    false
+}
+
+/// Mirror of the Steam-close block at the top of `install_lumacore`:
+/// `taskkill /F /IM steam.exe`, poll up to 30 s, then a 3 s settle.
+fn close_steam(progress: &(dyn Fn(String) + Sync)) -> Result<(), LumacoreError> {
+    if !steam_running() {
+        return Ok(());
+    }
+    report(progress, "Closing Steam...".to_string());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Err(err) = std::process::Command::new("taskkill")
+            .args(["/F", "/IM", "steam.exe"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            report(progress, format!("Could not close Steam: {err}"));
+            return Err(LumacoreError::Message(format!(
+                "Failed to close Steam: {err}"
+            )));
+        }
+    }
+    let mut waited = 0.0f64;
+    while steam_running() && waited < 30.0 {
+        std::thread::sleep(Duration::from_millis(500));
+        waited += 0.5;
+    }
+    if steam_running() {
+        let msg = "Steam is still running after 30 seconds. Close it manually and try again.";
+        report(progress, msg.to_string());
+        tracing::error!("{msg}");
+        return Err(LumacoreError::Message(msg.to_string()));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    report(progress, "Steam closed.".to_string());
+    Ok(())
+}
+
+// ── Legacy GreenLuma cleanup ────────────────────────────────────────────
+
+fn gl_marker_path(steam_path: &Path) -> PathBuf {
+    steam_path.join(GL_MARKER)
+}
+
+fn migrate_legacy_marker(steam_path: &Path, progress: &(dyn Fn(String) + Sync)) {
+    let legacy = steam_path.join(LEGACY_MARKER_DIR).join(LEGACY_MARKER_NAME);
+    if !legacy.is_file() {
+        return;
+    }
+    let new_marker = gl_marker_path(steam_path);
+    let migrated = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&new_marker)
+        .and_then(|_| std::fs::remove_file(&legacy));
+    match migrated {
+        Ok(()) => report(
+            progress,
+            "Migrated legacy GL-cleanup marker out of lumacore/.".to_string(),
+        ),
+        Err(err) => {
+            report(progress, format!("Could not migrate legacy marker: {err}"));
+            return;
+        }
+    }
+    let legacy_dir = steam_path.join(LEGACY_MARKER_DIR);
+    let empty = legacy_dir.is_dir()
+        && std::fs::read_dir(&legacy_dir).is_ok_and(|mut entries| entries.next().is_none());
+    if empty && std::fs::remove_dir(&legacy_dir).is_ok() {
+        report(
+            progress,
+            "Removed empty legacy lumacore/ folder.".to_string(),
+        );
+    }
+}
+
+fn run_gl_cleanup(steam_path: &Path, progress: &(dyn Fn(String) + Sync)) {
+    report(progress, "Removing GreenLuma files...".to_string());
+
+    for name in GL_ROOT_FILES {
+        let target = steam_path.join(name);
+        if target.exists() {
+            match std::fs::remove_file(&target) {
+                Ok(()) => report(progress, format!("Removed {name}")),
+                Err(err) => report(progress, format!("Could not remove {name}: {err}")),
+            }
+        }
+    }
+
+    let bin_dir = steam_path.join("bin");
+    for name in GL_BIN_FILES {
+        let target = bin_dir.join(name);
+        if target.exists() {
+            match std::fs::remove_file(&target) {
+                Ok(()) => report(progress, format!("Removed bin/{name}")),
+                Err(err) => report(progress, format!("Could not remove bin/{name}: {err}")),
+            }
+        }
+    }
+
+    for name in GL_ROOT_DIRS {
+        let target = steam_path.join(name);
+        if target.is_dir() {
+            match std::fs::remove_dir_all(&target) {
+                Ok(()) => report(progress, format!("Removed folder {name}/")),
+                Err(err) => report(progress, format!("Could not remove folder {name}/: {err}")),
+            }
+        }
+    }
+}
+
+fn reset_lumacore_files(steam_path: &Path, progress: &(dyn Fn(String) + Sync)) {
+    for (subdir, name) in LC_RESET_FILES {
+        let target = if subdir.is_empty() {
+            steam_path.join(name)
+        } else {
+            steam_path.join(subdir).join(name)
+        };
+        if target.exists() {
+            let label = if subdir.is_empty() {
+                name.to_string()
+            } else {
+                format!("{subdir}/{name}")
+            };
+            match std::fs::remove_file(&target) {
+                Ok(()) => report(progress, format!("Removed old {label}")),
+                Err(err) => report(progress, format!("Could not remove {label}: {err}")),
+            }
+        }
+    }
+}
+
+// ── Pattern cache prewarm ───────────────────────────────────────────────
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn looks_like_pattern_toml(body: &str, subdir: &str) -> bool {
+    if body.len() < 16 || body.len() > 1024 * 1024 {
+        return false;
+    }
+    if subdir == "steamclientipc" {
+        return body.contains("interface_id") && body.contains("funcHash");
+    }
+    body.contains("rva") && body.contains("sig")
+}
+
+enum PatternFetch {
+    Body(String),
+    /// 404: the pattern tree has nothing for this Steam build.
+    Absent,
+    /// Network/server trouble (not proof the build is unsupported).
+    Error,
+}
+
+fn download_pattern_body_sync(subdir: &str, sha: &str, remote_dir: &str) -> PatternFetch {
+    if remote_dir.is_empty() {
+        return PatternFetch::Error;
+    }
+    let url = format!("{PATTERN_REPO_RAW}/{remote_dir}/{sha}.toml");
+    let response = ureq::get(&url)
+        .set("Cache-Control", "no-cache")
+        .set("Accept", "text/plain,*/*")
+        .timeout(Duration::from_secs(10))
+        .call();
+    match response {
+        Ok(response) => {
+            let mut bytes = Vec::new();
+            if response.into_reader().read_to_end(&mut bytes).is_err() {
+                return PatternFetch::Error;
+            }
+            match String::from_utf8(bytes) {
+                Ok(body) if looks_like_pattern_toml(&body, subdir) => PatternFetch::Body(body),
+                _ => PatternFetch::Error,
+            }
+        }
+        Err(ureq::Error::Status(404, _)) => PatternFetch::Absent,
+        Err(_) => PatternFetch::Error,
+    }
+}
+
+fn write_pattern_cache(target: &Path, body: &str) -> std::io::Result<()> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "pattern.toml".to_string());
+    let temporary = target.with_file_name(format!("{file_name}.tmp"));
+    std::fs::write(&temporary, body)?;
+    std::fs::rename(&temporary, target)
+}
+
+/// Mirror of `_prewarm_lumacore_patterns`: best-effort cache fill,
+/// returning `(all_ready, files_written, labels_with_no_pattern)`.
+fn prewarm_core(steam_path: &Path, progress: Option<&(dyn Fn(String) + Sync)>) -> PrewarmOutcome {
+    // (label, binary, local subdir, remote folder)
+    let jobs: [(&str, &str, &str, &str); 3] = [
+        ("steamclient", "steamclient64.dll", "", "steamclient"),
+        ("steamui", "steamui.dll", "", "steamui"),
+        (
+            "steamclient IPC",
+            "steamclient64.dll",
+            "steamclientipc",
+            "steamclientipc",
+        ),
+    ];
+    let cache_root = steam_path.join("lumacore/pattern");
+    let mut complete = true;
+    let mut wrote = 0usize;
+    let mut absent: Vec<String> = Vec::new();
+
+    for (label, binary_name, subdir, remote_dir) in jobs {
+        let binary_path = steam_path.join(binary_name);
+        if !binary_path.is_file() {
+            report_opt(
+                progress,
+                format!("Pattern cache skipped for {label}: Steam DLL not found."),
+            );
+            complete = false;
+            absent.push(label.to_string());
+            continue;
+        }
+        let sha = match sha256_file(&binary_path) {
+            Ok(sha) => sha,
+            Err(err) => {
+                report_opt(
+                    progress,
+                    format!("Pattern cache skipped for {label}: {err}"),
+                );
+                complete = false;
+                continue;
+            }
+        };
+
+        let target_dir = if subdir.is_empty() {
+            cache_root.clone()
+        } else {
+            cache_root.join(subdir)
+        };
+        let target = target_dir.join(format!("{sha}.toml"));
+        let ready = target.is_file()
+            && std::fs::metadata(&target)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+        if ready {
+            report_opt(progress, format!("Pattern cache ready for {label}."));
+            continue;
+        }
+
+        match download_pattern_body_sync(subdir, &sha, remote_dir) {
+            PatternFetch::Body(body) => match write_pattern_cache(&target, &body) {
+                Ok(()) => {
+                    wrote += 1;
+                    report_opt(progress, format!("Pattern cache prewarmed for {label}."));
+                }
+                Err(err) => {
+                    report_opt(
+                        progress,
+                        format!("Pattern cache write failed for {label}: {err}"),
+                    );
+                    complete = false;
+                }
+            },
+            PatternFetch::Absent => {
+                absent.push(label.to_string());
+                report_opt(
+                    progress,
+                    format!("Pattern cache prewarm missed for {label}."),
+                );
+                complete = false;
+            }
+            PatternFetch::Error => {
+                report_opt(
+                    progress,
+                    format!("Pattern cache prewarm missed for {label}."),
+                );
+                complete = false;
+            }
+        }
+    }
+
+    PrewarmOutcome {
+        complete,
+        wrote,
+        absent,
+    }
+}
+
+/// Run at app startup — fill missing LumaCore pattern TOMLs for the
+/// current Steam client build if LumaCore is installed. No-op otherwise.
+/// Mirror of `prewarm_pattern_cache_if_missing`.
+pub fn prewarm_pattern_cache(steam_path: &Path) -> PrewarmOutcome {
+    let installed =
+        steam_path.join("LumaCore.dll").is_file() || steam_path.join("xinput1_4.dll").is_file();
+    if !installed {
+        return PrewarmOutcome {
+            complete: true,
+            wrote: 0,
+            absent: Vec::new(),
+        };
+    }
+    prewarm_core(steam_path, None)
+}
+
+// ── Release download and extraction ─────────────────────────────────────
+
+struct ReleaseAsset {
+    url: String,
+    name: String,
+}
+
+/// Mirror of `_fetch_release_asset(variant="release")`.
+async fn fetch_release_asset() -> Option<ReleaseAsset> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let response = client
+        .get(RELEASE_API)
+        .header("Accept", "application/vnd.github+json")
+        .header("Cache-Control", "no-cache")
+        .send()
+        .await
+        .ok()?;
+    let payload: serde_json::Value = response.error_for_status().ok()?.json().await.ok()?;
+    let tag = payload
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("?");
+    let assets = payload.get("assets").and_then(|v| v.as_array())?;
+    let asset_name = |asset: &serde_json::Value| {
+        asset
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let asset_url = |asset: &serde_json::Value| {
+        asset
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    for priority_name in ["release.zip", "release.rar"] {
+        for asset in assets {
+            let name = asset_name(asset);
+            if name.to_lowercase() == priority_name {
+                tracing::debug!("LumaCore release asset: {name} (tag={tag})");
+                return Some(ReleaseAsset {
+                    url: asset_url(asset),
+                    name,
+                });
+            }
+        }
+    }
+    for asset in assets {
+        let name = asset_name(asset);
+        let lower = name.to_lowercase();
+        if lower.ends_with(".zip") && lower.starts_with("release") {
+            tracing::debug!("LumaCore release asset (loose match): {name} (tag={tag})");
+            return Some(ReleaseAsset {
+                url: asset_url(asset),
+                name,
+            });
+        }
+    }
+    for asset in assets {
+        let name = asset_name(asset);
+        let lower = name.to_lowercase();
+        if lower.ends_with(".zip") && !lower.contains("source code") {
+            tracing::debug!("LumaCore release asset (fallback): {name} (tag={tag})");
+            return Some(ReleaseAsset {
+                url: asset_url(asset),
+                name,
+            });
+        }
+    }
+    None
+}
+
+async fn download_to_file(
+    url: &str,
+    dest: &Path,
+    progress: &(dyn Fn(String) + Sync),
+) -> Result<(), LumacoreError> {
+    fn failed(msg: String) -> LumacoreError {
+        LumacoreError::Message(format!("Download failed: {msg}"))
+    }
+    let client = reqwest::Client::builder()
+        .build()
+        .map_err(|err| failed(err.to_string()))?;
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|err| failed(err.to_string()))?;
+    response = response
+        .error_for_status()
+        .map_err(|err| failed(err.to_string()))?;
+    let total = response.content_length().unwrap_or(0);
+    let mut file = std::fs::File::create(dest).map_err(|err| failed(err.to_string()))?;
+    let mut downloaded: u64 = 0;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| failed(err.to_string()))?
+    {
+        file.write_all(&chunk)
+            .map_err(|err| failed(err.to_string()))?;
+        downloaded += chunk.len() as u64;
+        if total > 0 {
+            report(
+                progress,
+                format!("Downloading... {}%", downloaded * 100 / total),
+            );
+        }
+    }
+    file.flush().map_err(|err| failed(err.to_string()))?;
+    Ok(())
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
+    for _ in 0..16 {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}{}.{}.{counter}",
+            std::process::id(),
+            nanos
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temp directory",
+    ))
+}
+
+fn no_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+enum CmdError {
+    Io(std::io::Error),
+    Timeout,
+}
+
+struct CmdOutput {
+    code: Option<i32>,
+    stderr: Vec<u8>,
+}
+
+/// Run a command capturing output, with a wall-clock timeout (std has no
+/// wait-with-timeout; poll `try_wait` while reader threads drain the
+/// pipes so a chatty extractor cannot deadlock on a full pipe buffer).
+fn run_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> Result<CmdOutput, CmdError> {
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(CmdError::Io)?;
+    let stdout_thread = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_thread = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                return Err(CmdError::Io(err));
+            }
+        }
+    };
+
+    let _ = stdout_thread.map(|t| t.join().unwrap_or_default());
+    let stderr = stderr_thread
+        .map(|t| t.join().unwrap_or_default())
+        .unwrap_or_default();
+    match status {
+        Some(status) => Ok(CmdOutput {
+            code: status.code(),
+            stderr,
+        }),
+        None => Err(CmdError::Timeout),
+    }
+}
+
+/// Minimal `shutil.which` for the bare extractor names (PATH + PATHEXT).
+fn which_cmd(name: &str) -> Option<PathBuf> {
+    let candidate = Path::new(name);
+    if candidate.is_absolute() || name.contains('/') || name.contains('\\') {
+        return candidate.is_file().then_some(candidate.to_path_buf());
+    }
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+    let mut extensions: Vec<String> = vec![String::new()];
+    extensions.extend(pathext.split(';').map(|e| e.to_string()));
+    for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
+        for ext in &extensions {
+            let path = dir.join(format!("{name}{ext}"));
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Mirror of `_find_extractor`.
+fn find_extractor() -> (String, String) {
+    const CANDIDATES: [(&str, &str); 8] = [
+        ("7z", "7z"),
+        ("7zz", "7z"),
+        (r"C:\Program Files\7-Zip\7z.exe", "7z"),
+        (r"C:\Program Files (x86)\7-Zip\7z.exe", "7z"),
+        (r"C:\Program Files\WinRAR\WinRAR.exe", "winrar"),
+        (r"C:\Program Files (x86)\WinRAR\WinRAR.exe", "winrar"),
+        ("WinRAR", "winrar"),
+        ("unrar", "unrar"),
+    ];
+    for (candidate, tool_type) in CANDIDATES {
+        if tool_type == "winrar" || tool_type == "unrar" {
+            if Path::new(candidate).is_absolute() {
+                if Path::new(candidate).is_file() {
+                    return (candidate.to_string(), tool_type.to_string());
+                }
+            } else if let Some(found) = which_cmd(candidate) {
+                return (found.to_string_lossy().into_owned(), tool_type.to_string());
+            }
+            continue;
+        }
+        let mut cmd = std::process::Command::new(candidate);
+        cmd.arg("--help");
+        no_window(&mut cmd);
+        if let Ok(output) = run_with_timeout(cmd, Duration::from_secs(5)) {
+            if matches!(output.code, Some(0) | Some(1)) {
+                return (candidate.to_string(), tool_type.to_string());
+            }
+        }
+    }
+    (String::new(), String::new())
+}
+
+fn collect_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// Mirror of `_extract_dlls_via_subprocess`.
+fn extract_via_subprocess(
+    archive: &Path,
+    steam_path: &Path,
+    progress: &(dyn Fn(String) + Sync),
+) -> bool {
+    let (exe, tool_type) = find_extractor();
+    if exe.is_empty() {
+        report(
+            progress,
+            "No external extractor found. Install 7-Zip or WinRAR.".to_string(),
+        );
+        return false;
+    }
+    let exe_name = Path::new(&exe)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| exe.clone());
+    report(progress, format!("Using {exe_name} for extraction..."));
+
+    let Ok(tmp) = unique_temp_dir("sff_lc_ext_") else {
+        report(
+            progress,
+            "Extraction subprocess failed: could not create temp directory".to_string(),
+        );
+        return false;
+    };
+    let cleanup = |tmp: &Path| {
+        let _ = std::fs::remove_dir_all(tmp);
+    };
+
+    let mut cmd = std::process::Command::new(&exe);
+    if tool_type == "winrar" || tool_type == "unrar" {
+        let mut dest = tmp.to_string_lossy().into_owned();
+        if !dest.ends_with(std::path::MAIN_SEPARATOR) {
+            dest.push(std::path::MAIN_SEPARATOR);
+        }
+        cmd.arg("x").arg("-y").arg(archive).arg(dest);
+    } else {
+        cmd.arg("x")
+            .arg(archive)
+            .arg(format!("-o{}", tmp.display()))
+            .arg("-y");
+    }
+    no_window(&mut cmd);
+
+    let output = match run_with_timeout(cmd, Duration::from_secs(120)) {
+        Ok(output) => output,
+        Err(CmdError::Timeout) => {
+            report(progress, "Extraction timed out.".to_string());
+            cleanup(&tmp);
+            return false;
+        }
+        Err(CmdError::Io(err)) => {
+            report(progress, format!("Extraction subprocess failed: {err}"));
+            cleanup(&tmp);
+            return false;
+        }
+    };
+    if output.code != Some(0) {
+        let err_text: String = String::from_utf8_lossy(&output.stderr)
+            .chars()
+            .take(200)
+            .collect();
+        report(progress, format!("Extractor returned error: {err_text}"));
+        cleanup(&tmp);
+        return false;
+    }
+
+    let extracted = collect_files(&tmp);
+    for dll in LC_DLLS {
+        let found = extracted.iter().find(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().eq_ignore_ascii_case(dll))
+                .unwrap_or(false)
+        });
+        let Some(found) = found else {
+            report(
+                progress,
+                format!("DLL not found in extracted archive: {dll}"),
+            );
+            cleanup(&tmp);
+            return false;
+        };
+        match std::fs::read(found).and_then(|bytes| std::fs::write(steam_path.join(dll), bytes)) {
+            Ok(()) => report(progress, format!("Installed {dll}")),
+            Err(err) => {
+                tracing::error!("Cannot write {dll} from extracted archive: {err}");
+                cleanup(&tmp);
+                return false;
+            }
+        }
+    }
+    cleanup(&tmp);
+    true
+}
+
+fn dll_name_match(names: &[String], dll: &str) -> Option<String> {
+    let dll_lower = dll.to_lowercase();
+    let suffix = format!("/{dll_lower}");
+    names
+        .iter()
+        .find(|n| {
+            let lower = n.to_lowercase();
+            lower == dll_lower || lower.ends_with(&suffix)
+        })
+        .cloned()
+}
+
+fn zip_failed(
+    err: String,
+    archive: &Path,
+    steam_path: &Path,
+    progress: &(dyn Fn(String) + Sync),
+) -> bool {
+    report(
+        progress,
+        format!("ZIP extraction failed ({err}), trying external tool..."),
+    );
+    extract_via_subprocess(archive, steam_path, progress)
+}
+
+/// Mirror of `_extract_zip`.
+fn extract_zip(archive: &Path, steam_path: &Path, progress: &(dyn Fn(String) + Sync)) -> bool {
+    let file_bytes = match std::fs::read(archive) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            report(
+                progress,
+                format!("ZIP extraction failed ({err}), trying external tool..."),
+            );
+            return extract_via_subprocess(archive, steam_path, progress);
+        }
+    };
+    let mut zip = match zip::ZipArchive::new(std::io::Cursor::new(file_bytes)) {
+        Ok(zip) => zip,
+        Err(err) => {
+            report(
+                progress,
+                format!("ZIP extraction failed ({err}), trying external tool..."),
+            );
+            return extract_via_subprocess(archive, steam_path, progress);
+        }
+    };
+    let mut names: Vec<String> = Vec::with_capacity(zip.len());
+    for index in 0..zip.len() {
+        match zip.by_index(index) {
+            Ok(file) => names.push(file.name().to_string()),
+            Err(err) => {
+                report(
+                    progress,
+                    format!("ZIP extraction failed ({err}), trying external tool..."),
+                );
+                return extract_via_subprocess(archive, steam_path, progress);
+            }
+        }
+    }
+
+    for dll in LC_DLLS {
+        let Some(member) = dll_name_match(&names, dll) else {
+            tracing::error!("DLL not found in ZIP: {dll} (names={names:?})");
+            return false;
+        };
+        let data = match zip.by_name(&member) {
+            Ok(mut file) => {
+                let mut buf = Vec::new();
+                match file.read_to_end(&mut buf) {
+                    Ok(_) => buf,
+                    Err(err) => {
+                        return zip_failed(err.to_string(), archive, steam_path, progress);
+                    }
+                }
+            }
+            Err(err) => {
+                return zip_failed(err.to_string(), archive, steam_path, progress);
+            }
+        };
+        match std::fs::write(steam_path.join(dll), &data) {
+            Ok(()) => report(progress, format!("Installed {dll}")),
+            Err(err) => {
+                tracing::error!("Cannot write {dll}: {err}");
+                report(
+                    progress,
+                    format!(
+                        "Permission denied writing {dll} — Steam may be running. Close Steam completely and try again."
+                    ),
+                );
+                return false;
+            }
+        }
+    }
+    if dll_name_match(&names, "dwmapi.dll").is_some() {
+        tracing::debug!("Skipping legacy dwmapi.dll in archive; xinput1_4.dll is the only proxy.");
+    }
+    true
+}
+
+/// Mirror of `_extract_rar`, minus the `rarfile` library: there is no
+/// native RAR reader in the Rust dependency set, so RAR assets go
+/// straight to the external-extractor fallback Python reaches when
+/// `rarfile` fails.
+fn extract_rar(archive: &Path, steam_path: &Path, progress: &(dyn Fn(String) + Sync)) -> bool {
+    report(
+        progress,
+        "RAR extraction failed (no native RAR support), trying external tool...".to_string(),
+    );
+    extract_via_subprocess(archive, steam_path, progress)
+}
+
+/// Full LumaCore setup, mirroring `install_lumacore` (release variant):
+/// close Steam, one-time GreenLuma cleanup, reset old LumaCore files,
+/// download the latest release asset, extract the three DLLs, prewarm
+/// the pattern cache, sync provider configuration, and remember the
+/// installed version. Python returns `(False, msg)` on failure; the
+/// messages are preserved as `LumacoreError::Message`.
+pub async fn install(
+    steam_path: &Path,
+    progress: &(dyn Fn(String) + Sync),
+) -> Result<(), LumacoreError> {
+    if !steam_path.is_dir() {
+        let msg = format!("Steam path not found: {}", steam_path.display());
+        tracing::error!("{msg}");
+        return Err(LumacoreError::Message(msg));
+    }
+
+    close_steam(progress)?;
+
+    // Migrate a legacy marker out of <steam>/lumacore/ before looking at it.
+    migrate_legacy_marker(steam_path, progress);
+
+    let marker = gl_marker_path(steam_path);
+    if !marker.exists() {
+        run_gl_cleanup(steam_path, progress);
+        let _ = std::fs::File::create(&marker);
+    } else {
+        report(
+            progress,
+            "GreenLuma already cleaned up, skipping.".to_string(),
+        );
+    }
+
+    reset_lumacore_files(steam_path, progress);
+
+    let Some(asset) = fetch_release_asset().await else {
+        let msg = "Could not reach GitHub releases. Check your internet connection.";
+        tracing::error!("{msg}");
+        return Err(LumacoreError::Message(msg.to_string()));
+    };
+    report(progress, format!("Downloading {}...", asset.name));
+
+    let archive_name = Path::new(&asset.name)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "release.zip".to_string());
+    let tmp = unique_temp_dir("sff_lc_")?;
+    let archive_path = tmp.join(&archive_name);
+    let download_result = download_to_file(&asset.url, &archive_path, progress).await;
+    if let Err(err) = download_result {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(err);
+    }
+
+    report(progress, "Extracting DLLs...".to_string());
+    let extracted = if asset.name.to_lowercase().ends_with(".rar") {
+        extract_rar(&archive_path, steam_path, progress)
+    } else {
+        extract_zip(&archive_path, steam_path, progress)
+    };
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    if !extracted {
+        return Err(LumacoreError::Message(
+            "Failed to extract DLLs from the release archive.".to_string(),
+        ));
+    }
+
+    for dll in LC_DLLS {
+        if !steam_path.join(dll).is_file() {
+            let msg = format!("DLL missing after install: {dll}");
+            tracing::error!("{msg}");
+            return Err(LumacoreError::Message(msg));
+        }
+    }
+
+    report(progress, "Checking LumaCore pattern cache...".to_string());
+    let _ = prewarm_core(steam_path, Some(progress));
+
+    let mut settings = Settings::load(&crate::settings::data_dir());
+    let synced = crate::provider_credentials::sync_provider_credentials(steam_path, &settings);
+    if synced.is_err() {
+        tracing::warn!("LumaCore provider configuration could not be synchronized");
+    }
+    let msg = if synced.is_ok() {
+        "LumaCore installed."
+    } else {
+        "LumaCore installed. Provider configuration could not be synchronized."
+    };
+    report(progress, msg.to_string());
+
+    // Record the version just installed so the next version check can
+    // compare against the latest GitHub release. Best effort.
+    if let Some(tag) = fetch_latest_release_tag(5).await {
+        settings.set_string(keys::LUMACORE_INSTALLED_VERSION, &normalise_version(&tag));
+        let _ = settings.save();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider_credentials::{sync_onlinefix_presence, sync_provider_credentials};
+    use crate::settings::{Settings, keys};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::path::PathBuf;
+    use std::sync::Once;
+    use toml_edit::DocumentMut;
+
+    static MOCK_KEYRING: Once = Once::new();
+    const FIXED_KEY: [u8; 32] = [7u8; 32];
+
+    // Same mock-keyring setup as the settings tests: never touch the
+    // developer's real credential manager, keep secret round-trips
+    // deterministic.
+    fn force_mock_keyring() {
+        MOCK_KEYRING.call_once(|| {
+            keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+            #[cfg(windows)]
+            {
+                let entry =
+                    keyring::Entry::new_with_target("sff_tool", "sff_tool", "master_key").unwrap();
+                entry.set_password(&STANDARD.encode(FIXED_KEY)).unwrap();
+            }
+            #[cfg(not(windows))]
+            {
+                let entry = keyring::Entry::new("sff_tool", "master_key").unwrap();
+                entry.set_password(&STANDARD.encode(FIXED_KEY)).unwrap();
+            }
+        });
+    }
+
+    fn make_settings(data_dir: &Path) -> Settings {
+        force_mock_keyring();
+        std::fs::write(
+            data_dir.join(".sff_encryption_key"),
+            STANDARD.encode(FIXED_KEY),
+        )
+        .unwrap();
+        Settings::load(data_dir)
+    }
+
+    /// Create a fake Steam root: `steam.exe` + `steamclient64.dll` (the two
+    /// files `sync_runtime_configuration` validates) plus an optional
+    /// `lumacore.toml` fixture.
+    fn make_steam_dir(root: &Path, lumacore_toml: Option<&str>) {
+        std::fs::write(root.join("steam.exe"), b"").unwrap();
+        std::fs::write(root.join("steamclient64.dll"), b"").unwrap();
+        if let Some(text) = lumacore_toml {
+            std::fs::write(root.join("lumacore.toml"), text).unwrap();
+        }
+    }
+
+    fn parse_toml(path: &Path) -> DocumentMut {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap()
+    }
+
+    fn table_str<'a>(doc: &'a DocumentMut, table: &str, key: &str) -> Option<&'a str> {
+        doc.get(table)?.as_table()?.get(key)?.as_str()
+    }
+
+    fn table_bool<'a>(doc: &'a DocumentMut, table: &str, key: &str) -> Option<bool> {
+        doc.get(table)?.as_table()?.get(key)?.as_bool()
+    }
+
+    fn table_str_array(doc: &DocumentMut, table: &str, key: &str) -> Vec<String> {
+        doc.get(table)
+            .and_then(|t| t.as_table())
+            .and_then(|t| t.get(key))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn toml_merge_adds_manifest_update_section() {
+        let steam = tempfile::tempdir().unwrap();
+        make_steam_dir(
+            steam.path(),
+            Some(
+                "# LumaCore configuration\n\
+                 # hand-edited, keep me\n\
+                 \n\
+                 [overlay]\n\
+                 # overlay toggle comment\n\
+                 enabled_overlay = true\n",
+            ),
+        );
+        let data = tempfile::tempdir().unwrap();
+        let mut settings = make_settings(data.path());
+        settings.set_bool(keys::MANIFEST_UPDATE_ENABLED, true);
+        settings.set_string(keys::MANIFEST_UPDATE_SOURCES, "free,ryuu");
+        settings.set_secret(keys::MORRENUS_KEY, "hubcap-secret");
+        settings.set_secret(keys::RYUU_API_KEY, "ryuu-secret");
+        settings.set_secret(keys::DEPOTBOX_KEY, "depotbox-secret");
+
+        sync_provider_credentials(steam.path(), &settings)
+            .expect("credential sync should succeed on a valid Steam fixture");
+
+        let text = std::fs::read_to_string(steam.path().join("lumacore.toml")).unwrap();
+        // Unrelated section and comments survive the merge.
+        assert!(text.contains("# hand-edited, keep me"), "text:\n{text}");
+        assert!(text.contains("# overlay toggle comment"), "text:\n{text}");
+        assert!(text.contains("[overlay]"), "text:\n{text}");
+
+        let doc = parse_toml(&steam.path().join("lumacore.toml"));
+        assert_eq!(
+            table_str(&doc, "manifest_update", "credentials_file"),
+            Some("lumacore/provider_credentials.dat")
+        );
+        assert_eq!(table_bool(&doc, "manifest_update", "enabled"), Some(true));
+        assert_eq!(
+            table_str_array(&doc, "manifest_update", "sources"),
+            vec!["free".to_string(), "ryuu".to_string()]
+        );
+        assert_eq!(
+            table_str(&doc, "manifest_update", "ryuu_credential_type"),
+            Some("premium")
+        );
+        assert_eq!(table_bool(&doc, "overlay", "enabled_overlay"), Some(true));
+
+        // The DPAPI payload file (test seam: prefixed plaintext) is written.
+        let dat: PathBuf = steam.path().join("lumacore/provider_credentials.dat");
+        assert!(dat.is_file(), "provider_credentials.dat should exist");
+    }
+
+    #[test]
+    fn toml_merge_migrates_legacy_manifest_fetch() {
+        let steam = tempfile::tempdir().unwrap();
+        make_steam_dir(
+            steam.path(),
+            Some(
+                "[manifest_fetch]\n\
+                 archive_enabled = true\n\
+                 archive_url = \"https://example.invalid/m/{depotid}/{gid}\"\n\
+                 archive_dir = 'D:\\manifests'\n",
+            ),
+        );
+        let data = tempfile::tempdir().unwrap();
+        // No manifest_update_enabled / _sources settings: the legacy
+        // [manifest_fetch] table drives the migration, per
+        // provider_credentials.py.
+        let settings = make_settings(data.path());
+
+        sync_provider_credentials(steam.path(), &settings)
+            .expect("legacy migration sync should succeed");
+
+        let doc = parse_toml(&steam.path().join("lumacore.toml"));
+        assert_eq!(table_bool(&doc, "manifest_update", "enabled"), Some(true));
+        assert_eq!(
+            table_str_array(&doc, "manifest_update", "sources"),
+            vec!["custom".to_string()]
+        );
+        assert_eq!(
+            table_str(&doc, "manifest_update", "archive_url"),
+            Some("https://example.invalid/m/{depotid}/{gid}")
+        );
+        assert_eq!(
+            table_str_array(&doc, "manifest_update", "local_sources"),
+            vec![r"D:\manifests".to_string()]
+        );
+        assert_eq!(
+            table_str(&doc, "manifest_update", "credentials_file"),
+            Some("lumacore/provider_credentials.dat")
+        );
+        // The legacy section itself is left in place (Python never removes it).
+        assert!(doc.get("manifest_fetch").is_some());
+    }
+
+    #[test]
+    fn presence_sync_writes_onlinefix_section() {
+        let steam = tempfile::tempdir().unwrap();
+        make_steam_dir(
+            steam.path(),
+            Some(
+                "# LumaCore configuration\n\
+                 \n\
+                 [onlinefix]\n\
+                 # per-app list comment\n\
+                 pinned_apps = [\"480\"]\n",
+            ),
+        );
+
+        sync_onlinefix_presence(steam.path(), true).unwrap();
+        let text = std::fs::read_to_string(steam.path().join("lumacore.toml")).unwrap();
+        assert!(
+            text.contains("# per-app list comment"),
+            "comment dropped:\n{text}"
+        );
+        let doc = parse_toml(&steam.path().join("lumacore.toml"));
+        assert_eq!(table_bool(&doc, "onlinefix", "show_presence"), Some(true));
+        assert_eq!(
+            table_str_array(&doc, "onlinefix", "pinned_apps"),
+            vec!["480".to_string()]
+        );
+
+        sync_onlinefix_presence(steam.path(), false).unwrap();
+        let doc = parse_toml(&steam.path().join("lumacore.toml"));
+        assert_eq!(table_bool(&doc, "onlinefix", "show_presence"), Some(false));
+    }
+
+    #[test]
+    fn sync_failure_does_not_block_key_save() {
+        // A regular file where the Steam directory should be: every write
+        // under it fails, so the sync must report an error...
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_dir = dir.path().join("not-a-dir");
+        std::fs::write(&not_a_dir, b"").unwrap();
+
+        let data = tempfile::tempdir().unwrap();
+        let settings = make_settings(data.path());
+        let result = sync_provider_credentials(&not_a_dir, &settings);
+        assert!(result.is_err(), "sync into a file-as-dir path must fail");
+
+        // ...but saving a secret setting still round-trips independently.
+        let mut settings = make_settings(data.path());
+        settings.set_secret(keys::MORRENUS_KEY, "abc123");
+        settings.save().unwrap();
+        let reloaded = make_settings(data.path());
+        assert_eq!(
+            reloaded.get_secret(keys::MORRENUS_KEY).as_deref(),
+            Some("abc123")
+        );
+    }
+
+    #[test]
+    fn prewarm_reports_absent_for_empty_steam_dir() {
+        // LumaCore present (so the startup guard passes) but none of the
+        // Steam binaries the pattern cache is keyed to. No network is
+        // touched: every job short-circuits on the missing binary.
+        let steam = tempfile::tempdir().unwrap();
+        std::fs::write(steam.path().join("LumaCore.dll"), b"").unwrap();
+
+        let outcome = prewarm_pattern_cache(steam.path());
+        assert!(!outcome.complete);
+        assert_eq!(outcome.wrote, 0);
+        assert!(
+            outcome.absent.iter().any(|label| label == "steamclient"),
+            "absent: {:?}",
+            outcome.absent
+        );
+        assert!(
+            outcome.absent.iter().any(|label| label == "steamui"),
+            "absent: {:?}",
+            outcome.absent
+        );
+    }
+}
