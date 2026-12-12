@@ -52,6 +52,12 @@
 //! * Lua files are decoded utf-8-sig → utf-8 → cp1252 → lossy, like
 //!   `_read_text`; an unreadable file is skipped (logged) instead of
 //!   propagating as in Python's `discover_games`.
+//! * [`set_game_allow_update`] / [`apply_new_game_update_default`]
+//!   return an [`AllowUpdateOutcome`] mirroring the subset of
+//!   Python's result dict (`ok` / `target_found` / `changed_games` /
+//!   `changed_lines` / `errors`) that callers consume; write
+//!   failures are both logged and recorded in `errors` instead of
+//!   being discarded into debug logs. On-disk contents are unchanged.
 //! * `migrate_override_format` returns `false` for a non-UTF-8
 //!   override (Python raises `UnicodeDecodeError`, which its startup
 //!   caller catches and ignores).
@@ -169,43 +175,15 @@ end
     )
 }
 
-/// Write `contents` over `path` via a sibling temp file renamed over
-/// the destination, creating the parent directory first — mirrors
-/// Python's `atomic_write`.
-fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let mut tmp_os = path.as_os_str().to_owned();
-    tmp_os.push(".tmp");
-    let tmp_path = PathBuf::from(tmp_os);
-    let result =
-        std::fs::write(&tmp_path, contents).and_then(|()| std::fs::rename(&tmp_path, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    result
-}
-
 /// Install the global override with `excluded` as its auto-update
-/// depot list. Returns `false` on any IO failure (already logged).
-fn install_with_exclusions(steam_path: &Path, excluded: &HashSet<String>) -> bool {
-    let target_dir = stplugin_dir(steam_path);
+/// depot list. Success is logged here; callers log and/or record IO
+/// failures.
+fn install_with_exclusions(steam_path: &Path, excluded: &HashSet<String>) -> std::io::Result<()> {
     let target = override_path(steam_path);
     let body = render_override_body(excluded);
-    let result = std::fs::create_dir_all(&target_dir).and_then(|()| write_atomic(&target, &body));
-    match result {
-        Ok(()) => {
-            tracing::info!("update_prompt_override: installed {}", target.display());
-            true
-        }
-        Err(err) => {
-            tracing::error!("update_prompt_override.install failed: {err}");
-            false
-        }
-    }
+    crate::fs_atomic::write_atomic(&target, body.as_bytes())?;
+    tracing::info!("update_prompt_override: installed {}", target.display());
+    Ok(())
 }
 
 /// Rewrite an old-format `00_LetUpdate_override.lua` to the new
@@ -217,8 +195,15 @@ pub fn migrate_override_format(steam_path: &Path) -> bool {
     if !target.exists() {
         return false;
     }
-    let Ok(text) = std::fs::read_to_string(&target) else {
-        return false;
+    let text = match std::fs::read_to_string(&target) {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::debug!(
+                "update_prompt_override.migrate: could not read {}: {err}",
+                target.display()
+            );
+            return false;
+        }
     };
     // Old format: "should_keep_pin(depot_id) and original_setManifestid"
     // without any "skipmanifestpin"; or the old "pinned_depots" name
@@ -231,7 +216,13 @@ pub fn migrate_override_format(steam_path: &Path) -> bool {
     }
     tracing::info!("Migrating old-format 00_LetUpdate_override.lua to new template");
     // Don't preserve the old depot list — it had inverted logic.
-    install_with_exclusions(steam_path, &HashSet::new())
+    match install_with_exclusions(steam_path, &HashSet::new()) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::error!("update_prompt_override.install failed: {err}");
+            false
+        }
+    }
 }
 
 // ── Lua file reading / pin line matching ─────────────────────────
@@ -593,23 +584,101 @@ fn discover_games(steam_path: &Path) -> Vec<DiscoveredGame> {
     games
 }
 
+/// One per-game (or global-override) write failure recorded in an
+/// [`AllowUpdateOutcome`]. For the global override `app_id` is empty
+/// and `path` is the override file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinWriteError {
+    pub app_id: String,
+    pub path: PathBuf,
+    pub message: String,
+}
+
+/// Result of [`set_game_allow_update`] /
+/// [`apply_new_game_update_default`], mirroring the subset of
+/// Python's result dict that callers consume (`ok`, `target_found`,
+/// `changed_games`/`changed_lines`, `errors`). Callers derive
+/// "applied" as `ok && target_found` (Python's `auto_update_defaults`
+/// does the same).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowUpdateOutcome {
+    /// No per-game or global-override write errors were recorded.
+    pub ok: bool,
+    /// A pinned game Lua was found for `target_app_id` (false for an
+    /// invalid app id, no pinned Lua, or a disabled new-game default).
+    pub target_found: bool,
+    /// The trimmed app id the call targeted.
+    pub target_app_id: String,
+    /// Game Lua files actually rewritten (successful writes only).
+    pub changed_games: usize,
+    /// Pin lines changed across those rewritten files.
+    pub changed_lines: usize,
+    /// The global override was (re)written successfully.
+    pub global_override: bool,
+    /// Per-game / global failures (also logged), in encounter order.
+    pub errors: Vec<PinWriteError>,
+}
+
+impl AllowUpdateOutcome {
+    fn not_found(target_app_id: &str) -> Self {
+        Self {
+            ok: true,
+            target_found: false,
+            target_app_id: target_app_id.to_string(),
+            changed_games: 0,
+            changed_lines: 0,
+            global_override: false,
+            errors: Vec::new(),
+        }
+    }
+}
+
+/// Internal result of [`apply_selection`], threaded into
+/// [`AllowUpdateOutcome`] by `set_game_allow_update`.
+struct ApplyOutcome {
+    changed_games: usize,
+    changed_lines: usize,
+    global_override: bool,
+    errors: Vec<PinWriteError>,
+}
+
 /// Apply an allow-update selection to every discovered game and
-/// rewrite the global override (Python's `apply_selection`, minus
-/// the result dict: failures are logged and skipped).
-fn apply_selection(steam_path: &Path, allowed: &HashSet<String>) {
+/// rewrite the global override (Python's `apply_selection`).
+/// Failures are logged and recorded in the returned errors; disk
+/// contents are identical to the previous log-and-skip behaviour.
+fn apply_selection(steam_path: &Path, allowed: &HashSet<String>) -> ApplyOutcome {
     let games = discover_games(steam_path);
+    let mut changed_games = 0;
+    let mut changed_lines = 0;
+    let mut errors: Vec<PinWriteError> = Vec::new();
     for game in &games {
         let Some(text) = read_lua_text(&game.path) else {
             tracing::debug!("update_pins: could not read {}", game.path.display());
+            errors.push(PinWriteError {
+                app_id: game.app_id.clone(),
+                path: game.path.clone(),
+                message: "could not read".to_string(),
+            });
             continue;
         };
         let (new_text, changed) = rewrite_pin_lines(&text, allowed.contains(&game.app_id));
         if changed > 0 && new_text != text {
-            if let Err(err) = write_atomic(&game.path, &new_text) {
-                tracing::debug!(
-                    "update_pins: could not write {}: {err}",
-                    game.path.display()
-                );
+            match crate::fs_atomic::write_atomic(&game.path, new_text.as_bytes()) {
+                Ok(()) => {
+                    changed_games += 1;
+                    changed_lines += changed;
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        "update_pins: could not write {}: {err}",
+                        game.path.display()
+                    );
+                    errors.push(PinWriteError {
+                        app_id: game.app_id.clone(),
+                        path: game.path.clone(),
+                        message: err.to_string(),
+                    });
+                }
             }
         }
     }
@@ -629,8 +698,24 @@ fn apply_selection(steam_path: &Path, allowed: &HashSet<String>) {
             }
         }
     }
-    if !install_with_exclusions(steam_path, &auto_update_depots) {
-        tracing::debug!("update_pins: could not write 00_LetUpdate_override.lua");
+    let global_override = match install_with_exclusions(steam_path, &auto_update_depots) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::error!("update_prompt_override.install failed: {err}");
+            tracing::debug!("update_pins: could not write 00_LetUpdate_override.lua");
+            errors.push(PinWriteError {
+                app_id: String::new(),
+                path: override_path(steam_path),
+                message: err.to_string(),
+            });
+            false
+        }
+    };
+    ApplyOutcome {
+        changed_games,
+        changed_lines,
+        global_override,
+        errors,
     }
 }
 
@@ -641,15 +726,16 @@ fn apply_selection(steam_path: &Path, allowed: &HashSet<String>) {
 /// the global override's auto-update list; when false the pins are
 /// restored and its depots leave the list. Every other discovered
 /// game's current state is preserved. Invalid app ids and games
-/// with no pinned Lua are no-ops.
-pub fn set_game_allow_update(steam_path: &Path, app_id: &str, allow: bool) {
+/// with no pinned Lua are no-ops reported as
+/// `{ ok: true, target_found: false, .. }`.
+pub fn set_game_allow_update(steam_path: &Path, app_id: &str, allow: bool) -> AllowUpdateOutcome {
     let target = app_id.trim();
     if !is_digits(target) {
-        return;
+        return AllowUpdateOutcome::not_found(target);
     }
     let games = discover_games(steam_path);
     if !games.iter().any(|game| game.app_id == target) {
-        return;
+        return AllowUpdateOutcome::not_found(target);
     }
     let mut selected: HashSet<String> = games
         .iter()
@@ -661,19 +747,34 @@ pub fn set_game_allow_update(steam_path: &Path, app_id: &str, allow: bool) {
     } else {
         selected.remove(target);
     }
-    apply_selection(steam_path, &selected);
+    let applied = apply_selection(steam_path, &selected);
+    let ok = applied.errors.is_empty();
+    AllowUpdateOutcome {
+        ok,
+        target_found: true,
+        target_app_id: target.to_string(),
+        changed_games: applied.changed_games,
+        changed_lines: applied.changed_lines,
+        global_override: applied.global_override,
+        errors: applied.errors,
+    }
 }
 
 /// Apply the new-game auto-update default: when `enabled` (the
 /// caller-computed result of Python's
 /// `auto_enable_new_games_enabled()` — Windows-only, absent setting
 /// ⇒ false — combined with the not-previously-registered check),
-/// allow updates for the newly registered game. Otherwise a no-op.
-pub fn apply_new_game_update_default(steam_path: &Path, app_id: &str, enabled: bool) {
+/// allow updates for the newly registered game. When `enabled` is
+/// false the outcome is `{ ok: true, target_found: false, .. }`.
+pub fn apply_new_game_update_default(
+    steam_path: &Path,
+    app_id: &str,
+    enabled: bool,
+) -> AllowUpdateOutcome {
     if !enabled {
-        return;
+        return AllowUpdateOutcome::not_found(app_id.trim());
     }
-    set_game_allow_update(steam_path, app_id, true);
+    set_game_allow_update(steam_path, app_id, true)
 }
 
 #[cfg(test)]
@@ -920,6 +1021,187 @@ end
                 "[654321,654327]",
                 "    [654321] = true,\n    [654327] = true,"
             )
+        );
+    }
+
+    #[test]
+    fn allow_update_outcome_reports_found_counts_and_disabled() {
+        let (_dir, root) = make_tree();
+        let plugin = stplugin(&root);
+        let override_path = plugin.join("00_LetUpdate_override.lua");
+
+        let lua_path = plugin.join("700100.lua");
+        fs::write(
+            &lua_path,
+            "addappid(700100)\nsetManifestid(700101,\"1\")\nsetManifestid(700102,\"2\")\n",
+        )
+        .unwrap();
+
+        // Disabled (new-game default): nothing applied, but not an error.
+        let outcome = apply_new_game_update_default(&root, " 700100 ", false);
+        assert!(outcome.ok);
+        assert!(!outcome.target_found);
+        assert_eq!(outcome.target_app_id, "700100");
+        assert_eq!(outcome.changed_games, 0);
+        assert_eq!(outcome.changed_lines, 0);
+        assert!(!outcome.global_override);
+        assert!(outcome.errors.is_empty());
+        assert!(!override_path.exists());
+
+        // Invalid id: not found, no files touched.
+        let outcome = set_game_allow_update(&root, "not-a-number", true);
+        assert!(outcome.ok);
+        assert!(!outcome.target_found);
+        assert_eq!(outcome.target_app_id, "not-a-number");
+        assert!(!outcome.global_override);
+        assert!(!override_path.exists());
+
+        // Numeric id with no pinned lua: not found, no override written.
+        let outcome = set_game_allow_update(&root, "700999", true);
+        assert!(outcome.ok);
+        assert!(!outcome.target_found);
+        assert_eq!(outcome.target_app_id, "700999");
+        assert!(!override_path.exists());
+
+        // Enabling with two active pins changes one game / two lines
+        // and writes the global override.
+        let outcome = set_game_allow_update(&root, "700100", true);
+        assert!(outcome.ok, "errors: {:?}", outcome.errors);
+        assert!(outcome.target_found);
+        assert_eq!(outcome.target_app_id, "700100");
+        assert_eq!(outcome.changed_games, 1);
+        assert_eq!(outcome.changed_lines, 2);
+        assert!(outcome.global_override);
+        assert!(outcome.errors.is_empty());
+
+        // Locking again restores both pins (again one game / two lines).
+        let outcome = set_game_allow_update(&root, "700100", false);
+        assert!(outcome.ok);
+        assert!(outcome.target_found);
+        assert_eq!(outcome.changed_games, 1);
+        assert_eq!(outcome.changed_lines, 2);
+        assert!(outcome.global_override);
+
+        // Already locked: target is still found, but nothing changes;
+        // the global override is still rewritten.
+        let outcome = set_game_allow_update(&root, "700100", false);
+        assert!(outcome.ok);
+        assert!(outcome.target_found);
+        assert_eq!(outcome.changed_games, 0);
+        assert_eq!(outcome.changed_lines, 0);
+        assert!(outcome.global_override);
+        assert!(outcome.errors.is_empty());
+
+        // New-game default when enabled reports the applied outcome.
+        let outcome = apply_new_game_update_default(&root, "700100", true);
+        assert!(outcome.ok);
+        assert!(outcome.target_found);
+        assert_eq!(outcome.changed_games, 1);
+        assert_eq!(outcome.changed_lines, 2);
+        assert!(outcome.global_override);
+    }
+
+    #[test]
+    fn named_lua_file_addappid_whitespace_variants_discovered() {
+        let (_dir, root) = make_tree();
+        let plugin = stplugin(&root);
+        let override_path = plugin.join("00_LetUpdate_override.lua");
+
+        // Non-numeric filename: the app id comes from the first
+        // `addappid(...)`, with whitespace (including newlines) around
+        // the argument, mirroring Python's `_ADDAPPID_RE`.
+        let title_path = plugin.join("title.lua");
+        fs::write(
+            &title_path,
+            "-- some game\naddappid(\n    700001\n)\nsetManifestid(700011,\"1\")\n",
+        )
+        .unwrap();
+        let other_path = plugin.join("other.lua");
+        fs::write(
+            &other_path,
+            "AddAppId \t(\r\n\t700002)\nsetManifestid(700012,\"2\")\n",
+        )
+        .unwrap();
+
+        // Direct scanner checks for the whitespace variants.
+        assert_eq!(first_addappid("addappid(\n123)"), Some("123".to_string()));
+        assert_eq!(
+            first_addappid("addappid \t(\r\n\t456)"),
+            Some("456".to_string())
+        );
+        assert_eq!(first_addappid("no pins here"), None);
+
+        let outcome = apply_new_game_update_default(&root, "700001", true);
+        assert!(outcome.target_found);
+        assert_eq!(outcome.changed_games, 1);
+        assert_eq!(outcome.changed_lines, 1);
+        assert_eq!(
+            read(&title_path),
+            "-- some game\naddappid(\n    700001\n)\n-- setManifestid(700011,\"1\")\n"
+        );
+
+        let outcome = set_game_allow_update(&root, "700002", true);
+        assert!(outcome.target_found);
+        assert_eq!(outcome.changed_games, 1);
+        assert_eq!(outcome.changed_lines, 1);
+        // (`\r\n` inside the whitespace is normalized to `\n` by the
+        // line rewrite, as before.)
+        assert_eq!(
+            read(&other_path),
+            "AddAppId \t(\n\t700002)\n-- setManifestid(700012,\"2\")\n"
+        );
+        assert_eq!(
+            read(&override_path),
+            expected_override_body(
+                "[700011,700012]",
+                "    [700011] = true,\n    [700012] = true,"
+            )
+        );
+    }
+
+    #[test]
+    fn override_migration_is_old_trigger_alone() {
+        let (_dir, root) = make_tree();
+        let override_path = stplugin(&root).join("00_LetUpdate_override.lua");
+        let empty_body = expected_override_body("[]", "    -- No depots selected for auto-update.");
+
+        // `is_old` alone: `should_keep_pin(depot_id) and
+        // original_setManifestid` present, but no `skipmanifestpin` and
+        // no `pinned_depots` name anywhere.
+        let old_body = "local original_setManifestid = setManifestid\nfunction setManifestid(depot_id, manifest_id, size)\n    if should_keep_pin(depot_id) and original_setManifestid then\n        return original_setManifestid(depot_id, manifest_id, size)\n    end\nend\n";
+        assert!(!old_body.contains("skipmanifestpin"));
+        assert!(!old_body.contains("pinned_depots"));
+        fs::write(&override_path, old_body).unwrap();
+        assert!(migrate_override_format(&root));
+        assert_eq!(read(&override_path), empty_body);
+    }
+
+    #[test]
+    fn undefined_cp1252_bytes_fall_back_to_lossy_and_still_toggle() {
+        let (_dir, root) = make_tree();
+        let plugin = stplugin(&root);
+        let lua_path = plugin.join("700200.lua");
+
+        // 0x81 / 0x9D are undefined in cp1252: strict cp1252 decoding
+        // fails, so Python's `_read_text` falls back to lossy utf-8.
+        assert_eq!(decode_cp1252(&[0x81]), None);
+        assert_eq!(decode_cp1252(&[0x9D]), None);
+        fs::write(
+            &lua_path,
+            b"addappid(700200) -- \x81 \x9D\nsetManifestid(700201,\"1\")\n",
+        )
+        .unwrap();
+
+        let outcome = apply_new_game_update_default(&root, "700200", true);
+        assert!(outcome.ok);
+        assert!(outcome.target_found);
+        assert_eq!(outcome.changed_games, 1);
+        assert_eq!(outcome.changed_lines, 1);
+        // The undefined bytes are written back as U+FFFD replacements
+        // and the pin still toggles (no panic, no skipped file).
+        assert_eq!(
+            read(&lua_path),
+            "addappid(700200) -- \u{fffd} \u{fffd}\n-- setManifestid(700201,\"1\")\n"
         );
     }
 }

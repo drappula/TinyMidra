@@ -30,10 +30,8 @@
 
 use crate::settings::{Settings, keys};
 use rmpv::Value;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};
 
 /// Errors returned by the credential/presence sync functions. Python's
@@ -147,50 +145,12 @@ fn read_config(path: &Path) -> Result<(String, DocumentMut), SyncError> {
     Ok((text, document))
 }
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Temporary sibling path for atomic writes, mirroring Python's
-/// `{name}.{uuid}.tmp` / mkstemp naming.
-fn temp_path_for(path: &Path) -> PathBuf {
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "lumacore.toml".to_string());
-    path.with_file_name(format!(
-        "{name}.{}.{}.{}.tmp",
-        std::process::id(),
-        nanos,
-        counter
-    ))
-}
-
 /// Mirror of Python's `atomic_write` (non-private path): write a temp
 /// file in the same directory, fsync, then replace the destination.
+/// The shared implementation lives in [`crate::fs_atomic`]; IO errors
+/// map to [`SyncError`] via the existing `From<io::Error>` impl.
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), SyncError> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let temporary = temp_path_for(path);
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(data)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result?;
+    crate::fs_atomic::write_atomic(path, data)?;
     Ok(())
 }
 
@@ -301,7 +261,7 @@ fn atomic_write_private_windows(path: &Path, data: &[u8]) -> Result<(), SyncErro
             bInheritHandle: false.into(),
         };
 
-        let temporary = temp_path_for(path);
+        let temporary = crate::fs_atomic::temp_path_for(path);
         let mut wide: Vec<u16> = temporary.as_os_str().encode_wide().collect();
         wide.push(0);
         let handle = CreateFileW(

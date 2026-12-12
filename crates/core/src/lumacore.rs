@@ -561,16 +561,7 @@ fn download_pattern_body_sync(subdir: &str, sha: &str, remote_dir: &str) -> Patt
 }
 
 fn write_pattern_cache(target: &Path, body: &str) -> std::io::Result<()> {
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file_name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "pattern.toml".to_string());
-    let temporary = target.with_file_name(format!("{file_name}.tmp"));
-    std::fs::write(&temporary, body)?;
-    std::fs::rename(&temporary, target)
+    crate::fs_atomic::write_atomic(target, body.as_bytes())
 }
 
 /// Mirror of `_prewarm_lumacore_patterns`: best-effort cache fill,
