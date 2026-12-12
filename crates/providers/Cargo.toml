@@ -2,25 +2,30 @@
 name = "neomidra-providers"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+description.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 aes = "0.8"
-base64 = "0.23.1"
+base64.workspace = true
 cbc = "0.1"
 cipher = { version = "0.4", features = ["alloc"] }
 flate2 = "1"
-neomidra-core = { path = "../core" }
+neomidra-core.workspace = true
 prost = "0.13"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+reqwest.workspace = true
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror = "2"
-tracing = "0.1"
-zip = "2"
+tracing.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
-keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }
-tempfile = "3.27.0"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+keyring.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 wiremock = "0.6"

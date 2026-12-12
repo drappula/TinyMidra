@@ -2,8 +2,16 @@
 name = "neomidra"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+description.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
-neomidra-core = { path = "../core" }
-neomidra-providers = { path = "../providers" }
+neomidra-core.workspace = true
+neomidra-providers.workspace = true
+
+[target."cfg(windows)".build-dependencies]
+winresource = "0.1"

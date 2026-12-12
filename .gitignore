@@ -3,3 +3,7 @@ settings.bin
 .sff_encryption_key
 debug.log
 *.tmp
+**/*.rs.bk
+*.pdb
+/.vs/
+/.vscode/

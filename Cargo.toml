@@ -4,5 +4,37 @@ members = ["crates/core", "crates/providers", "crates/app"]
 
 [workspace.package]
 edition = "2024"
+rust-version = "1.100.1"
 license = "GPL-3.0-or-later"
 version = "0.1.0"
+description = "Steam game setup and manifest tool"
+
+# Shared dependency specs at the exact versions/features in use before
+# centralisation. Per-crate feature additions stay in the crate manifest
+# via `workspace = true` + `features = [...]`, so every crate's effective
+# feature set is unchanged. `tokio`'s baseline is the one feature both
+# consuming crates already had ("macros"); each adds its own on top.
+[workspace.dependencies]
+neomidra-core = { path = "crates/core" }
+neomidra-providers = { path = "crates/providers" }
+base64 = "0.23.1"
+keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+serde_json = "1"
+tempfile = "3.27.0"
+tokio = { version = "1", features = ["macros"] }
+tracing = "0.1"
+zip = "2"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# No panic = "abort": it changes unwinding semantics for tokio/reqwest.
