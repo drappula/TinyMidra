@@ -468,7 +468,7 @@ async fn fetch_mh_lua_text(http: &reqwest::Client, template: &str, app_id: &str)
 /// magic-carrying manifest wins; failures are ignored (seeding is
 /// best-effort — the Lua still returns). Python races the mirrors
 /// concurrently; sequential first-win returns the same valid bytes.
-async fn seed_pins(
+pub(crate) async fn seed_pins(
     http: &reqwest::Client,
     endpoints: &FreeluaEndpoints,
     app_id: &str,
@@ -574,7 +574,7 @@ fn decode_seeded_manifest(raw: &[u8], depot_id: &str, gid: &str) -> Option<Vec<u
 /// `setManifestid(<depot>,"<gid>")` pins in Lua text, mirroring the
 /// `re.findall` used for seeding after branch-Lua downloads.
 /// Duplicate pairs keep their first occurrence only.
-fn parse_setmanifestid_pins(text: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_setmanifestid_pins(text: &str) -> Vec<(String, String)> {
     let bytes = text.as_bytes();
     let mut pins: Vec<(String, String)> = Vec::new();
     let mut pos = 0usize;

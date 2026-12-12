@@ -106,7 +106,7 @@ impl DepotBoxClient<'_> {
         self.fetch_bundle_at(DEPOTBOX_BASE_URL, key, app_id).await
     }
 
-    async fn fetch_bundle_at(
+    pub(crate) async fn fetch_bundle_at(
         &self,
         base: &str,
         key: &str,

@@ -145,7 +145,7 @@ impl RyuuClient<'_> {
         self.fetch_bundle_at(RYUU_BASE_URL, key, app_id).await
     }
 
-    async fn fetch_bundle_at(
+    pub(crate) async fn fetch_bundle_at(
         &self,
         base: &str,
         key: &str,

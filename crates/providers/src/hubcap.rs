@@ -168,7 +168,7 @@ impl HubcapClient<'_> {
         self.fetch_bundle_at(HUBCAP_BASE_URL, key, app_id).await
     }
 
-    async fn fetch_bundle_at(
+    pub(crate) async fn fetch_bundle_at(
         &self,
         base: &str,
         key: &str,

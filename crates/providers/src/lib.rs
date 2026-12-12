@@ -18,6 +18,7 @@
 
 //! Provider clients and install orchestration for NeoMidra.
 
+pub mod add_game;
 pub mod datasets;
 pub mod depotbox;
 pub mod freelua;
