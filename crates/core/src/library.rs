@@ -28,23 +28,21 @@
 //!   under `<root>/steamapps/common/` (the brief's rule; Python's scan
 //!   additionally lists ACFs with an empty `installdir`).
 //! * *managed* — NeoMidra registered the game: a Lua for it sits in
-//!   `<root>/config/stplug-in/` (numeric filename, or first
-//!   `addappid(<id>)` in a non-numeric file, skipping the
-//!   `letupdate_override` files), or a `<root>/depotcache/<id>.manifest`
-//!   is present. Python collects Lua from the app's `saved_lua` dirs as
-//!   well; those are outside `steam_paths` and not scanned here. The
-//!   depotcache check is this port's addition per the Task 6 brief
-//!   (Python's managed predicate is Lua-only); filenames there are
-//!   normally `<depot>_<gid>.manifest`, so only an exact
-//!   `<id>.manifest` counts.
+//!   `<root>/config/stplug-in/` or a `saved_lua` root (numeric
+//!   filename, or first `addappid(<id>)` in a non-numeric file,
+//!   skipping the `letupdate_override` files), or a
+//!   `<root>/depotcache/<id>.manifest` is present. The depotcache
+//!   check is this port's addition per the Task 6 brief (Python's
+//!   managed predicate is Lua-only); filenames there are normally
+//!   `<depot>_<gid>.manifest`, so only an exact `<id>.manifest` counts.
 //!
 //! `list_games` enumerates the union of ACF, Lua-managed, and
 //! exact-name manifest app ids and keeps the installed-or-managed
 //! ones, sorted ready-first then by name (Python's library list sorts
 //! ready-first too, then by add time, which this row does not carry).
-//! Python's scan also drops Steam-tool entries (Proton, SteamVR, …);
-//! the Task 6 brief does not call for that filter, so it is left to
-//! consumers.
+//! Steam-tool entries (Proton, SteamVR, runtimes — Python's
+//! `_STEAM_TOOL_APPIDS` and name regex) are filtered out in both
+//! `list_games` paths and omitted from `installed_games_for`.
 
 use crate::storage::acf::{self, AcfInfo};
 use crate::storage::vdf::{self, VdfValue};
@@ -80,25 +78,105 @@ fn is_installed(acf: &AcfInfo) -> bool {
     acf.install_path().map(|p| p.is_dir()).unwrap_or(false)
 }
 
+// ── Steam-tool filter ────────────────────────────────────────────
+
+/// `_STEAM_TOOL_APPIDS` from `sff/gui/bridges/misc_bridge.py`:
+/// Steam Play compat tools/runtimes — not real games.
+const STEAM_TOOL_APPIDS: &[u64] = &[
+    1420170, // Proton (rolling)
+    858280,  // Proton 3.7
+    930400,  // Proton 3.16
+    961940,  // Proton 4.11
+    1054830, // Proton 4.2
+    1113280, // Proton 5.13
+    1245040, // Proton 5.0
+    1420150, // Proton 6.3
+    1580130, // Proton 6.3-8
+    1580140, // Proton 7.0
+    1887720, // Proton 7.0
+    2230260, // Proton 8.0
+    2348590, // Proton 9.0
+    2805730, // Proton 10.0
+    1826330, // Proton Experimental
+    228980,  // Steamworks Common Redistributables
+    1070560, // Steam Linux Runtime (scout)
+    1391110, // Steam Linux Runtime - Soldier
+    1493710, // Steam Linux Runtime - Sniper
+    1628350, // Steam Linux Runtime - Medic (Steam client itself)
+];
+
+/// Whether `needle` occurs in the ASCII-lowercased `lower` with the
+/// requested word boundaries. Python's `\b` treats non-ASCII bytes of
+/// a UTF-8 sequence as word characters, as does this check.
+fn contains_word(lower: &str, needle: &str, need_before: bool, need_after: bool) -> bool {
+    let bytes = lower.as_bytes();
+    let is_word = |start: isize| -> bool {
+        if start < 0 || start as usize >= bytes.len() {
+            return false;
+        }
+        let b = bytes[start as usize];
+        b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+    };
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find(needle) {
+        let at = pos + rel;
+        let before_ok = !need_before || !is_word(at as isize - 1);
+        let after_ok = !need_after || !is_word((at + needle.len()) as isize);
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = at + 1;
+    }
+    false
+}
+
+/// Mirrors `_STEAM_TOOL_NAME_RE`
+/// (`\bProton\b|Steam Linux Runtime|Steamworks Common Redistributables|SteamVR\b`,
+/// case-insensitive) without a regex engine.
+fn steam_tool_name_matches(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.contains("steam linux runtime")
+        || lower.contains("steamworks common redistributables")
+        || contains_word(&lower, "proton", true, true)
+        || contains_word(&lower, "steamvr", false, true)
+}
+
+/// Mirrors `_is_steam_tool_entry` in `misc_bridge.py`.
+fn is_steam_tool_entry(app_id: &str, name: &str) -> bool {
+    if !app_id.is_empty() && app_id.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(id) = app_id.parse::<u64>() {
+            if STEAM_TOOL_APPIDS.contains(&id) {
+                return true;
+            }
+        }
+    }
+    steam_tool_name_matches(name)
+}
+
 // ── Lua managed scan ─────────────────────────────────────────────
 
 /// Lua filenames Python never counts as a managed game.
 const LUA_SKIP_NAMES: [&str; 2] = ["00_letupdate_override.lua", "letupdate_override.lua"];
 
-/// One `addappid(<digits>)` occurrence: the id and the trailing
-/// `-- comment` name on the same line, when present.
+/// One `addappid\s*\(\s*(\d+)` occurrence (Python's managed regex:
+/// `\s` includes newlines, and no closing paren is required): the id
+/// and, when a `)` follows, the trailing `-- comment` name.
 fn addappid_occurrences(text: &str) -> Vec<(String, Option<String>)> {
     // ASCII-lowercasing preserves byte offsets, so positions found in
     // `lower` index `text` correctly.
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
+    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C);
     let mut out = Vec::new();
     let mut pos = 0;
     while let Some(rel) = lower[pos..].find("addappid") {
         let at = pos + rel;
         let mut i = at + "addappid".len();
         let skip_ws = |i: &mut usize| {
-            while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r') {
+            while *i < bytes.len() && is_ws(bytes[*i]) {
                 *i += 1;
             }
         };
@@ -118,13 +196,18 @@ fn addappid_occurrences(text: &str) -> Vec<(String, Option<String>)> {
             continue;
         }
         let app_id = text[start..i].to_string();
+        // No closing paren is required to count the id (Python
+        // managed regex); the comment name is read only when one is
+        // present on the same `addappid(...)` call.
         let Some(close_rel) = lower[i..].find(')') else {
-            break;
+            out.push((app_id, None));
+            pos = i;
+            continue;
         };
         let close = i + close_rel;
         let mut comment = None;
         let mut j = close + 1;
-        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r') {
+        while j < bytes.len() && is_ws(bytes[j]) {
             j += 1;
         }
         if lower[j..].starts_with("--") {
@@ -192,15 +275,38 @@ fn lua_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Managed app ids from `<root>/config/stplug-in/` Lua files, mapped
-/// to their Lua-comment name when one is present. Python's
+fn remember_managed(
+    managed: &mut HashMap<String, Option<String>>,
+    app_id: String,
+    name: Option<String>,
+) {
+    match managed.get_mut(&app_id) {
+        None => {
+            managed.insert(app_id, name);
+        }
+        Some(existing) if existing.is_none() => {
+            *existing = name;
+        }
+        _ => {}
+    }
+}
+
+fn read_lua_text(path: &Path) -> Option<String> {
+    std::fs::read(path)
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Managed app ids from the given Lua directories, mapped to their
+/// Lua-comment name when one is present. Python's
 /// `_collect_steamidra_managed_sources` predicate: letupdate-override
-/// files skipped; a numeric stem is the app id; otherwise the first
-/// `addappid(<id>)` in the file is.
-fn managed_lua_names(steam_paths: &[PathBuf]) -> HashMap<String, Option<String>> {
+/// files skipped; a numeric stem is the app id and counts without
+/// reading the file; otherwise the first `addappid(<id>)` in the file
+/// is the app id.
+fn managed_lua_names_in_roots(roots: &[PathBuf]) -> HashMap<String, Option<String>> {
     let mut managed: HashMap<String, Option<String>> = HashMap::new();
-    for root in steam_paths {
-        for path in lua_files(&root.join("config").join("stplug-in")) {
+    for dir in roots {
+        for path in lua_files(dir) {
             let file_name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_lowercase())
@@ -208,35 +314,63 @@ fn managed_lua_names(steam_paths: &[PathBuf]) -> HashMap<String, Option<String>>
             if LUA_SKIP_NAMES.contains(&file_name.as_str()) {
                 continue;
             }
-            let text = match std::fs::read(&path) {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                Err(_) => continue,
-            };
             let stem = path
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let app_id = if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
-                stem
-            } else {
-                match addappid_occurrences(&text).first() {
-                    Some((id, _)) => id.clone(),
-                    None => continue,
-                }
-            };
-            let name = lua_comment_name(&text, &app_id);
-            match managed.get_mut(&app_id) {
-                None => {
-                    managed.insert(app_id, name);
-                }
-                Some(existing) if existing.is_none() => {
-                    *existing = name;
-                }
-                _ => {}
+            if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
+                // Numeric stems count even when unreadable; the file
+                // is read only to look for a comment name.
+                let name = read_lua_text(&path)
+                    .and_then(|text| lua_comment_name(&text, &stem));
+                remember_managed(&mut managed, stem, name);
+                continue;
             }
+            let Some(text) = read_lua_text(&path) else {
+                continue;
+            };
+            let occurrences = addappid_occurrences(&text);
+            let Some((app_id, _)) = occurrences.first() else {
+                continue;
+            };
+            let app_id = app_id.clone();
+            let name = lua_comment_name(&text, &app_id);
+            remember_managed(&mut managed, app_id, name);
         }
     }
     managed
+}
+
+/// Whether two paths name the same directory (canonical form when
+/// both exist, mirroring Python's `resolve()` comparison).
+fn is_same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// Managed app ids from every Lua root Python scans: the app's
+/// `saved_lua` (`<exe-dir>/saved_lua` via `settings::data_dir()`),
+/// `<cwd>/saved_lua` when it is a different existing directory, and
+/// each library root's `config/stplug-in`.
+fn managed_lua_names(steam_paths: &[PathBuf]) -> HashMap<String, Option<String>> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let exe_saved_lua = crate::settings::data_dir().join("saved_lua");
+    roots.push(exe_saved_lua.clone());
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_saved_lua = cwd.join("saved_lua");
+        if cwd_saved_lua.exists() && !is_same_dir(&cwd_saved_lua, &exe_saved_lua) {
+            roots.push(cwd_saved_lua);
+        }
+    }
+    for root in steam_paths {
+        roots.push(root.join("config").join("stplug-in"));
+    }
+    managed_lua_names_in_roots(&roots)
 }
 
 // ── Depotcache manifests ─────────────────────────────────────────
@@ -430,7 +564,9 @@ pub(crate) fn online_fix_apps(steam_path: &Path) -> HashSet<String> {
 /// Unlike Python's `get_installed_games_for`, which omits ids its scan
 /// did not find, every requested id gets an entry (neither installed
 /// nor managed means `InstalledInfo { installed: false, managed:
-/// false, path: "" }`).
+/// false, path: "" }`) — except Steam-tool entries (see
+/// `is_steam_tool_entry`), which are omitted entirely, as in
+/// Python's scan.
 pub fn installed_games_for(
     steam_paths: &[PathBuf],
     app_ids: &[String],
@@ -439,6 +575,13 @@ pub fn installed_games_for(
     let mut out = HashMap::new();
     for app_id in app_ids {
         let acf = acf::find_acf(steam_paths, app_id);
+        let acf_name = acf
+            .as_ref()
+            .and_then(|acf| acf.name.as_deref())
+            .unwrap_or("");
+        if is_steam_tool_entry(app_id, acf_name) {
+            continue;
+        }
         let installed = acf.as_ref().map(is_installed).unwrap_or(false);
         let managed = lua_managed.contains_key(app_id)
             || has_depotcache_manifest(steam_paths, app_id);
@@ -479,6 +622,17 @@ pub fn list_games(steam_paths: &[PathBuf]) -> Vec<LibraryGame> {
     let mut games = Vec::new();
     for app_id in candidate_ids {
         let acf = acfs.get(&app_id);
+        // Python placement: the ACF branch checks tool-ness against
+        // the ACF name; the managed tail checks the id alone.
+        let is_tool = match acf {
+            Some(acf) => {
+                is_steam_tool_entry(&app_id, acf.name.as_deref().unwrap_or(""))
+            }
+            None => is_steam_tool_entry(&app_id, ""),
+        };
+        if is_tool {
+            continue;
+        }
         let installed = acf.map(is_installed).unwrap_or(false);
         let managed = lua_managed.contains_key(&app_id) || manifests.contains(&app_id);
         if !installed && !managed {
@@ -582,7 +736,9 @@ mod tests {
         write_acf(&root, "400", Some("Test Game"), Some("Game400"), 4, 100, 100);
         assert_eq!(status_for(&paths, "400"), (true, Reason::Ready));
 
-        // StateDownloading bit (1048576) beats fully-installed.
+        // StateDownloading (1048576) is part of Python's busy mask:
+        // `_readiness` reports Busy for it, never the (wire-only)
+        // Downloading reason.
         write_acf(
             &root,
             "400",
@@ -592,12 +748,9 @@ mod tests {
             50,
             100,
         );
-        assert_eq!(
-            status_for(&paths, "400"),
-            (false, Reason::Downloading)
-        );
+        assert_eq!(status_for(&paths, "400"), (false, Reason::Busy));
 
-        // Python precedence: update-required beats downloading/busy.
+        // Python precedence: update-required beats the busy bits.
         write_acf(
             &root,
             "400",
@@ -772,5 +925,63 @@ mod tests {
         let games = list_games(&paths);
         assert_eq!(games.len(), 1);
         assert_eq!(games[0].name, "App 400");
+    }
+
+    #[test]
+    fn steam_tool_entries_are_excluded() {
+        let (_dir, root) = make_tree();
+        let paths = vec![root.clone()];
+
+        // 1628350 is a Steam-tool appid (Steam Linux Runtime - Medic)
+        // with an ACF, an install folder, and a managed Lua.
+        write_acf(
+            &root,
+            "1628350",
+            Some("Steam Linux Runtime - Medic"),
+            Some("SteamLinuxRuntime"),
+            4,
+            10,
+            10,
+        );
+        fs::create_dir_all(root.join("steamapps/common/SteamLinuxRuntime")).unwrap();
+        fs::write(root.join("config/stplug-in/1628350.lua"), "addappid(1628350)\n").unwrap();
+        // 777777 is not a tool appid, but its ACF name matches the
+        // tool name regex (`\bProton\b`).
+        write_acf(&root, "777777", Some("Proton 9.0"), Some("Game777777"), 4, 10, 10);
+        fs::create_dir_all(root.join("steamapps/common/Game777777")).unwrap();
+
+        assert!(list_games(&paths).is_empty());
+
+        let map = installed_games_for(
+            &paths,
+            &["1628350".to_string(), "777777".to_string()],
+        );
+        assert!(!map.contains_key("1628350"));
+        assert!(!map.contains_key("777777"));
+    }
+
+    #[test]
+    fn managed_lua_names_scans_saved_lua_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("saved_lua");
+        fs::create_dir_all(saved.join("sub")).unwrap();
+        // Numeric stem counts even with unreadable (non-UTF-8) content.
+        fs::write(saved.join("555.lua"), [0xFF, 0xFE, 0x00, 0x9F]).unwrap();
+        // Named file: first addappid wins …
+        fs::write(saved.join("named.lua"), "addappid(\n556)\n").unwrap();
+        // … nested one level down, like Python's */*.lua glob.
+        fs::write(saved.join("sub/558.lua"), "addappid(558)\n").unwrap();
+        // The letupdate override never counts.
+        fs::write(
+            saved.join("00_letupdate_override.lua"),
+            "addappid(557)\n",
+        )
+        .unwrap();
+
+        let managed = managed_lua_names_in_roots(&[saved]);
+        assert!(managed.contains_key("555"));
+        assert!(managed.contains_key("556"));
+        assert!(managed.contains_key("558"));
+        assert!(!managed.contains_key("557"));
     }
 }

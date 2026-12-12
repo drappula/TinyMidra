@@ -20,17 +20,15 @@
 //!
 //! Bit values are `AppState` from `sff/core/storage/acf.py`. The reason
 //! precedence is `_readiness` in `sff/gui/bridges/fixes_bridge.py`,
-//! transliterated: uninstalled beats update-required, which beats the
-//! busy bits, which beat files-missing/corrupt, which beat
+//! transliterated exactly: uninstalled beats update-required, which
+//! beats the busy bits, which beat files-missing/corrupt, which beat
 //! not-fully-installed, which beats an incomplete byte count.
 //!
-//! One deliberate split from Python: `_readiness` folds
-//! `StateDownloading` into its busy mask and reports `"busy"`, but this
-//! port's brief (and the JS reason labels, which include a distinct
-//! `downloading` entry) require the downloading bit to report
-//! [`Reason::Downloading`]. It is therefore checked inside the busy
-//! step, before the remaining busy bits; every other precedence step
-//! matches Python exactly.
+//! Python folds `StateDownloading` into its busy mask and reports
+//! `"busy"` for it; its `"downloading"` reason text is never emitted
+//! by `_readiness`. [`Reason::Downloading`] is kept (with its
+//! `"downloading"` key) for wire/JS-label parity, but
+//! [`status_for`] never returns it.
 
 use crate::storage::vdf::{self, VdfValue};
 use std::path::{Path, PathBuf};
@@ -54,9 +52,10 @@ const STATE_DOWNLOADING: u64 = 1_048_576;
 const STATE_STAGING: u64 = 2_097_152;
 const STATE_COMMITTING: u64 = 4_194_304;
 
-/// Python `_BUSY_FLAGS` minus `StateDownloading`, which reports
-/// [`Reason::Downloading`] instead (see module docs).
-const BUSY_FLAGS: u64 = STATE_UPDATE_RUNNING
+/// Python `_BUSY_FLAGS` verbatim, including `StateDownloading`
+/// (see module docs).
+const BUSY_FLAGS: u64 = STATE_DOWNLOADING
+    | STATE_UPDATE_RUNNING
     | STATE_UPDATE_PAUSED
     | STATE_UPDATE_STARTED
     | STATE_VALIDATING
@@ -189,8 +188,7 @@ pub(crate) fn find_acf(steam_paths: &[PathBuf], app_id: &str) -> Option<AcfInfo>
     None
 }
 
-/// Transliteration of Python `_readiness` (with the downloading split
-/// described in the module docs), minus its byte counts.
+/// Transliteration of Python `_readiness`, minus its byte counts.
 pub(crate) fn readiness(acf: Option<&AcfInfo>) -> (bool, Reason) {
     let Some(acf) = acf.filter(|acf| acf.has_app_state) else {
         return (false, Reason::NotDownloaded);
@@ -201,9 +199,6 @@ pub(crate) fn readiness(acf: Option<&AcfInfo>) -> (bool, Reason) {
     }
     if flags & STATE_UPDATE_REQUIRED != 0 {
         return (false, Reason::UpdateRequired);
-    }
-    if flags & STATE_DOWNLOADING != 0 {
-        return (false, Reason::Downloading);
     }
     if flags & BUSY_FLAGS != 0 {
         return (false, Reason::Busy);
