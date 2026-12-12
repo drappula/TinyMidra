@@ -16,4 +16,105 @@
 // You should have received a copy of the GNU General Public License
 // along with NeoMidra.  If not, see <https://www.gnu.org/licenses/>.
 
-fn main() {}
+//! NeoMidra app shell: logging/crash capture, the single-instance guard,
+//! then the iced window. Startup order mirrors `Main_gui.py`: the
+//! debug.log and crash hook first, then the single-instance guard,
+//! settings and Steam discovery, the window, and finally the tray. The
+//! Steam-path gate itself lives in the first-run screen (`state.rs`);
+//! heavier startup jobs land there on `WindowOpened`.
+
+mod single_instance;
+mod state;
+mod theme;
+mod tray;
+
+use neomidra_core::settings::data_dir;
+use state::App;
+use std::path::{Path, PathBuf};
+
+fn main() -> iced::Result {
+    let dir = data_dir();
+    // The non-blocking writer's guard flushes/joins on drop at process
+    // end; keep it bound for the whole run.
+    let _log_guard = init_logging(&dir);
+    install_panic_hook(dir.clone());
+
+    let _instance_guard = match single_instance::try_acquire() {
+        Some(guard) => guard,
+        // A second launch already activated the running window.
+        None => return Ok(()),
+    };
+
+    iced::application(App::boot, App::update, App::view)
+        .title("NeoMidra")
+        .window(window_settings())
+        .theme(theme::SimpleTheme::theme())
+        .subscription(App::subscription)
+        .run()
+}
+
+/// Window defaults from Python's `SFFMainWindow`: 1020x780, minimum
+/// 960x700. `exit_on_close_request` is off so the app decides between
+/// hide-to-tray and quit itself (see `state::App::update`).
+fn window_settings() -> iced::window::Settings {
+    let icon = match iced::window::icon::from_file_data(tray::ICON_PNG, None) {
+        Ok(icon) => Some(icon),
+        Err(err) => {
+            tracing::warn!("failed to decode window icon: {err}");
+            None
+        }
+    };
+    iced::window::Settings {
+        size: iced::Size::new(1020.0, 780.0),
+        min_size: Some(iced::Size::new(960.0, 700.0)),
+        position: iced::window::Position::Centered,
+        icon,
+        exit_on_close_request: false,
+        ..iced::window::Settings::default()
+    }
+}
+
+/// Start `tracing` writing to `debug.log` in `dir` (Python's file
+/// handler path), non-blocking so log bursts never stall the UI.
+fn init_logging(dir: &Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    let appender = tracing_appender::rolling::never(dir, "debug.log");
+    let (writer, guard) = tracing_appender::non_blocking(appender);
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(writer)
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    if let Err(err) = tracing::subscriber::set_global_default(subscriber) {
+        eprintln!("failed to install tracing subscriber: {err}");
+        return None;
+    }
+    Some(guard)
+}
+
+/// Mirror Python's global excepthook: write the failure (with location
+/// and stack backtrace) to `crash.log` in `dir`, then chain the
+/// previous hook so the default stderr report still happens.
+fn install_panic_hook(dir: PathBuf) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload: String = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "Box<dyn Any>".to_string()
+        };
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("<unnamed>");
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let message = format!(
+            "thread '{thread_name}' panicked at {location}:\n{payload}\n\nStack backtrace:\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
+        let _ = std::fs::write(dir.join("crash.log"), message);
+        previous(info);
+    }));
+}
