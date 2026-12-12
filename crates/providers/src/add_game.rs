@@ -50,12 +50,12 @@
 //!   lacks (`&Metadata` only). Learned keys still register in
 //!   `config.vdf` via install; the fallback DB is refreshed by the
 //!   6 h provider-DB auto-refresh in `datasets` instead.
-//! - Manifest decrypt-validation runs only for entries whose depot
-//!   has a bundle key (brief). Python's `read_lua_from_zip` also
-//!   identity-gates unkeyed entries via `inspect_manifest` (no
-//!   decrypt); the Rust manifest module only exposes the decrypt
-//!   form, so unkeyed entries skip this gate (install still checks
-//!   the payload magic before writing).
+//! - Every manifest passes the keyless identity gate
+//!   (`manifest::inspect_manifest`, mirroring `zip.py`'s
+//!   `inspect_manifest`/`validate_manifest` check at unzip:
+//!   filename numerically equal to the embedded non-zero identity);
+//!   decrypt-validation additionally runs only for entries whose
+//!   depot has a bundle key, since decryption needs the key.
 //! - Ryuu/DepotBox bare-Lua bundles get missing-pin seeding here
 //!   (Python `_seed_missing_manifests`), best-effort; Hubcap bundles
 //!   carry their manifests and the free cascade seeds inside its
@@ -69,7 +69,7 @@ use crate::depotbox::{DEPOTBOX_BASE_URL, DepotBoxClient};
 use crate::freelua::{FreeluaEndpoints, fetch_bundle_free_at, parse_setmanifestid_pins, seed_pins};
 use crate::hubcap::{HUBCAP_BASE_URL, HubcapClient};
 use crate::install::{InstallStep, install_lua_to_steam};
-use crate::manifest::decrypt_manifest;
+use crate::manifest::{decrypt_manifest, inspect_manifest};
 use crate::ryuu::{RYUU_BASE_URL, RyuuClient};
 use crate::{LuaBundle, ProviderError, ProviderKind, is_digit_str};
 use neomidra_core::settings::{Settings, keys};
@@ -166,7 +166,7 @@ pub(crate) async fn add_game_at(
         seed_missing_manifests(http, freelua_endpoints, ctx.steam_path, app_id, &mut bundle).await;
     }
 
-    // Decrypt-validate keyed manifests before any write.
+    // Identity-gate every manifest (keyed ones also decrypt-validate).
     validate_manifests(&bundle)?;
 
     // Snapshot the previously-registered state before install
@@ -189,13 +189,14 @@ pub(crate) async fn add_game_at(
     if outcome.ok && outcome.target_found {
         tracing::info!("Auto Update enabled for new game {app_id}.");
     }
-    if !outcome.errors.is_empty() {
-        // The bridges swallow apply failures (debug log only): the
-        // install above already succeeded, so an outcome error must
-        // not fail the add.
+    // The bridges swallow apply failures (debug log only, per
+    // download_bridge.py's exception handler): the install above
+    // already succeeded, so an outcome error must not fail the add.
+    for err in &outcome.errors {
         tracing::debug!(
-            "add_game: new-game update default for {app_id} recorded {} error(s)",
-            outcome.errors.len()
+            "add_game: new-game update default for {app_id} failed at {}: {}",
+            err.path.display(),
+            err.message
         );
     }
     Ok(())
@@ -236,14 +237,20 @@ async fn seed_missing_manifests(
     bundle.manifests.extend(seeded);
 }
 
-/// Decrypt-validate every manifest whose depot has a bundle key and
-/// compare its embedded identity against the `{depot}_{gid}` file
-/// name (Python `zip.py`/`identity.py` filename gate, narrowed to
-/// the decrypt form): `decrypt_manifest` returning Ok is not enough
-/// — zero-valued metadata yields identity "0"/"0" and must reject.
-/// Unkeyed entries skip (see module docs). Any failure rejects the
-/// whole bundle as `Transport` before install writes anything,
-/// mirroring Python's rejected-bundle (`None`) outcome.
+/// Validate every bundle manifest before install, mirroring the
+/// `zip.py` identity gate (`inspect_manifest` +
+/// filename == `f"{depot}_{gid}.manifest"`): the keyless
+/// [`inspect_manifest`] must succeed (non-zero embedded identity)
+/// and its identity must numerically equal the file name's depot /
+/// gid for keyed and unkeyed entries alike. Keyed entries (depot
+/// key present in the bundle, looked up by the canonical numeric
+/// depot id so `"0441_…"` matches bundle key `"441"`) additionally
+/// decrypt-validate via [`decrypt_manifest`] — Ok alone is not
+/// enough there either (zero-valued metadata decrypts to identity
+/// "0"/"0"), so the decrypted identity is compared too. Any
+/// failure rejects the whole bundle as `Transport` before install
+/// writes anything, mirroring Python's rejected-bundle (`None`)
+/// outcome.
 fn validate_manifests(bundle: &LuaBundle) -> Result<(), ProviderError> {
     for manifest in &bundle.manifests {
         let Some((depot_id, gid)) = parse_manifest_file_name(&manifest.name) else {
@@ -252,33 +259,46 @@ fn validate_manifests(bundle: &LuaBundle) -> Result<(), ProviderError> {
                 manifest.name
             )));
         };
+        let inspected = inspect_manifest(&manifest.bytes).map_err(|err| {
+            ProviderError::Transport(format!(
+                "manifest {:?} failed identity inspect: {err}",
+                manifest.name
+            ))
+        })?;
+        if inspected.depot_id != depot_id || inspected.manifest_gid != gid {
+            return Err(ProviderError::Transport(format!(
+                "manifest {:?} identity mismatch: embedded depot {} gid {}, \
+                 expected depot {depot_id} gid {gid}",
+                manifest.name, inspected.depot_id, inspected.manifest_gid
+            )));
+        }
         let Some(key) = bundle.depot_keys.get(depot_id.as_str()) else {
             continue;
         };
-        let info = decrypt_manifest(&manifest.bytes, key).map_err(|err| {
+        let decrypted = decrypt_manifest(&manifest.bytes, key).map_err(|err| {
             ProviderError::Transport(format!(
                 "manifest {:?} failed decrypt validation: {err}",
                 manifest.name
             ))
         })?;
-        if info.depot_id == "0" || info.manifest_gid == "0" {
+        if decrypted.depot_id == "0"
+            || decrypted.manifest_gid == "0"
+            || decrypted.depot_id != depot_id
+            || decrypted.manifest_gid != gid
+        {
             return Err(ProviderError::Transport(format!(
-                "manifest {:?} has zero embedded identity (depot {}, gid {})",
-                manifest.name, info.depot_id, info.manifest_gid
-            )));
-        }
-        if info.depot_id != depot_id || info.manifest_gid != gid {
-            return Err(ProviderError::Transport(format!(
-                "manifest {:?} identity mismatch: embedded depot {} gid {}, \
+                "manifest {:?} decrypt identity mismatch: depot {} gid {}, \
                  expected depot {depot_id} gid {gid}",
-                manifest.name, info.depot_id, info.manifest_gid
+                manifest.name, decrypted.depot_id, decrypted.manifest_gid
             )));
         }
     }
     Ok(())
 }
 
-/// `{depot}_{gid}.manifest` file name → `(depot, gid)` digit strings.
+/// `{depot}_{gid}.manifest` file name → canonical `(depot, gid)`
+/// decimal strings (leading zeros normalized away, so the depot
+/// part matches bundle depot-key ids numerically).
 fn parse_manifest_file_name(name: &str) -> Option<(String, String)> {
     let stem = name
         .to_ascii_lowercase()
@@ -286,7 +306,10 @@ fn parse_manifest_file_name(name: &str) -> Option<(String, String)> {
         .to_string();
     let (depot_id, gid) = stem.split_once('_')?;
     if is_digit_str(depot_id) && is_digit_str(gid) {
-        Some((depot_id.to_string(), gid.to_string()))
+        Some((
+            depot_id.parse::<u64>().ok()?.to_string(),
+            gid.parse::<u64>().ok()?.to_string(),
+        ))
     } else {
         None
     }
@@ -353,11 +376,22 @@ fn text_has_pin(text: &str) -> bool {
     text.lines().any(is_pin_line)
 }
 
+/// Lossy Lua decode with a leading BOM stripped (Python's
+/// `_read_text` tries utf-8-sig first; a U+FEFF would otherwise
+/// hide a first-line pin/`addappid` from the scans below).
+fn decode_lua_lossy(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    match text.strip_prefix('\u{FEFF}') {
+        Some(stripped) => stripped.to_string(),
+        None => text.into_owned(),
+    }
+}
+
 fn lua_has_pins(path: &Path) -> bool {
     // Pin lines are ASCII, so a lossy decode suffices here (Python's
     // `_read_text` utf-8-sig/cp1252 chain cannot hide them either).
     match std::fs::read(path) {
-        Ok(bytes) => text_has_pin(&String::from_utf8_lossy(&bytes)),
+        Ok(bytes) => text_has_pin(&decode_lua_lossy(&bytes)),
         Err(_) => false,
     }
 }
@@ -458,7 +492,7 @@ fn steam_game_has_pins(steam_path: &Path, app_id: &str) -> bool {
         let Ok(bytes) = std::fs::read(path) else {
             return false;
         };
-        let text = String::from_utf8_lossy(&bytes);
+        let text = decode_lua_lossy(&bytes);
         app_id_from_lua(path, &text) == target && text_has_pin(&text)
     })
 }
@@ -943,11 +977,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_game_install_error_is_transport() {
-        // InstallError maps to Transport carrying the original Display
-        // (Task 19 downstream duty): an unkeyed HTML manifest skips
-        // decrypt-validation, then install rejects its missing magic
-        // before writing anything.
+    async fn add_game_bad_manifest_is_transport_before_install() {
+        // An HTML "manifest" fails the keyless identity inspect
+        // (bad section magic) and rejects as Transport before any
+        // write — the zip.py bundle gate. (InstallError→Transport
+        // mapping in the install call below remains for post-gate
+        // failures such as IO/config errors.)
         let dir = tempfile::tempdir().unwrap();
         let root = steam_root(dir.path());
         let mut settings = test_settings(dir.path());
@@ -983,13 +1018,182 @@ mod tests {
         )
         .await
         .err()
-        .expect("install failure must surface");
+        .expect("bad manifest must surface");
         assert!(
             matches!(&err, ProviderError::Transport(m) if m.contains("999_111.manifest")),
-            "expected Transport carrying InstallError Display, got {err:?}"
+            "expected Transport naming the bad manifest, got {err:?}"
         );
         assert!(!root.join("config").exists(), "validation precedes writes");
         assert!(steps.lock().unwrap().is_empty());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn add_game_preexisting_pinless_lua_applies_default() {
+        // Distinguishing case for the snapshot: a pre-existing
+        // pinless {app}.lua (named candidate, no pins) reads as NOT
+        // previously registered, so with the setting on the default
+        // DOES apply after install — snapshot-before-install is what
+        // separates this from the pinned-preexisting case.
+        let dir = tempfile::tempdir().unwrap();
+        let root = steam_root(dir.path());
+        std::fs::create_dir_all(root.join("config/stplug-in")).unwrap();
+        std::fs::write(root.join("config/stplug-in/440.lua"), "addappid(440)\n").unwrap();
+        let mut settings = test_settings(dir.path());
+        settings.set_secret(keys::MORRENUS_KEY, HUBCAP_KEY);
+        settings.set_bool(keys::AUTO_ENABLE_UPDATES_NEW_GAMES, true);
+        let metadata = crate::datasets::Metadata::default();
+
+        let server = MockServer::start().await;
+        let manifest = build_manifest(441, GID);
+        let zip = zip_bytes(&[
+            ("440.lua", LUA.as_bytes()),
+            ("441_123456789.manifest", &manifest),
+        ]);
+        mount_hubcap_ok(&server, zip).await;
+
+        let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
+        let ctx = AddGameCtx {
+            steam_path: &root,
+            settings: &settings,
+        };
+        let steps = Mutex::new(Vec::new());
+        let progress = progress_recorder(&steps);
+        let http = reqwest::Client::new();
+        add_game_at(
+            &ctx,
+            &http,
+            &metadata,
+            APP_ID,
+            ProviderKind::Hubcap,
+            &progress,
+            &hubcap_base,
+            &ryuu_base,
+            &depotbox_base,
+            &endpoints,
+        )
+        .await
+        .expect("pinless preexisting lua still installs");
+
+        assert_eq!(
+            read_lua(&root),
+            LUA.replace(
+                "setManifestid(441,\"123456789\")",
+                "-- setManifestid(441,\"123456789\")"
+            ),
+            "new game's pin is commented out"
+        );
+        let override_body =
+            std::fs::read_to_string(root.join("config/stplug-in/00_LetUpdate_override.lua"))
+                .unwrap();
+        assert!(override_body.contains("[441] = true,"), "{override_body}");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn add_game_unkeyed_identity_gate_is_transport() {
+        // Keyless gate applies to unkeyed depots too (zip.py):
+        // mismatched embedded identity and zero identity both
+        // reject as Transport before any write. Depot 999 has no
+        // bundle key (LUA keys only 441).
+        for (file_name, embedded_depot, embedded_gid) in [
+            ("999_222.manifest", 999u32, 333u64),
+            ("999_111.manifest", 0u32, 0u64),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = steam_root(dir.path());
+            let mut settings = test_settings(dir.path());
+            settings.set_secret(keys::MORRENUS_KEY, HUBCAP_KEY);
+            let metadata = crate::datasets::Metadata::default();
+
+            let server = MockServer::start().await;
+            let manifest = build_manifest(embedded_depot, embedded_gid);
+            let zip = zip_bytes(&[("440.lua", LUA.as_bytes()), (file_name, &manifest)]);
+            mount_hubcap_ok(&server, zip).await;
+
+            let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
+            let ctx = AddGameCtx {
+                steam_path: &root,
+                settings: &settings,
+            };
+            let steps = Mutex::new(Vec::new());
+            let progress = progress_recorder(&steps);
+            let http = reqwest::Client::new();
+            let err = add_game_at(
+                &ctx,
+                &http,
+                &metadata,
+                APP_ID,
+                ProviderKind::Hubcap,
+                &progress,
+                &hubcap_base,
+                &ryuu_base,
+                &depotbox_base,
+                &endpoints,
+            )
+            .await
+            .err()
+            .expect("unkeyed identity failure must abort before install");
+            assert!(
+                matches!(err, ProviderError::Transport(_)),
+                "expected Transport, got {err:?} ({file_name})"
+            );
+            assert!(
+                !root.join("config").exists(),
+                "nothing written ({file_name})"
+            );
+            assert!(steps.lock().unwrap().is_empty());
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn add_game_leading_zero_manifest_name_validates_keyed() {
+        // Filename depot/gid compare numerically: "0441_0123….manifest"
+        // matches embedded 441/GID and the bundle key for "441"
+        // (canonical numeric lookup), so the keyed manifest validates
+        // and installs under its literal file name.
+        let dir = tempfile::tempdir().unwrap();
+        let root = steam_root(dir.path());
+        let mut settings = test_settings(dir.path());
+        settings.set_secret(keys::MORRENUS_KEY, HUBCAP_KEY);
+        let metadata = crate::datasets::Metadata::default();
+
+        let server = MockServer::start().await;
+        let manifest = build_manifest(441, GID);
+        let zip = zip_bytes(&[
+            ("440.lua", LUA.as_bytes()),
+            ("0441_0123456789.manifest", &manifest),
+        ]);
+        mount_hubcap_ok(&server, zip).await;
+
+        let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
+        let ctx = AddGameCtx {
+            steam_path: &root,
+            settings: &settings,
+        };
+        let steps = Mutex::new(Vec::new());
+        let progress = progress_recorder(&steps);
+        let http = reqwest::Client::new();
+        add_game_at(
+            &ctx,
+            &http,
+            &metadata,
+            APP_ID,
+            ProviderKind::Hubcap,
+            &progress,
+            &hubcap_base,
+            &ryuu_base,
+            &depotbox_base,
+            &endpoints,
+        )
+        .await
+        .expect("leading-zero filename validates via normalized ids");
+
+        assert_eq!(
+            std::fs::read(root.join("depotcache/0441_0123456789.manifest")).unwrap(),
+            manifest
+        );
         server.verify().await;
     }
 

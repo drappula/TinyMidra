@@ -106,6 +106,8 @@ pub enum ManifestError {
     FilenameDecrypt(String),
     #[error("manifest zip container unreadable: {0}")]
     Zip(String),
+    #[error("manifest missing identity: depot_id {depot_id}, gid_manifest {gid}")]
+    MissingIdentity { depot_id: u32, gid: u64 },
 }
 
 /// `ContentManifestPayload` — only the fields `crypto.py` reads
@@ -185,11 +187,35 @@ struct ParsedManifest {
 pub fn decrypt_manifest(bytes: &[u8], depot_key: &[u8; 32]) -> Result<ManifestInfo, ManifestError> {
     let mut parsed = parse_manifest(bytes)?;
     decrypt_mappings(&mut parsed.payload, &parsed.metadata, depot_key)?;
-    Ok(ManifestInfo {
-        depot_id: parsed.metadata.depot_id.to_string(),
-        manifest_gid: parsed.metadata.gid_manifest.to_string(),
-        size_on_disk: parsed.metadata.cb_disk_original,
-    })
+    Ok(manifest_info(&parsed.metadata))
+}
+
+fn manifest_info(metadata: &ContentManifestMetadata) -> ManifestInfo {
+    ManifestInfo {
+        depot_id: metadata.depot_id.to_string(),
+        manifest_gid: metadata.gid_manifest.to_string(),
+        size_on_disk: metadata.cb_disk_original,
+    }
+}
+
+/// Keyless identity inspect: parse the section headers and the
+/// payload/metadata protobufs (raw or zip-wrapped) and return the
+/// embedded identity, without any key or filename decryption —
+/// the `inspect_manifest` gate in `sff/manifest/identity.py` that
+/// `sff/zip.py` applies to every bundle manifest. Zero-valued
+/// metadata identity (`depot_id`/`gid_manifest` absent or 0) is
+/// rejected like Python's "Missing manifest identity" check;
+/// unlike [`decrypt_manifest`], Ok here never carries a zero
+/// identity.
+pub fn inspect_manifest(bytes: &[u8]) -> Result<ManifestInfo, ManifestError> {
+    let parsed = parse_manifest(bytes)?;
+    if parsed.metadata.depot_id == 0 || parsed.metadata.gid_manifest == 0 {
+        return Err(ManifestError::MissingIdentity {
+            depot_id: parsed.metadata.depot_id,
+            gid: parsed.metadata.gid_manifest,
+        });
+    }
+    Ok(manifest_info(&parsed.metadata))
 }
 
 /// In-memory equivalent of `crypto.py::decrypt_and_save_manifest`:
@@ -496,6 +522,57 @@ mod tests {
         assert_eq!(info.depot_id, "400");
         assert_eq!(info.manifest_gid, GID.to_string());
         assert_eq!(info.size_on_disk, 123_456);
+    }
+
+    #[test]
+    fn inspect_manifest_returns_identity_without_key() {
+        // Keyless gate (identity.py::inspect_manifest): an
+        // encrypted-filenames fixture inspects fine with no key —
+        // metadata is plaintext — and a wrong key is irrelevant.
+        let info = inspect_manifest(&build_manifest(&KEY, true)).expect("keyless inspect");
+        assert_eq!(info.depot_id, "400");
+        assert_eq!(info.manifest_gid, GID.to_string());
+        assert_eq!(info.size_on_disk, 123_456);
+        // Zip-wrapped form inspects the same way.
+        let zipped = zip_wrap(&format!("400_{GID}.manifest"), &build_manifest(&KEY, true));
+        assert_eq!(inspect_manifest(&zipped).unwrap(), info);
+    }
+
+    #[test]
+    fn inspect_manifest_rejects_zero_identity_and_bad_magic() {
+        // Zero-valued metadata identity rejects (identity.py:
+        // "Missing manifest identity") — never an Ok with "0"/"0".
+        let (payload, _) = fixture_parts(&KEY, true);
+        let zero_meta = ContentManifestMetadata {
+            depot_id: 0,
+            gid_manifest: 0,
+            creation_time: 1_700_000_000,
+            filenames_encrypted: false,
+            cb_disk_original: 1,
+            cb_disk_compressed: 1,
+            unique_chunks: 0,
+            crc_encrypted: 0,
+            crc_clear: 0,
+        };
+        let err = inspect_manifest(&assemble(&payload, &zero_meta.encode_to_vec()))
+            .expect_err("zero identity must reject");
+        assert!(
+            matches!(
+                err,
+                ManifestError::MissingIdentity {
+                    depot_id: 0,
+                    gid: 0
+                }
+            ),
+            "expected MissingIdentity zero, got {err:?}"
+        );
+        // Bad section magic / truncated input are ManifestErrors too.
+        assert!(matches!(
+            inspect_manifest(b"<html>404</html>"),
+            Err(ManifestError::BadMagic { .. } | ManifestError::TruncatedHeader)
+        ));
+        let valid = build_manifest(&KEY, true);
+        assert!(inspect_manifest(&valid[..valid.len() - 2]).is_err());
     }
 
     #[test]
