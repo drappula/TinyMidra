@@ -22,6 +22,7 @@ pub mod fixes;
 pub mod library;
 pub mod lumacore;
 pub mod online_fix;
+pub mod preserver;
 pub mod provider_credentials;
 pub mod remove;
 pub mod secrets;
