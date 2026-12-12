@@ -450,7 +450,7 @@ fn acf_map(steam_paths: &[PathBuf]) -> HashMap<String, AcfInfo> {
 /// `config/loginusers.vdf`: first `MostRecent=1` entry, else the
 /// highest `Timestamp`, reduced to the low 32 bits. Mirrors
 /// `_active_steamid3` in `sff/game/launch_options.py`.
-fn active_steam_id3(steam_path: &Path) -> Option<String> {
+pub(crate) fn active_steam_id3(steam_path: &Path) -> Option<String> {
     let cfg = steam_path.join("config").join("loginusers.vdf");
     if !cfg.is_file() {
         return None;
@@ -488,7 +488,7 @@ fn active_steam_id3(steam_path: &Path) -> Option<String> {
 /// `localconfig.vdf` for the active account (`userdata/<sid3>/config/`),
 /// falling back to the first sorted userdata folder that has one.
 /// Mirrors `_find_localconfig` in `sff/game/launch_options.py`.
-fn find_localconfig(steam_path: &Path) -> Option<PathBuf> {
+pub(crate) fn find_localconfig(steam_path: &Path) -> Option<PathBuf> {
     let userdata = steam_path.join("userdata");
     if !userdata.is_dir() {
         return None;
@@ -516,8 +516,8 @@ fn find_localconfig(steam_path: &Path) -> Option<PathBuf> {
 /// `sff/game/launch_options.py` (case-insensitive navigation to
 /// `UserLocalConfigStore/Software/Valve/Steam/apps/<id>`).
 ///
-/// Task 8's `online_fix::is_enabled(steam_path, app_id)` should reuse
-/// this helper rather than re-deriving the account/localconfig rules.
+/// `online_fix::is_enabled(steam_path, app_id)` reuses this helper
+/// rather than re-deriving the account/localconfig rules.
 pub(crate) fn online_fix_apps(steam_path: &Path) -> HashSet<String> {
     let mut enabled = HashSet::new();
     let Some(cfg) = find_localconfig(steam_path) else {
