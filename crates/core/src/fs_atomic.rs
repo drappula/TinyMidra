@@ -56,23 +56,43 @@ pub(crate) fn temp_path_for(path: &Path) -> PathBuf {
 /// Write `data` to `path` atomically: create parent directories,
 /// write a unique temp sibling, fsync it, then rename it over the
 /// destination. The temp file is removed on any failure.
+///
+/// The temp sibling is created exclusively (`create_new`, mirroring
+/// Python's `mkstemp` O_EXCL): a collision with a leftover temp from
+/// a crashed writer retries with a fresh unique suffix instead of
+/// truncating that file, and only temps created here are ever removed.
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let temporary = temp_path_for(path);
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(data)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    for _ in 0..16 {
+        let temporary = temp_path_for(path);
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        let result = {
+            let written = file
+                .write_all(data)
+                .and_then(|()| file.flush())
+                .and_then(|()| file.sync_all());
+            drop(file);
+            written.and_then(|()| std::fs::rename(&temporary, path))
+        };
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        return result;
     }
-    result
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temp file",
+    ))
 }
 
 #[cfg(test)]

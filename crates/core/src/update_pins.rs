@@ -291,9 +291,13 @@ fn decode_lua_bytes(bytes: &[u8]) -> String {
 }
 
 fn read_lua_text(path: &Path) -> Option<String> {
-    std::fs::read(path)
-        .ok()
-        .map(|bytes| decode_lua_bytes(&bytes))
+    read_lua_text_result(path).ok()
+}
+
+/// [`read_lua_text`] with the underlying IO error surfaced, for the
+/// apply path which records failures in the outcome.
+fn read_lua_text_result(path: &Path) -> std::io::Result<String> {
+    Ok(decode_lua_bytes(&std::fs::read(path)?))
 }
 
 fn skip_ws(line: &str, start: usize) -> usize {
@@ -602,7 +606,11 @@ pub struct PinWriteError {
 /// does the same).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllowUpdateOutcome {
-    /// No per-game or global-override write errors were recorded.
+    /// Python's `ok`: false for an invalid app id or no pinned Lua
+    /// (with `errors` empty — no write was attempted) and when any
+    /// per-game/global write failed; true when the target was found
+    /// and written without errors, and for a disabled new-game
+    /// default (`reason=setting_off` in Python).
     pub ok: bool,
     /// A pinned game Lua was found for `target_app_id` (false for an
     /// invalid app id, no pinned Lua, or a disabled new-game default).
@@ -620,9 +628,9 @@ pub struct AllowUpdateOutcome {
 }
 
 impl AllowUpdateOutcome {
-    fn not_found(target_app_id: &str) -> Self {
+    fn empty(ok: bool, target_app_id: &str) -> Self {
         Self {
-            ok: true,
+            ok,
             target_found: false,
             target_app_id: target_app_id.to_string(),
             changed_games: 0,
@@ -630,6 +638,18 @@ impl AllowUpdateOutcome {
             global_override: false,
             errors: Vec::new(),
         }
+    }
+
+    /// Invalid app id or no pinned Lua: Python reports
+    /// `{ok: False, target_found: False}` (`update_pins.py`).
+    fn not_found(target_app_id: &str) -> Self {
+        Self::empty(false, target_app_id)
+    }
+
+    /// Disabled new-game default: Python reports
+    /// `{ok: True, reason: "setting_off"}` (`auto_update_defaults.py`).
+    fn disabled(target_app_id: &str) -> Self {
+        Self::empty(true, target_app_id)
     }
 }
 
@@ -652,14 +672,17 @@ fn apply_selection(steam_path: &Path, allowed: &HashSet<String>) -> ApplyOutcome
     let mut changed_lines = 0;
     let mut errors: Vec<PinWriteError> = Vec::new();
     for game in &games {
-        let Some(text) = read_lua_text(&game.path) else {
-            tracing::debug!("update_pins: could not read {}", game.path.display());
-            errors.push(PinWriteError {
-                app_id: game.app_id.clone(),
-                path: game.path.clone(),
-                message: "could not read".to_string(),
-            });
-            continue;
+        let text = match read_lua_text_result(&game.path) {
+            Ok(text) => text,
+            Err(err) => {
+                tracing::debug!("update_pins: could not read {}: {err}", game.path.display());
+                errors.push(PinWriteError {
+                    app_id: game.app_id.clone(),
+                    path: game.path.clone(),
+                    message: err.to_string(),
+                });
+                continue;
+            }
         };
         let (new_text, changed) = rewrite_pin_lines(&text, allowed.contains(&game.app_id));
         if changed > 0 && new_text != text {
@@ -727,7 +750,7 @@ fn apply_selection(steam_path: &Path, allowed: &HashSet<String>) -> ApplyOutcome
 /// restored and its depots leave the list. Every other discovered
 /// game's current state is preserved. Invalid app ids and games
 /// with no pinned Lua are no-ops reported as
-/// `{ ok: true, target_found: false, .. }`.
+/// `{ ok: false, target_found: false, .. }` (Python's result dict).
 pub fn set_game_allow_update(steam_path: &Path, app_id: &str, allow: bool) -> AllowUpdateOutcome {
     let target = app_id.trim();
     if !is_digits(target) {
@@ -764,15 +787,22 @@ pub fn set_game_allow_update(steam_path: &Path, app_id: &str, allow: bool) -> Al
 /// caller-computed result of Python's
 /// `auto_enable_new_games_enabled()` — Windows-only, absent setting
 /// ⇒ false — combined with the not-previously-registered check),
-/// allow updates for the newly registered game. When `enabled` is
-/// false the outcome is `{ ok: true, target_found: false, .. }`.
+/// allow updates for the newly registered game. The app id is
+/// validated first (Python's invalid-first order): an invalid id
+/// reports `{ ok: false, target_found: false, .. }` even when
+/// `enabled` is false, while a disabled valid target reports
+/// `{ ok: true, target_found: false, .. }`.
 pub fn apply_new_game_update_default(
     steam_path: &Path,
     app_id: &str,
     enabled: bool,
 ) -> AllowUpdateOutcome {
+    let target = app_id.trim();
+    if !is_digits(target) {
+        return AllowUpdateOutcome::not_found(target);
+    }
     if !enabled {
-        return AllowUpdateOutcome::not_found(app_id.trim());
+        return AllowUpdateOutcome::disabled(target);
     }
     set_game_allow_update(steam_path, app_id, true)
 }
@@ -1048,17 +1078,26 @@ end
         assert!(outcome.errors.is_empty());
         assert!(!override_path.exists());
 
-        // Invalid id: not found, no files touched.
+        // Invalid id: Python reports `ok: False` (errors stays empty,
+        // no files touched).
         let outcome = set_game_allow_update(&root, "not-a-number", true);
-        assert!(outcome.ok);
+        assert!(!outcome.ok);
         assert!(!outcome.target_found);
         assert_eq!(outcome.target_app_id, "not-a-number");
         assert!(!outcome.global_override);
         assert!(!override_path.exists());
 
-        // Numeric id with no pinned lua: not found, no override written.
+        // Invalid id is validated before the enabled/setting check, so
+        // even a disabled new-game default reports `ok: False`.
+        let outcome = apply_new_game_update_default(&root, "bogus", false);
+        assert!(!outcome.ok);
+        assert!(!outcome.target_found);
+        assert_eq!(outcome.target_app_id, "bogus");
+
+        // Numeric id with no pinned lua: Python `ok: False`, not found,
+        // no override written.
         let outcome = set_game_allow_update(&root, "700999", true);
-        assert!(outcome.ok);
+        assert!(!outcome.ok);
         assert!(!outcome.target_found);
         assert_eq!(outcome.target_app_id, "700999");
         assert!(!override_path.exists());
@@ -1099,6 +1138,35 @@ end
         assert_eq!(outcome.changed_games, 1);
         assert_eq!(outcome.changed_lines, 2);
         assert!(outcome.global_override);
+    }
+
+    #[test]
+    fn global_override_failure_is_recorded_in_outcome() {
+        let (_dir, root) = make_tree();
+        let plugin = stplugin(&root);
+        let override_path = plugin.join("00_LetUpdate_override.lua");
+
+        let lua_path = plugin.join("700300.lua");
+        fs::write(&lua_path, "addappid(700300)\nsetManifestid(700301,\"1\")\n").unwrap();
+        // A directory at the override destination makes the rename fail.
+        fs::create_dir_all(&override_path).unwrap();
+
+        let outcome = set_game_allow_update(&root, "700300", true);
+        assert!(outcome.target_found);
+        assert_eq!(outcome.changed_games, 1);
+        assert_eq!(outcome.changed_lines, 1);
+        assert!(!outcome.global_override);
+        assert!(!outcome.ok);
+        assert_eq!(outcome.errors.len(), 1);
+        assert_eq!(outcome.errors[0].app_id, "");
+        assert_eq!(outcome.errors[0].path, override_path);
+        assert!(!outcome.errors[0].message.is_empty());
+        // The blocking directory is untouched and the game pin still toggled.
+        assert!(override_path.is_dir());
+        assert_eq!(
+            read(&lua_path),
+            "addappid(700300)\n-- setManifestid(700301,\"1\")\n"
+        );
     }
 
     #[test]
