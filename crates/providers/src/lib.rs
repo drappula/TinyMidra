@@ -21,6 +21,7 @@
 pub mod datasets;
 pub mod depotbox;
 pub mod hubcap;
+pub mod probe;
 pub mod ryuu;
 pub mod steam_search;
 

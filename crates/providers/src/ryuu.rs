@@ -29,7 +29,7 @@ use crate::{
 };
 use std::time::Duration;
 
-const RYUU_BASE_URL: &str = "https://generator.ryuu.lol";
+pub(crate) const RYUU_BASE_URL: &str = "https://generator.ryuu.lol";
 /// Startup probe timeout in `web_bridge.py` (`timeout=30`).
 const CHECK_KEY_TIMEOUT: Duration = Duration::from_secs(30);
 /// `_bridge_simple_check_ryuu` request timeout.
@@ -51,7 +51,7 @@ impl RyuuClient<'_> {
         self.check_key_at(RYUU_BASE_URL, key).await
     }
 
-    async fn check_key_at(&self, base: &str, key: &str) -> KeyVerdict {
+    pub(crate) async fn check_key_at(&self, base: &str, key: &str) -> KeyVerdict {
         let key = key.trim();
         if key.is_empty() {
             return KeyVerdict::Rejected;

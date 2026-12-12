@@ -27,7 +27,7 @@ use crate::{
 };
 use std::time::Duration;
 
-const HUBCAP_BASE_URL: &str = "https://hubcapmanifest.com/api/v1";
+pub(crate) const HUBCAP_BASE_URL: &str = "https://hubcapmanifest.com/api/v1";
 /// `StoreApiClient(api_key, timeout=8.0)` default used by the key probe.
 const CHECK_KEY_TIMEOUT: Duration = Duration::from_secs(8);
 /// `_bridge_simple_check_hubcap` request timeout.
@@ -51,7 +51,7 @@ impl HubcapClient<'_> {
         self.check_key_at(HUBCAP_BASE_URL, key).await
     }
 
-    async fn check_key_at(&self, base: &str, key: &str) -> KeyVerdict {
+    pub(crate) async fn check_key_at(&self, base: &str, key: &str) -> KeyVerdict {
         let key = key.trim();
         if key.is_empty() {
             return KeyVerdict::Rejected;

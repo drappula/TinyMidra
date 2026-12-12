@@ -33,7 +33,7 @@ use crate::{
 };
 use std::time::Duration;
 
-const DEPOTBOX_BASE_URL: &str = "https://depotbox.org";
+pub(crate) const DEPOTBOX_BASE_URL: &str = "https://depotbox.org";
 /// Startup probe timeout in `web_bridge.py` (`timeout=30`).
 const CHECK_KEY_TIMEOUT: Duration = Duration::from_secs(30);
 /// `get_depotbox` read timeout (`timeout=(10, 300)`).
@@ -54,7 +54,7 @@ impl DepotBoxClient<'_> {
         self.check_key_at(DEPOTBOX_BASE_URL, key).await
     }
 
-    async fn check_key_at(&self, base: &str, key: &str) -> KeyVerdict {
+    pub(crate) async fn check_key_at(&self, base: &str, key: &str) -> KeyVerdict {
         let key = key.trim();
         if key.is_empty() {
             return KeyVerdict::Rejected;
