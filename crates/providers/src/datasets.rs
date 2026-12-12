@@ -231,7 +231,7 @@ fn now_epoch() -> i64 {
 }
 
 /// Python truthiness for JSON values (`bool(value)`).
-fn py_bool(value: &serde_json::Value) -> bool {
+pub(crate) fn py_bool(value: &serde_json::Value) -> bool {
     use serde_json::Value;
     match value {
         Value::Bool(b) => *b,
@@ -264,7 +264,7 @@ fn py_str(value: &serde_json::Value) -> String {
 
 /// Python `str(value or "")`: falsy values become `""`, everything
 /// else is coerced with [`py_str`].
-fn py_str_or(value: Option<&serde_json::Value>) -> String {
+pub(crate) fn py_str_or(value: Option<&serde_json::Value>) -> String {
     match value {
         Some(v) if py_bool(v) => py_str(v),
         _ => String::new(),

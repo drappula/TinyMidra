@@ -19,3 +19,4 @@
 //! Provider clients and install orchestration for NeoMidra.
 
 pub mod datasets;
+pub mod steam_search;

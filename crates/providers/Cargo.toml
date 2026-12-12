@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.23.1"
 flate2 = "1"
 neomidra-core = { path = "../core" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
@@ -13,7 +14,6 @@ serde_json = "1"
 tracing = "0.1"
 
 [dev-dependencies]
-base64 = "0.23.1"
 keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }
 tempfile = "3.27.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
