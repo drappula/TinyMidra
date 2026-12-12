@@ -33,6 +33,11 @@
 
 use std::fmt;
 
+/// Maximum nesting depth for parsed tables, counting nested tables below
+/// the root. Bounds recursion in the parser, renderer, and derived
+/// `Clone`/`Eq`/`Drop` for any tree produced by [`parse`].
+const MAX_DEPTH: usize = 128;
+
 /// A node in a parsed VDF document. Tables keep entries in file order,
 /// including duplicate keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +102,13 @@ pub enum VdfError {
         column: usize,
         found: char,
     },
+    /// A `{` would nest deeper than the maximum depth of 128 tables below
+    /// the root; `depth` is the attempted depth of that table.
+    TooDeep {
+        line: usize,
+        column: usize,
+        depth: usize,
+    },
 }
 
 impl fmt::Display for VdfError {
@@ -122,6 +134,14 @@ impl fmt::Display for VdfError {
                 column,
                 found,
             } => write!(f, "unexpected '{found}' at {line}:{column}"),
+            Self::TooDeep {
+                line,
+                column,
+                depth,
+            } => write!(
+                f,
+                "table nesting too deep (depth {depth}) at {line}:{column}"
+            ),
         }
     }
 }
@@ -131,6 +151,11 @@ impl std::error::Error for VdfError {}
 /// Parse a text VDF document. The result is always a [`VdfValue::Table`]
 /// holding the top-level pairs (possibly empty), mirroring the Python
 /// reader's top-level dict.
+///
+/// A parsed tree is at most 128 deep: inputs nesting tables more than
+/// 128 levels below the root fail with [`VdfError::TooDeep`] instead of
+/// recursing without bound. This bounds recursion in [`render`] and the
+/// derived operations on the returned tree.
 pub fn parse(text: &str) -> Result<VdfValue, VdfError> {
     let mut parser = Parser {
         chars: text.chars().collect(),
@@ -139,7 +164,7 @@ pub fn parse(text: &str) -> Result<VdfValue, VdfError> {
         column: 1,
     };
     parser.strip_bom();
-    let entries = parser.parse_entries(false)?;
+    let entries = parser.parse_entries(0)?;
     Ok(VdfValue::Table(entries))
 }
 
@@ -298,13 +323,13 @@ impl Parser {
         }
     }
 
-    fn parse_entries(&mut self, nested: bool) -> Result<Vec<(String, VdfValue)>, VdfError> {
+    fn parse_entries(&mut self, depth: usize) -> Result<Vec<(String, VdfValue)>, VdfError> {
         let mut entries = Vec::new();
         loop {
             self.skip_ws_and_comments();
             match self.peek() {
                 None => {
-                    if nested {
+                    if depth > 0 {
                         return Err(VdfError::UnclosedTable {
                             line: self.line,
                             column: self.column,
@@ -313,7 +338,7 @@ impl Parser {
                     return Ok(entries);
                 }
                 Some('}') => {
-                    if !nested {
+                    if depth == 0 {
                         return Err(VdfError::UnmatchedCloseBrace {
                             line: self.line,
                             column: self.column,
@@ -336,8 +361,17 @@ impl Parser {
             self.skip_ws_and_comments();
             match self.peek() {
                 Some('{') => {
+                    let (line, column) = (self.line, self.column);
+                    let next_depth = depth + 1;
+                    if next_depth > MAX_DEPTH {
+                        return Err(VdfError::TooDeep {
+                            line,
+                            column,
+                            depth: next_depth,
+                        });
+                    }
                     self.bump();
-                    let sub = self.parse_entries(true)?;
+                    let sub = self.parse_entries(next_depth)?;
                     entries.push((key, VdfValue::Table(sub)));
                 }
                 Some('}') | None => {
@@ -589,5 +623,37 @@ mod tests {
             Err(VdfError::MissingValue { .. })
         ));
         assert!(matches!(parse("{"), Err(VdfError::UnexpectedToken { .. })));
+    }
+
+    #[test]
+    fn vdf_rejects_nesting_beyond_max_depth() {
+        let src = deeply_nested(200);
+        assert!(matches!(
+            parse(&src),
+            Err(VdfError::TooDeep { depth: 129, .. })
+        ));
+    }
+
+    #[test]
+    fn vdf_accepts_nesting_at_max_depth() {
+        let src = deeply_nested(MAX_DEPTH);
+        let v = parse(&src).unwrap();
+        let mut cur = &v;
+        for _ in 0..MAX_DEPTH {
+            cur = cur.get("a").unwrap();
+        }
+        assert_eq!(cur.get("v").unwrap().as_str(), Some("1"));
+    }
+
+    fn deeply_nested(depth: usize) -> String {
+        let mut src = String::new();
+        for _ in 0..depth {
+            src.push_str("\"a\" { ");
+        }
+        src.push_str("\"v\" \"1\" ");
+        for _ in 0..depth {
+            src.push_str("} ");
+        }
+        src
     }
 }
