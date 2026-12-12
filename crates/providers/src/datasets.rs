@@ -246,7 +246,7 @@ pub(crate) fn py_bool(value: &serde_json::Value) -> bool {
 /// Python `str(value)` for JSON scalars (`123` → `"123"`, `True` →
 /// `"True"`); non-scalars (arrays/objects/null) have no usable text
 /// form here and yield `""`.
-fn py_str(value: &serde_json::Value) -> String {
+pub(crate) fn py_str(value: &serde_json::Value) -> String {
     use serde_json::Value;
     match value {
         Value::String(s) => s.clone(),
