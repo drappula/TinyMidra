@@ -18,6 +18,7 @@
 
 //! Core settings, Steam storage, and library logic for NeoMidra.
 
+pub mod library;
 pub mod secrets;
 pub mod settings;
 pub mod steam_path;
