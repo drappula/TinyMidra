@@ -23,16 +23,13 @@
 //! and the provider-DB parts of `sff/lua/provider.py`.
 
 use neomidra_core::settings::{Settings, keys};
-use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // Embedded seeds, copied from `store_metadata/` in the Python tree plus
-// `sff/lua/fallback_depotkeys.json.gz`. `dlc_appid.json.gz` and
-// `topselling.json.gz` are copied alongside but deliberately not
-// embedded: nothing consumes them through `Metadata` yet.
+// `sff/lua/fallback_depotkeys.json.gz`.
 const EMBEDDED_GAMES_GZ: &[u8] = include_bytes!("../assets/games.json.gz");
 const EMBEDDED_GAMES_APPID_GZ: &[u8] = include_bytes!("../assets/games_appid.json.gz");
 const EMBEDDED_SOFTWARE_APPID_GZ: &[u8] = include_bytes!("../assets/software_appid.json.gz");
@@ -62,6 +59,10 @@ struct GameInfo {
 }
 
 impl Metadata {
+    /// Load once and share the resulting `Metadata` (e.g. behind an
+    /// `Arc`/mutex): parsing the embedded seeds (~24 MB of gz across
+    /// all datasets) plus any caches takes seconds, mirroring Python's
+    /// parse-once memoization in `load_provider`/`ensure_loaded`.
     pub fn load(data_dir: &Path) -> Metadata {
         let mut md = Metadata::default();
         let store_dir = data_dir.join("store_metadata");
@@ -165,7 +166,13 @@ impl Metadata {
     /// lowercased 64-hex depot key, or `None` when the id is unknown
     /// or its stored key is empty/invalid.
     pub fn depot_key_hex(&self, depot_id: &str) -> Option<String> {
-        self.depot_keys.get(depot_id).cloned()
+        // Validity is enforced only at lookup (Python `get_key`): the
+        // merge stage stores the raw value per entry so an empty or
+        // invalid cached key shadows earlier layers instead of
+        // leaking a stale embedded key through.
+        self.depot_keys
+            .get(depot_id)
+            .and_then(|v| valid_depot_key(v))
     }
 }
 
@@ -236,6 +243,34 @@ fn py_bool(value: &serde_json::Value) -> bool {
     }
 }
 
+/// Python `str(value)` for JSON scalars (`123` → `"123"`, `True` →
+/// `"True"`); non-scalars (arrays/objects/null) have no usable text
+/// form here and yield `""`.
+fn py_str(value: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => {
+            if *b {
+                "True".to_string()
+            } else {
+                "False".to_string()
+            }
+        }
+        Value::Number(n) => n.to_string(),
+        Value::Null | Value::Array(_) | Value::Object(_) => String::new(),
+    }
+}
+
+/// Python `str(value or "")`: falsy values become `""`, everything
+/// else is coerced with [`py_str`].
+fn py_str_or(value: Option<&serde_json::Value>) -> String {
+    match value {
+        Some(v) if py_bool(v) => py_str(v),
+        _ => String::new(),
+    }
+}
+
 fn is_valid_id(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
@@ -253,45 +288,43 @@ fn appid_of(value: &serde_json::Value) -> Option<u32> {
 }
 
 // ── games.json (`_normalize_games_data`, per-entry field overlay) ───
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum GamesData {
-    List(Vec<GameEntry>),
-    Map(BTreeMap<String, GameEntry>),
-}
-
-#[derive(Deserialize, Default)]
-struct GameEntry {
-    #[serde(default)]
-    appid: Option<serde_json::Value>,
-    #[serde(default)]
-    name: Option<serde_json::Value>,
-    #[serde(default)]
-    drm: Option<serde_json::Value>,
-}
+// Value-based per-entry normalization mirroring Python: a malformed
+// entry is skipped, never fails the whole layer.
 
 impl Metadata {
     fn merge_games_reader(&mut self, label: &str, reader: impl Read) {
-        let Some(data) = parse_json::<GamesData>(label, reader) else {
+        let Some(data) = parse_json::<serde_json::Value>(label, reader) else {
             return;
         };
-        match data {
-            GamesData::List(entries) => {
-                for entry in entries {
-                    if let Some(id) = entry.appid.as_ref().and_then(appid_of) {
-                        self.merge_game_entry(id, entry);
-                    }
+        use serde_json::Value;
+        match &data {
+            Value::Object(map) => {
+                for (key, entry) in map {
+                    // Python dict form keeps only dict values, keyed by
+                    // the stringified key.
+                    let Value::Object(_) = entry else { continue };
+                    let Some(id) = parse_appid_str(key) else {
+                        continue;
+                    };
+                    self.merge_game_entry(id, entry);
                 }
             }
-            GamesData::Map(entries) => {
-                for (key, entry) in entries {
-                    if let Some(id) =
-                        parse_appid_str(&key).or_else(|| entry.appid.as_ref().and_then(appid_of))
-                    {
-                        self.merge_game_entry(id, entry);
-                    }
+            Value::Array(items) => {
+                for item in items {
+                    // Python list form: dict items with a truthy appid.
+                    let Value::Object(_) = item else { continue };
+                    let appid = item.get("appid").filter(|v| py_bool(v));
+                    let Some(id) = appid.and_then(appid_of) else {
+                        continue;
+                    };
+                    self.merge_game_entry(id, item);
                 }
+            }
+            _ => {
+                tracing::warn!(
+                    "games.json: expected dict or list, got {}",
+                    data_type_name(&data)
+                );
             }
         }
     }
@@ -299,87 +332,96 @@ impl Metadata {
     /// Field-wise overlay like `{**base, **entry}` in
     /// `_merge_preserving_rich`: fields present in the newer entry
     /// win, absent fields keep the previous value.
-    fn merge_game_entry(&mut self, id: u32, entry: GameEntry) {
+    fn merge_game_entry(&mut self, id: u32, entry: &serde_json::Value) {
         let slot = self.games.entry(id).or_default();
-        if let Some(name) = &entry.name {
+        if let Some(name) = entry.get("name") {
             slot.name = name.as_str().map(|s| s.to_string());
         }
-        if let Some(drm) = &entry.drm {
+        if let Some(drm) = entry.get("drm") {
             slot.drm = Some(py_bool(drm));
         }
     }
 }
 
+fn data_type_name(value: &serde_json::Value) -> &'static str {
+    use serde_json::Value;
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    }
+}
+
 // ── appid -> name caches (`_normalize_name_data`) ───────────────────
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum NameData {
-    Map(BTreeMap<String, NameVal>),
-    List(Vec<NameItem>),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum NameVal {
-    Str(String),
-    Obj {
-        #[serde(default)]
-        name: Option<String>,
-    },
-}
-
-#[derive(Deserialize)]
-struct NameItem {
-    #[serde(default)]
-    appid: Option<serde_json::Value>,
-    #[serde(default)]
-    app_id: Option<serde_json::Value>,
-    #[serde(default)]
-    id: Option<serde_json::Value>,
-    #[serde(default)]
-    name: Option<String>,
-}
+// Value-based per-entry normalization mirroring Python, including the
+// `[appid, name]` pair-list form: malformed entries are skipped.
 
 impl Metadata {
     fn merge_names_reader(&mut self, label: &str, reader: impl Read) {
-        let Some(data) = parse_json::<NameData>(label, reader) else {
+        let Some(data) = parse_json::<serde_json::Value>(label, reader) else {
             return;
         };
-        let mut insert = |id: u32, name: String| {
-            if !name.is_empty() {
-                self.names.insert(id, name);
-            }
-        };
-        match data {
-            NameData::Map(entries) => {
-                for (key, value) in entries {
-                    let Some(id) = parse_appid_str(&key) else {
+        use serde_json::Value;
+        match &data {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    let Some(id) = parse_appid_str(key) else {
                         continue;
                     };
                     let name = match value {
-                        NameVal::Str(s) => s,
-                        NameVal::Obj { name } => name.unwrap_or_default(),
+                        Value::String(_) => value.clone(),
+                        Value::Object(_) => {
+                            value.get("name").cloned().unwrap_or(Value::Null)
+                        }
+                        _ => continue,
                     };
-                    insert(id, name);
+                    self.insert_name(id, &name);
                 }
             }
-            NameData::List(items) => {
+            Value::Array(items) => {
                 for item in items {
-                    // Python: appid = get("appid") or get("app_id") or get("id")
-                    let raw = item
-                        .appid
-                        .as_ref()
-                        .filter(|v| py_bool(v))
-                        .or_else(|| item.app_id.as_ref().filter(|v| py_bool(v)))
-                        .or_else(|| item.id.as_ref().filter(|v| py_bool(v)));
-                    let (Some(raw), Some(name)) = (raw, item.name) else {
+                    let (appid, name): (&Value, &Value) = match item {
+                        Value::Object(_) => {
+                            // Python: appid = get("appid") or get("app_id") or get("id")
+                            let Some(appid) = ["appid", "app_id", "id"]
+                                .iter()
+                                .find_map(|k| item.get(*k).filter(|v| py_bool(v)))
+                            else {
+                                continue;
+                            };
+                            let Some(name) = item.get("name") else {
+                                continue;
+                            };
+                            (appid, name)
+                        }
+                        Value::Array(pair) if pair.len() >= 2 => (&pair[0], &pair[1]),
+                        _ => continue,
+                    };
+                    let Some(id) = appid_of(appid) else {
                         continue;
                     };
-                    if let Some(id) = appid_of(raw) {
-                        insert(id, name);
-                    }
+                    self.insert_name(id, name);
                 }
+            }
+            _ => {
+                tracing::warn!(
+                    "appid name list: expected dict or list, got {}",
+                    data_type_name(&data)
+                );
+            }
+        }
+    }
+
+    /// Mirrors the `str(appid).isdigit() and name` gate plus
+    /// `str(name)` coercion in `_normalize_name_data`.
+    fn insert_name(&mut self, id: u32, name: &serde_json::Value) {
+        if py_bool(name) {
+            let text = py_str(name);
+            if !text.is_empty() {
+                self.names.insert(id, text);
             }
         }
     }
@@ -389,16 +431,28 @@ impl Metadata {
 
 impl Metadata {
     fn merge_ryuu_reader(&mut self, label: &str, reader: impl Read) {
-        let Some(data) = parse_json::<BTreeMap<String, Vec<serde_json::Value>>>(label, reader)
-        else {
+        let Some(data) = parse_json::<serde_json::Value>(label, reader) else {
             return;
         };
-        for (key, value) in data {
-            if value.len() < 2 {
+        // `_load_ryuu_flags`: keep only list/tuple values with >= 2
+        // items, coercing the first two with `bool(...)` (we store
+        // only the DRM flag at index 0).
+        let serde_json::Value::Object(map) = &data else {
+            tracing::warn!(
+                "ryuu_flags.json: expected dict, got {}",
+                data_type_name(&data)
+            );
+            return;
+        };
+        for (key, value) in map {
+            let serde_json::Value::Array(flags) = value else {
+                continue;
+            };
+            if flags.len() < 2 {
                 continue;
             }
-            if let Some(id) = parse_appid_str(&key) {
-                self.ryuu_drm.insert(id, py_bool(&value[0]));
+            if let Some(id) = parse_appid_str(key) {
+                self.ryuu_drm.insert(id, py_bool(&flags[0]));
             }
         }
     }
@@ -406,17 +460,8 @@ impl Metadata {
 
 // ── fallback depot keys (`load_provider`/`get_key`) ─────────────────
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum DepotEntry {
-    Str(String),
-    Obj {
-        #[serde(default)]
-        key: Option<String>,
-    },
-}
-
 /// Mirrors `is_valid_key`: exactly 64 hex chars and not all zeros.
+/// Applied only at lookup time (`get_key`), never during the merge.
 fn valid_depot_key(value: &str) -> Option<String> {
     let key = value.trim().to_lowercase();
     if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) && key.trim_matches('0') != ""
@@ -429,17 +474,32 @@ fn valid_depot_key(value: &str) -> Option<String> {
 
 impl Metadata {
     fn merge_depotkeys_reader(&mut self, label: &str, reader: impl Read) {
-        let Some(data) = parse_json::<BTreeMap<String, DepotEntry>>(label, reader) else {
+        let Some(data) = parse_json::<serde_json::Value>(label, reader) else {
             return;
         };
-        for (id, entry) in data {
-            let raw = match entry {
-                DepotEntry::Str(s) => s,
-                DepotEntry::Obj { key } => key.unwrap_or_default(),
-            };
-            if let Some(key) = valid_depot_key(&raw) {
-                self.depot_keys.insert(id, key);
+        let serde_json::Value::Object(map) = &data else {
+            tracing::warn!("provider load failed for {label}: provider root must be an object");
+            return;
+        };
+        use serde_json::Value;
+        for (id, entry) in map {
+            // `validate_provider_data` skips non-digit ids and entries
+            // that are neither a plain key string nor an object; those
+            // do not shadow earlier layers.
+            if !is_valid_id(id) {
+                continue;
             }
+            let raw = match entry {
+                // Plain-string form: `{"key": value}` via normalize_entry.
+                Value::String(s) => s.trim().to_lowercase(),
+                Value::Object(_) => py_str_or(entry.get("key")).trim().to_lowercase(),
+                _ => continue,
+            };
+            // Store the raw trimmed/lowercased value (including "")
+            // overwriting prior layers, mirroring `merged.update(...)`
+            // in `load_provider`: an empty/invalid cache key shadows
+            // the embedded seed and resolves to None at lookup.
+            self.depot_keys.insert(id.clone(), raw);
         }
     }
 }
@@ -506,7 +566,7 @@ async fn maybe_refresh_with_urls(
         match fetch_provider_db(http, url).await {
             Ok(cleaned) => {
                 let target = provider_cache_path(data_dir);
-                match atomic_write_json(&target, &cleaned) {
+                match atomic_write_provider_cache(&target, &cleaned) {
                     Ok(()) => {
                         record_provider_update_attempt(settings, attempted_at, true, "");
                         return;
@@ -554,14 +614,18 @@ fn record_provider_update_attempt(
     }
 }
 
-async fn fetch_provider_db(http: &reqwest::Client, url: &str) -> Result<serde_json::Value, String> {
+async fn fetch_provider_db(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<(String, serde_json::Value)>, String> {
     let resp = http
         .get(url)
         .timeout(std::time::Duration::from_secs(20))
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
+    // Python `download_provider_update` accepts exactly HTTP 200.
+    if resp.status().as_u16() != 200 {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
     let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
@@ -572,7 +636,12 @@ async fn fetch_provider_db(http: &reqwest::Client, url: &str) -> Result<serde_js
 /// the root must be an object; entries keep only
 /// `key`/`name`/`kind` (+ parent fields for non-root kinds), keys are
 /// trimmed/lowercased, names are single-line and capped at 160 chars.
-fn validate_provider_data(data: &serde_json::Value) -> Result<serde_json::Value, String> {
+/// Scalar field values are coerced with Python `str()` semantics
+/// (`str(value or "")`); entries are returned sorted by numeric id,
+/// mirroring Python's `sorted(..., key=lambda kv: int(kv[0]))`.
+fn validate_provider_data(
+    data: &serde_json::Value,
+) -> Result<Vec<(String, serde_json::Value)>, String> {
     use serde_json::Value;
     let Value::Object(map) = data else {
         return Err("provider root must be an object".to_string());
@@ -580,9 +649,10 @@ fn validate_provider_data(data: &serde_json::Value) -> Result<serde_json::Value,
     const ALLOWED_KINDS: [&str; 6] = ["game", "software", "dlc", "depot", "dlc_depot", "unknown"];
     const ROOT_KINDS: [&str; 2] = ["game", "software"];
 
+    // `_clean_text`: `str(value or "")`, CR/LF → space, strip, [:160].
     let clean_text = |value: Option<&Value>| -> String {
-        let text = value.and_then(|v| v.as_str()).unwrap_or("");
-        text.replace('\r', " ")
+        py_str_or(value)
+            .replace('\r', " ")
             .replace('\n', " ")
             .trim()
             .chars()
@@ -590,46 +660,34 @@ fn validate_provider_data(data: &serde_json::Value) -> Result<serde_json::Value,
             .collect()
     };
 
-    let mut cleaned = serde_json::Map::new();
+    let mut cleaned: Vec<(String, Value)> = Vec::new();
     for (item_id, value) in map {
         if !is_valid_id(item_id) {
             continue;
         }
-        let fields: &serde_json::Map<String, Value>;
-        let mut owned: serde_json::Map<String, Value>;
-        let key_raw: String;
-        match value {
+        let mut owned = serde_json::Map::new();
+        let fields: &serde_json::Map<String, Value> = match value {
             Value::String(s) => {
-                owned = serde_json::Map::new();
-                key_raw = s.clone();
-                owned.insert("key".to_string(), Value::String(key_raw));
-                fields = &owned;
+                owned.insert("key".to_string(), Value::String(s.clone()));
+                &owned
             }
-            Value::Object(o) => fields = o,
+            Value::Object(o) => o,
             _ => continue,
-        }
-        let raw_key = fields
-            .get("key")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
-        let mut kind = fields
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
+        };
+        let raw_key = py_str_or(fields.get("key")).trim().to_lowercase();
+        // `str(value.get("kind") or "unknown")`: missing/falsy → "unknown".
+        let kind_text = py_str_or(fields.get("kind"));
+        let kind_text = if kind_text.is_empty() {
+            "unknown".to_string()
+        } else {
+            kind_text
+        };
+        let mut kind = kind_text.trim().to_lowercase();
         if !ALLOWED_KINDS.contains(&kind.as_str()) {
             kind = "unknown".to_string();
         }
         let name = clean_text(fields.get("name"));
-        let mut parent_appid = fields
-            .get("parent_appid")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let mut parent_appid = py_str_or(fields.get("parent_appid")).trim().to_string();
         if !parent_appid.is_empty() && !is_valid_id(&parent_appid) {
             parent_appid.clear();
         }
@@ -648,14 +706,52 @@ fn validate_provider_data(data: &serde_json::Value) -> Result<serde_json::Value,
                 out.insert("parent_name".to_string(), Value::String(parent_name));
             }
         }
-        cleaned.insert(item_id.clone(), Value::Object(out));
+        cleaned.push((item_id.clone(), Value::Object(out)));
     }
-    Ok(Value::Object(cleaned))
+    cleaned.sort_by(|a, b| numeric_id_cmp(&a.0, &b.0));
+    Ok(cleaned)
 }
 
-/// Atomic JSON write (temp file in the same directory, then rename),
-/// mirroring `_atomic_json_write` / `atomic_save_provider`.
-fn atomic_write_json(path: &Path, data: &serde_json::Value) -> Result<(), String> {
+/// Numeric ordering for digit-string ids (`int(kv[0])` in Python),
+/// without overflowing on very long ids.
+fn numeric_id_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let a = a.trim_start_matches('0');
+    let b = b.trim_start_matches('0');
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+/// Render cleaned provider entries as JSON text preserving the
+/// numeric key order (Python `json.dump` writes the numerically
+/// sorted dict in insertion order; a `serde_json::Map` would
+/// re-sort the keys lexicographically).
+fn provider_data_to_json_text(entries: &[(String, serde_json::Value)]) -> String {
+    let mut out = String::from("{\n");
+    for (index, (id, value)) in entries.iter().enumerate() {
+        let body = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".to_string());
+        let indented = body.replace('\n', "\n  ");
+        out.push_str(&format!(
+            "  {}: {indented}",
+            serde_json::to_string(id).unwrap_or_default()
+        ));
+        if index + 1 < entries.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Write the provider cache atomically (temp file in the same
+/// directory, then rename), mirroring `atomic_save_provider`.
+fn atomic_write_provider_cache(
+    path: &Path,
+    entries: &[(String, serde_json::Value)],
+) -> Result<(), String> {
+    atomic_write_text(path, &provider_data_to_json_text(entries))
+}
+
+fn atomic_write_text(path: &Path, text: &str) -> Result<(), String> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let nanos = SystemTime::now()
@@ -668,10 +764,6 @@ fn atomic_write_json(path: &Path, data: &serde_json::Value) -> Result<(), String
         .unwrap_or_else(|| "fallback_depotkeys.json".to_string());
     let tmp_path = parent.join(format!("{file_name}.{}.{nanos}.tmp", std::process::id()));
     let write = || -> Result<(), String> {
-        let text = format!(
-            "{}\n",
-            serde_json::to_string_pretty(data).map_err(|e| e.to_string())?
-        );
         std::fs::write(&tmp_path, text).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp_path, path).map_err(|e| e.to_string())?;
         Ok(())
@@ -819,6 +911,121 @@ mod tests {
 
         let md = Metadata::load(dir.path());
         assert_eq!(md.depot_key_hex("2").as_deref(), Some(legacy_key.as_str()));
+    }
+
+    #[test]
+    fn depot_key_empty_cache_entry_shadows_embedded() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("store_metadata");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        // Python `load_provider` merges whole validated entries
+        // (`merged.update`), so an empty/invalid cached key shadows
+        // the embedded seed and `get_key` then reports no key — a
+        // stale embedded key must not leak through.
+        std::fs::write(
+            cache_dir.join("fallback_depotkeys.json"),
+            r#"{"1": "", "2": {"key": "not-a-valid-key"}}"#,
+        )
+        .unwrap();
+
+        let md = Metadata::load(dir.path());
+        assert_eq!(md.depot_key_hex("1"), None);
+        assert_eq!(md.depot_key_hex("2"), None);
+    }
+
+    #[test]
+    fn malformed_entries_skipped_per_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("store_metadata");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        // games.json list form: non-object items, missing/falsy appid
+        // and a numeric name are tolerated per entry; the good entry
+        // (string appid) still merges.
+        std::fs::write(
+            cache_dir.join("games.json"),
+            r#"["junk", 42, {"name": "No Appid"}, {"appid": 0, "drm": true},
+                 {"appid": "1620", "drm": true}, {"appid": 8780, "name": 5}]"#,
+        )
+        .unwrap();
+        // Names list form incl. [appid, name] pairs (`_normalize_name_data`).
+        std::fs::write(
+            cache_dir.join("games_appid.json"),
+            r#"[[999000001, "Pair Game"], {"appid": 999000002, "name": "Object Game"},
+                 {"appid": "bad", "name": "Skip Me"}, "junk", [1]]"#,
+        )
+        .unwrap();
+        // Ryuu: only array values with >= 2 items count.
+        std::fs::write(
+            cache_dir.join("ryuu_flags.json"),
+            r#"{"1620": [true], "8780": "nope", "570": [true, false]}"#,
+        )
+        .unwrap();
+
+        let md = Metadata::load(dir.path());
+        assert!(md.drm_flag(1620));
+        assert_eq!(md.app_name(1620).as_deref(), Some("Jagged Alliance 2 Gold"));
+        // Pair-form and object-form names resolve.
+        assert_eq!(md.app_name(999_000_001).as_deref(), Some("Pair Game"));
+        assert_eq!(md.app_name(999_000_002).as_deref(), Some("Object Game"));
+        // Cache ryuu [true, false] for 570 wins over the embedded
+        // [false, false]; 8780's malformed ryuu entry is ignored and
+        // it has no drm anywhere (pinned: in games.json.gz, not in
+        // ryuu_flags.json.gz).
+        assert!(md.drm_flag(570));
+        assert!(!md.drm_flag(8780));
+    }
+
+    #[test]
+    fn validate_provider_data_normalizes_and_sorts() {
+        let data = serde_json::json!({
+            "10": {"key": "ABCDEF", "name": "Root Game", "kind": "game",
+                   "parent_appid": "5", "parent_name": "Dropped Parent"},
+            "2": {"key": 123, "name": true, "kind": "depot",
+                  "parent_appid": 400, "parent_name": 999},
+            "bad-id": {"key": "abc"},
+            "3": "PLAINKEY",
+            "4": {"key": "k4", "name": ["non", "scalar"], "kind": "weird"},
+            "5": {"key": "k5", "name": "x".repeat(200), "kind": "dlc"},
+            "6": {"key": "k6", "name": "Kind Number", "kind": 123}
+        });
+        let entries = validate_provider_data(&data).unwrap();
+        let text = provider_data_to_json_text(&entries);
+        let written: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let get = |id: &str| written.get(id).expect("entry present");
+
+        // Root kinds drop parent fields; key is lowercased.
+        assert_eq!(get("10")["key"], "abcdef");
+        assert!(get("10").get("parent_appid").is_none());
+        assert!(get("10").get("parent_name").is_none());
+        // Python str() coercion for scalar key/name/parent fields.
+        assert_eq!(get("2")["key"], "123");
+        assert_eq!(get("2")["name"], "True");
+        assert_eq!(get("2")["parent_appid"], "400");
+        assert_eq!(get("2")["parent_name"], "999");
+        // Plain-string entries become {"key": ...} with defaults.
+        assert_eq!(get("3")["key"], "plainkey");
+        assert_eq!(get("3")["name"], "");
+        assert_eq!(get("3")["kind"], "unknown");
+        // Non-scalar name is dropped; unknown kind coerces to "unknown".
+        assert_eq!(get("4")["name"], "");
+        assert_eq!(get("4")["kind"], "unknown");
+        // Names are capped at 160 chars (`_clean_text`).
+        assert_eq!(get("5")["name"].as_str().unwrap().len(), 160);
+        assert_eq!(get("5")["kind"], "dlc");
+        // Numeric kind coerces via str() then falls back to "unknown".
+        assert_eq!(get("6")["kind"], "unknown");
+        // Invalid ids are skipped entirely.
+        assert!(written.get("bad-id").is_none());
+        // Non-object roots are rejected (Python ValueError).
+        assert!(validate_provider_data(&serde_json::json!([])).is_err());
+
+        // Written JSON keys are in numeric (not lexicographic) order.
+        let pos = |id: &str| text.find(&format!("\"{id}\"")).unwrap();
+        assert!(pos("2") < pos("3"));
+        assert!(pos("3") < pos("4"));
+        assert!(pos("4") < pos("5"));
+        assert!(pos("5") < pos("6"));
+        assert!(pos("6") < pos("10"));
     }
 
     #[tokio::test]
