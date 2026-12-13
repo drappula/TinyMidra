@@ -15,7 +15,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 neomidra-core.workspace = true
 neomidra-providers.workspace = true
 reqwest.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "rt"] }
 rfd = "0.15"
 tracing.workspace = true
 tracing-appender = "0.2"

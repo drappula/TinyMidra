@@ -34,7 +34,7 @@ use std::collections::HashMap;
 /// Which download source a bundle came from (or should be fetched from).
 /// `Free` is the credential-free cascade (LuaTools, ManifestDeX,
 /// steam.run, wudrm) from `sff/network/provider_credentials.py`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum ProviderKind {
     Free,
     Hubcap,
@@ -84,7 +84,7 @@ pub struct LuaBundle {
 /// generic `Transport` failure, matching the `NOT_FOUND` vs `None`
 /// split in `sff/lua/choices.py`. `KeyRejected` is a definite
 /// rejected-key refusal on each provider's Python dead-key path.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ProviderError {
     #[error("source empty")]
     SourceEmpty,

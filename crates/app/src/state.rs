@@ -17,6 +17,7 @@
 // along with NeoMidra.  If not, see <https://www.gnu.org/licenses/>.
 
 use crate::screens::home;
+use crate::screens::provider_flow::{self, ProviderFlowState};
 use crate::theme;
 use crate::tray::{Tray, TrayCommand};
 use iced::widget::image::Handle;
@@ -28,7 +29,9 @@ use neomidra_core::remove::RemoveMode;
 use neomidra_core::settings::{Settings, data_dir, keys};
 use neomidra_core::steam_path;
 use neomidra_providers::datasets::Metadata;
+use neomidra_providers::install::InstallStep;
 use neomidra_providers::steam_search::SearchResult;
+use neomidra_providers::{Availability, ProviderError, ProviderKind};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -59,8 +62,8 @@ pub enum Panel {
     KeyGuide,
 }
 
-/// Top-level screens. `ProviderFlow` is populated by later tasks; the
-/// scaffold renders the same placeholder there as on Home.
+/// Top-level screens. `ProviderFlow` hosts the Task 22 remove pages
+/// and the Task 23 add-game cascade.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -163,6 +166,41 @@ pub enum Message {
     FocusOperationDone,
     /// The search input gained/lost real widget focus.
     SearchInputFocusChanged(bool),
+    // Task 23 additions (provider-flow cascade):
+    /// A search result was handed off to the provider flow
+    /// (`beginProviderFlow` in `simple.js`).
+    ProviderStarted(SearchResult),
+    /// Advance to the next provider in the chain (`advanceProvider`:
+    /// the key prompt's Skip and the not-found page's Try button).
+    ProviderNext,
+    /// The DRM warning's Continue button (`showDrmWarning` →
+    /// `runNextProvider`, without advancing the chain).
+    ProviderContinue,
+    /// A ranked provider choice was picked (`showProviderChoices`
+    /// row select).
+    ProviderChosen(ProviderKind),
+    /// The key prompt's text changed (the flow keeps the draft).
+    ProviderKeyInputChanged(String),
+    /// The key prompt's Save & search button (`showKeyPrompt`).
+    ProviderKeySaved(String),
+    /// The key prompt input gained/lost real widget focus.
+    ProviderKeyInputFocusChanged(bool),
+    /// The spawned `add_game` task finished for a provider.
+    AddGameFinished(ProviderKind, Result<(), ProviderError>),
+    /// A provider availability check landed, tagged with the app id
+    /// it was kicked for (`simple_check_ryuu`/`simple_check_hubcap`).
+    AvailabilityReady(ProviderKind, String, Availability),
+    /// One install phase completed (`InstallStep` from the install).
+    InstallProgress(InstallStep),
+    /// The flow head Back button (and Esc): pops the flow's screen
+    /// stack, or closes the flow when the stack is empty
+    /// (`goBackScreen`).
+    ProviderBack,
+    /// A Cancel/Close button: closes the whole flow
+    /// (`closeProviderFlow`).
+    ProviderCancel,
+    /// The ready screen's Open Steam button.
+    OpenSteamInstall,
 }
 
 /// A keyboard-focusable element for the custom focus-visible ring.
@@ -184,6 +222,17 @@ pub enum FocusTarget {
     RemoveYes,
     RemoveCancel,
     PanelClose,
+    // Task 23 additions (provider-flow buttons):
+    ProviderBack,
+    DrmContinue,
+    ProviderCancel,
+    ProviderChoice(ProviderKind),
+    ProviderGetKey(ProviderKind),
+    ProviderKeyInput,
+    ProviderKeySave,
+    ProviderKeySkip,
+    NotFoundTry,
+    ReadyOpenSteam,
 }
 
 /// Which network path a search takes first, mirroring the bridge's
@@ -312,6 +361,15 @@ pub struct App {
     /// The keyboard-focus ring target (fix round 1); `None` until
     /// the user tabs.
     pub focus_target: Option<FocusTarget>,
+    /// The open add-game provider cascade (Task 23), if any.
+    pub provider: Option<ProviderFlowState>,
+    /// The key-prompt input holds real widget focus right now (the
+    /// provider-flow analogue of `search_input_focused`).
+    pub provider_key_focused: bool,
+    /// Opens a URL / `steam://` link in the default handler. The
+    /// production opener spawns `cmd /C start`; tests substitute a
+    /// recorder (Task 23's ready-screen test).
+    pub url_opener: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 impl App {
@@ -362,6 +420,9 @@ impl App {
             window_size: None,
             search_input_focused: false,
             focus_target: None,
+            provider: None,
+            provider_key_focused: false,
+            url_opener: default_url_opener(),
         }
     }
 
@@ -508,6 +569,33 @@ impl App {
                 self.search_input_focused = focused;
                 Task::none()
             }
+            // Task 23 additions: provider-flow handling lives in
+            // `screens::provider_flow`; these arms only route.
+            Message::ProviderStarted(result) => provider_flow::started(self, result),
+            Message::ProviderNext => provider_flow::advance_provider(self),
+            Message::ProviderContinue => provider_flow::provider_continue(self),
+            Message::ProviderChosen(kind) => provider_flow::provider_chosen(self, kind),
+            Message::ProviderKeyInputChanged(value) => {
+                provider_flow::key_input_changed(self, value)
+            }
+            Message::ProviderKeySaved(value) => provider_flow::key_saved(self, value),
+            Message::ProviderKeyInputFocusChanged(focused) => {
+                self.provider_key_focused = focused;
+                if focused {
+                    self.search_input_focused = false;
+                }
+                Task::none()
+            }
+            Message::AddGameFinished(kind, result) => {
+                provider_flow::add_game_finished(self, kind, result)
+            }
+            Message::AvailabilityReady(kind, app_id, availability) => {
+                provider_flow::availability_ready(self, kind, app_id, availability)
+            }
+            Message::InstallProgress(step) => provider_flow::install_progress(self, step),
+            Message::ProviderBack => provider_flow::provider_back(self),
+            Message::ProviderCancel => provider_flow::close_flow(self),
+            Message::OpenSteamInstall => provider_flow::open_steam_install(self),
         }
     }
 
@@ -614,12 +702,14 @@ impl App {
             Screen::Home => home::view(self),
             Screen::ProviderFlow => {
                 if self.home.remove.is_some() {
-                    // Remove-from-search pages (Task 22); the rest of
-                    // the provider flow lands in Task 23.
+                    // Remove-from-search pages (Task 22).
                     home::remove_view(self)
+                } else if self.provider.is_some() {
+                    // Add-game cascade (Task 23).
+                    provider_flow::view(self)
                 } else {
-                    // Scaffold placeholder (wordmark only), replaced
-                    // by the real provider flow in Task 23.
+                    // Momentary placeholder between the row click and
+                    // the ProviderStarted handoff task landing.
                     container(text("NeoMidra").size(34).color(p.fg))
                         .width(Length::Fill)
                         .height(Length::Fill)
@@ -705,6 +795,14 @@ impl App {
             })
             .into()
     }
+}
+
+/// The production URL opener: the home screen's `cmd /C start`
+/// spawn (Windows-only v1, like Python's `QDesktopServices.openUrl`).
+fn default_url_opener() -> Arc<dyn Fn(&str) + Send + Sync> {
+    Arc::new(|url: &str| {
+        let _task = home::open_url(url);
+    })
 }
 
 fn panel_title(panel: Panel) -> &'static str {

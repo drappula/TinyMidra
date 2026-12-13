@@ -31,6 +31,7 @@
 //! expose no focused style status; see `focus_ring`).
 
 use crate::cover;
+use crate::screens::provider_flow;
 use crate::state::{App, FocusTarget, Message, Panel, RemoveFlow, RemoveStage, Screen, SearchKind};
 use crate::theme;
 use iced::widget::image::Handle as ImageHandle;
@@ -59,7 +60,7 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// limit=10)` in the bridge).
 const SEARCH_LIMIT: usize = 10;
 /// The shell column width (`width: min(640px, 100%)`).
-const SHELL_WIDTH: f32 = 640.0;
+pub(crate) const SHELL_WIDTH: f32 = 640.0;
 /// Dropdown cap height (`max-height: min(52vh, 460px)`); the vh half
 /// comes from the tracked window size (see `dropdown_cap`).
 const DROPDOWN_MAX_HEIGHT: f32 = 460.0;
@@ -298,14 +299,19 @@ pub(crate) fn cover_loaded(
 }
 
 /// Row click in `renderResults`: the row's spinner shows while the
-/// provider flow starts (Task 23 consumes `pending_search_result`).
+/// provider flow starts. The click hands off through
+/// `ProviderStarted` (Task 23 consumes `pending_search_result`
+/// there), mirroring the JS 100 ms spinner pause before
+/// `beginProviderFlow`.
 pub(crate) fn result_clicked(app: &mut App, result: SearchResult) -> Task<Message> {
     app.home.clicked_app_id = Some(result.app_id.clone());
-    app.home.pending_search_result = Some(result);
+    app.home.pending_search_result = Some(result.clone());
     app.home.dropdown_open = false;
     app.focus_target = None;
+    app.search_input_focused = false;
+    app.provider_key_focused = false;
     app.screen = Screen::ProviderFlow;
-    Task::none()
+    Task::done(Message::ProviderStarted(result))
 }
 
 /// Row Remove button (`stopPropagation` + `showRemovePage`): capture
@@ -335,6 +341,8 @@ pub(crate) fn remove_from_search(app: &mut App, app_id: String) -> Task<Message>
     // provider-flow open/close), so returning Home shows the rows
     // again; only the focus ring moves with the screen change.
     app.focus_target = None;
+    app.search_input_focused = false;
+    app.provider_key_focused = false;
     app.screen = Screen::ProviderFlow;
     Task::none()
 }
@@ -420,14 +428,18 @@ pub(crate) fn perform_delete(steam_path: &Path, app_id: &str, game_path: &Path, 
 
 /// Esc chain: the remove flow's Back button first (closes the
 /// whole flow from either stage, unlike the confirm Cancel), then
-/// the dropdown, then the open panel. The flow outranks the
-/// dropdown because the dropdown intentionally stays open beneath
-/// the flow (fix round 1, ruling 5) — Python's literal handler
-/// would spend the first Esc on that invisible dropdown; the
-/// ruling mandates the one-press close instead.
+/// the provider flow's Back (`goBackScreen`), then the dropdown,
+/// then the open panel. The flows outrank the dropdown because the
+/// dropdown intentionally stays open beneath the remove flow
+/// (fix round 1, ruling 5) — Python's literal handler would spend
+/// the first Esc on that invisible dropdown; the ruling mandates
+/// the one-press step-back instead.
 pub(crate) fn escape_pressed(app: &mut App) -> Task<Message> {
     if app.home.remove.is_some() {
         return remove_back(app);
+    }
+    if app.provider.is_some() {
+        return provider_flow::provider_back(app);
     }
     if app.home.dropdown_open {
         app.home.dropdown_open = false;
@@ -483,6 +495,9 @@ fn focus_targets(app: &App) -> Vec<FocusTarget> {
             targets
         }
         Screen::ProviderFlow => {
+            if app.provider.is_some() {
+                return provider_flow::focus_targets(app);
+            }
             let Some(flow) = &app.home.remove else {
                 return Vec::new();
             };
@@ -517,6 +532,8 @@ pub(crate) fn focus_step(app: &mut App, forward: bool) -> Task<Message> {
     // ring was never engaged.
     let current = app.focus_target.clone().or(if app.search_input_focused {
         Some(FocusTarget::SearchInput)
+    } else if app.provider_key_focused {
+        Some(FocusTarget::ProviderKeyInput)
     } else {
         None
     });
@@ -530,16 +547,26 @@ pub(crate) fn focus_step(app: &mut App, forward: bool) -> Task<Message> {
         (None, false) => targets.len() - 1,
     };
     let target = targets[next_index].clone();
-    // Keep the tracked input-focus flag in sync with the op we are
+    // Keep the tracked input-focus flags in sync with the op we are
     // about to issue (0.14 text inputs expose no focus callbacks;
-    // mouse clicks on the field set the flag via `SearchInputFocusChanged`).
-    let entering_input = target == FocusTarget::SearchInput;
-    let leaving_input = !entering_input && app.search_input_focused;
-    app.focus_target = Some(target);
-    app.search_input_focused = entering_input;
-    if entering_input {
+    // mouse clicks on the fields set the flags via their focus
+    // messages). Two text inputs exist over the app's life: the
+    // search box and the provider key prompt.
+    let entering_search = target == FocusTarget::SearchInput;
+    let entering_key = target == FocusTarget::ProviderKeyInput;
+    let entering_input = entering_search || entering_key;
+    let leaving_input = !entering_input && (app.search_input_focused || app.provider_key_focused);
+    app.focus_target = Some(target.clone());
+    app.search_input_focused = entering_search;
+    app.provider_key_focused = entering_key;
+    if entering_search {
         iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::focus::<()>(
             search_input_id(),
+        ))
+        .map(|_| Message::FocusOperationDone)
+    } else if entering_key {
+        iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::focus::<()>(
+            provider_flow::key_input_id(),
         ))
         .map(|_| Message::FocusOperationDone)
     } else if leaving_input {
@@ -556,7 +583,7 @@ pub(crate) fn focus_step(app: &mut App, forward: bool) -> Task<Message> {
 /// No-ops while the search box owns the keyboard (typing wins) and
 /// on the input target itself.
 pub(crate) fn activate_focused(app: &mut App) -> Task<Message> {
-    if app.search_input_focused {
+    if app.search_input_focused || app.provider_key_focused {
         return Task::none();
     }
     let Some(target) = app.focus_target.clone() else {
@@ -592,6 +619,28 @@ pub(crate) fn activate_focused(app: &mut App) -> Task<Message> {
         FocusTarget::RemoveChoice(mode) => remove_mode_chosen(app, mode),
         FocusTarget::RemoveYes => remove_confirmed(app),
         FocusTarget::RemoveCancel => remove_cancelled(app),
+        FocusTarget::ProviderBack => provider_flow::provider_back(app),
+        FocusTarget::DrmContinue => provider_flow::provider_continue(app),
+        FocusTarget::ProviderCancel => provider_flow::close_flow(app),
+        FocusTarget::ProviderChoice(kind) => provider_flow::provider_chosen(app, kind),
+        FocusTarget::ProviderGetKey(_kind) => {
+            // The key guide panel body lands in Task 27; opening the
+            // (scaffolded) panel matches Python's `openKeyGuide`.
+            app.panel = Panel::KeyGuide;
+            Task::none()
+        }
+        FocusTarget::ProviderKeyInput => Task::none(),
+        FocusTarget::ProviderKeySave => {
+            let draft = app
+                .provider
+                .as_ref()
+                .map(|flow| flow.key_draft.clone())
+                .unwrap_or_default();
+            provider_flow::key_saved(app, draft)
+        }
+        FocusTarget::ProviderKeySkip => provider_flow::advance_provider(app),
+        FocusTarget::NotFoundTry => provider_flow::advance_provider(app),
+        FocusTarget::ReadyOpenSteam => provider_flow::open_steam_install(app),
         FocusTarget::PanelClose => {
             app.panel = Panel::None;
             Task::none()
@@ -627,13 +676,16 @@ const LINK_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 
 const CHEVRON_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='M9 6l6 6-6 6'/></svg>";
 const BACK_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M15 18l-6-6 6-6'/></svg>";
 
-fn svg_handle(source: &'static str, cache: &'static OnceLock<svg::Handle>) -> svg::Handle {
+pub(crate) fn svg_handle(
+    source: &'static str,
+    cache: &'static OnceLock<svg::Handle>,
+) -> svg::Handle {
     cache
         .get_or_init(|| svg::Handle::from_memory(source.as_bytes().to_vec()))
         .clone()
 }
 
-fn icon(
+pub(crate) fn icon(
     source: &'static str,
     cache: &'static OnceLock<svg::Handle>,
     size: f32,
@@ -678,19 +730,19 @@ fn link_icon(size: f32) -> svg::Svg<'static> {
     icon(LINK_SVG, &HANDLE, size)
 }
 
-fn chevron_icon(size: f32) -> svg::Svg<'static> {
+pub(crate) fn chevron_icon(size: f32) -> svg::Svg<'static> {
     static HANDLE: OnceLock<svg::Handle> = OnceLock::new();
     icon(CHEVRON_SVG, &HANDLE, size)
 }
 
-fn back_icon(size: f32) -> svg::Svg<'static> {
+pub(crate) fn back_icon(size: f32) -> svg::Svg<'static> {
     static HANDLE: OnceLock<svg::Handle> = OnceLock::new();
     icon(BACK_SVG, &HANDLE, size)
 }
 
 /// A 1 px row separator (the CSS `border-bottom` on all but the last
 /// row; iced borders are uniform, so the line is its own element).
-fn separator() -> Element<'static, Message> {
+pub(crate) fn separator() -> Element<'static, Message> {
     let p = theme::palette();
     container(Space::new())
         .width(Length::Fill)
@@ -702,7 +754,7 @@ fn separator() -> Element<'static, Message> {
         .into()
 }
 
-fn semibold() -> Font {
+pub(crate) fn semibold() -> Font {
     Font {
         weight: iced::font::Weight::Semibold,
         ..Font::default()
@@ -905,7 +957,7 @@ fn dropdown_content(app: &App) -> Element<'_, Message> {
 }
 
 /// Whether a button status counts as the CSS `:hover` state.
-fn is_hovered(status: button::Status) -> bool {
+pub(crate) fn is_hovered(status: button::Status) -> bool {
     matches!(status, button::Status::Hovered | button::Status::Pressed)
 }
 
@@ -914,7 +966,7 @@ fn is_hovered(status: button::Status) -> bool {
 /// ring's place, keeping the fallback's radius). iced 0.14 buttons
 /// expose no focused status, so `focused` comes from the tracked
 /// `App.focus_target`.
-fn focus_ring(focused: bool, fallback: iced::Border) -> iced::Border {
+pub(crate) fn focus_ring(focused: bool, fallback: iced::Border) -> iced::Border {
     if focused {
         let p = theme::palette();
         iced::Border {
@@ -1481,7 +1533,7 @@ fn remove_choice(
 }
 
 /// `.simple-provider-actions`: the trailing button row.
-fn remove_actions(actions: Vec<Element<'_, Message>>) -> Element<'_, Message> {
+pub(crate) fn remove_actions(actions: Vec<Element<'_, Message>>) -> Element<'_, Message> {
     let mut row = row![].spacing(10).padding(Padding {
         top: 24.0,
         right: 0.0,
@@ -1495,13 +1547,13 @@ fn remove_actions(actions: Vec<Element<'_, Message>>) -> Element<'_, Message> {
 }
 
 /// `.simple-secondary`: the quiet bordered button.
-fn secondary_button(
-    label: &'static str,
+pub(crate) fn secondary_button(
+    label: impl Into<String>,
     message: Message,
     focused: bool,
 ) -> Element<'static, Message> {
     let p = theme::palette();
-    button(text(label).size(14))
+    button(text(label.into()).size(14))
         .on_press(message)
         .padding(Padding {
             top: 6.0,
