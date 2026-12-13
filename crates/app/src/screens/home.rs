@@ -450,7 +450,7 @@ pub(crate) fn escape_pressed(app: &mut App) -> Task<Message> {
     if app.panel == Panel::Settings {
         app.panel = Panel::None;
         app.settings_key_focused = None;
-        app.pending_key_check = None;
+        settings_screen::clear_pending_check(app);
         return Task::none();
     }
     if app.provider.is_some() {
@@ -713,7 +713,7 @@ pub(crate) fn activate_focused(app: &mut App) -> Task<Message> {
             app.panel = Panel::None;
             app.key_guide_state = None;
             app.guide_key_focused = false;
-            app.pending_key_check = None;
+            settings_screen::clear_pending_check(app);
             Task::none()
         }
         FocusTarget::PanelClose => {
@@ -721,7 +721,7 @@ pub(crate) fn activate_focused(app: &mut App) -> Task<Message> {
             app.key_guide_state = None;
             app.guide_key_focused = false;
             app.settings_key_focused = None;
-            app.pending_key_check = None;
+            settings_screen::clear_pending_check(app);
             Task::none()
         }
     }

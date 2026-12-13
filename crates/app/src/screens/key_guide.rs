@@ -190,8 +190,8 @@ pub(crate) fn open_guide(app: &mut App, kind: ProviderKind) -> Task<Message> {
     app.panel = Panel::KeyGuide(kind);
     app.key_guide_state = Some(GuideState::new(kind));
     // A fresh guide abandons whatever check was in flight; its late
-    // verdict will find no pending slot and be dropped.
-    app.pending_key_check = None;
+    // verdict is dropped by the generation guard at the stream level.
+    settings_screen::clear_pending_check(app);
     app.focus_target = None;
     reset_input_focus(app);
     Task::none()
@@ -205,7 +205,7 @@ fn close_guide(app: &mut App) {
     app.guide_key_focused = false;
     // Closing abandons an in-flight check: its verdict must not
     // persist whatever key a later surface check registers.
-    app.pending_key_check = None;
+    settings_screen::clear_pending_check(app);
 }
 
 /// The nav Next button: advance one step, stopping at the last
@@ -301,15 +301,18 @@ pub(crate) fn guide_check_pressed(app: &mut App) -> Task<Message> {
         )
         .map(|_| Message::FocusOperationDone);
     }
-    app.pending_key_check = Some(PendingKeyCheck {
-        kind,
-        key: value.clone(),
-        origin: KeyCheckOrigin::Guide,
-    });
+    let captured = settings_screen::register_pending_check(
+        app,
+        PendingKeyCheck {
+            kind,
+            key: value.clone(),
+            origin: KeyCheckOrigin::Guide,
+        },
+    );
     if let Some(guide) = &mut app.key_guide_state {
         guide.checking = true;
     }
-    settings_screen::key_check_task(kind, value)
+    settings_screen::key_check_task(app, kind, value, captured)
 }
 
 /// Tab order on the guide (DOM order): head Back, the active step's

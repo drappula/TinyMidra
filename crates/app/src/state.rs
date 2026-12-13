@@ -427,6 +427,13 @@ pub struct App {
     pub key_guide_state: Option<GuideState>,
     /// A provider key awaiting its `check_key` verdict (Task 24).
     pub pending_key_check: Option<PendingKeyCheck>,
+    /// Key-check generation token (fix round 2): bumped on every
+    /// pending registration and clear, so a stale check stream
+    /// captured under an older value drops its verdict at the
+    /// stream level instead of persisting the newer pending key —
+    /// the same pattern as `provider_generation`, because
+    /// `KeyCheckFinished` carries only kind + verdict by design.
+    pub key_check_generation: Arc<AtomicU64>,
     /// A settings key input holds real widget focus right now.
     pub settings_key_focused: Option<ProviderKind>,
     /// The key-guide input holds real widget focus right now.
@@ -488,6 +495,7 @@ impl App {
             settings_panel: SettingsPanelState::default(),
             key_guide_state: None,
             pending_key_check: None,
+            key_check_generation: Arc::new(AtomicU64::new(0)),
             settings_key_focused: None,
             guide_key_focused: false,
         }
@@ -567,7 +575,7 @@ impl App {
                 self.guide_key_focused = false;
                 self.settings_key_focused = None;
                 // Closing a panel abandons its in-flight key check.
-                self.pending_key_check = None;
+                settings_screen::clear_pending_check(self);
                 Task::none()
             }
             Message::ToastShown(text) => {

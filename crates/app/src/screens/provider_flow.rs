@@ -850,7 +850,7 @@ fn spawn_add_game_task(app: &App, kind: ProviderKind) -> Task<Message> {
 /// from a closed flow can never be forwarded into `App::update`
 /// (where the generation is no longer visible — the messages
 /// carry no app id by design).
-fn generation_guard(
+pub(crate) fn generation_guard(
     stream: impl iced::futures::Stream<Item = Message> + Send + 'static,
     generation: Arc<AtomicU64>,
     captured: u64,

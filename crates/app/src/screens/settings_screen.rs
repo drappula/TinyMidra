@@ -55,6 +55,7 @@ use neomidra_core::settings::{Settings, keys};
 use neomidra_providers::hubcap::HubcapClient;
 use neomidra_providers::ryuu::RyuuClient;
 use neomidra_providers::{KeyVerdict, ProviderKind};
+use std::sync::atomic::Ordering;
 
 /// The masked placeholder shown in a saved key's input
 /// (`SAVED_KEY_MASK` in `simple.js`: ten bullet characters).
@@ -408,8 +409,11 @@ pub(crate) fn settings_key_input_id(kind: ProviderKind) -> iced::widget::Id {
     })
 }
 
-/// Focus a settings key input (the empty-save refocus).
+/// Focus a settings key input (the empty-save refocus). The mask
+/// display is cleared first — via the focus handler's own clearing
+/// — so the user faces an empty focused field, not the bullets.
 fn focus_settings_input(app: &mut App, kind: ProviderKind) -> Task<Message> {
+    let _task = settings_key_input_focus_changed(app, kind, true);
     app.settings_key_focused = Some(kind);
     app.search_input_focused = false;
     app.provider_key_focused = false;
@@ -444,33 +448,63 @@ pub(crate) fn settings_key_saved(
     if value.is_empty() || value == SAVED_KEY_MASK {
         return focus_settings_input(app, kind);
     }
-    app.pending_key_check = Some(PendingKeyCheck {
-        kind,
-        key: value.clone(),
-        origin: KeyCheckOrigin::Settings,
-    });
+    let captured = register_pending_check(
+        app,
+        PendingKeyCheck {
+            kind,
+            key: value.clone(),
+            origin: KeyCheckOrigin::Settings,
+        },
+    );
     if let Some(row) = app.settings_panel.row_mut(kind) {
         row.checking = true;
         row.mask_active = false;
     }
-    key_check_task(kind, value)
+    key_check_task(app, kind, value, captured)
+}
+
+/// Register the single in-flight key check and return its
+/// generation. Every registration bumps the counter, orphaning any
+/// previously spawned check stream (fix round 2).
+pub(crate) fn register_pending_check(app: &mut App, pending: PendingKeyCheck) -> u64 {
+    let captured = app.key_check_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    app.pending_key_check = Some(pending);
+    captured
+}
+
+/// Abandon the in-flight key check, if any, bumping the generation
+/// so its late verdict is dropped at the stream level and can
+/// never land on the next registered check — not even a same-kind
+/// one (`KeyCheckFinished` carries no key, only kind + verdict).
+pub(crate) fn clear_pending_check(app: &mut App) {
+    app.pending_key_check = None;
+    app.key_check_generation.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Spawn the provider `check_key` probe (Task 15 clients over the
-/// shared HTTP client).
-pub(crate) fn key_check_task(kind: ProviderKind, key: String) -> Task<Message> {
+/// shared HTTP client) behind the generation guard: the stream
+/// forwards its verdict only while `captured` is still the current
+/// generation (Task 23's `generation_guard` pattern).
+pub(crate) fn key_check_task(
+    app: &App,
+    kind: ProviderKind,
+    key: String,
+    captured: u64,
+) -> Task<Message> {
     let http = cover::shared_client();
-    Task::perform(
-        async move {
-            let verdict = match kind {
-                ProviderKind::Hubcap => HubcapClient { http: &http }.check_key(&key).await,
-                ProviderKind::Ryuu => RyuuClient { http: &http }.check_key(&key).await,
-                _ => KeyVerdict::Unknown,
-            };
-            (kind, verdict)
-        },
-        |(kind, verdict)| Message::KeyCheckFinished(kind, verdict),
-    )
+    let stream = iced::futures::stream::once(async move {
+        let verdict = match kind {
+            ProviderKind::Hubcap => HubcapClient { http: &http }.check_key(&key).await,
+            ProviderKind::Ryuu => RyuuClient { http: &http }.check_key(&key).await,
+            _ => KeyVerdict::Unknown,
+        };
+        Message::KeyCheckFinished(kind, verdict)
+    });
+    Task::stream(provider_flow::generation_guard(
+        stream,
+        app.key_check_generation.clone(),
+        captured,
+    ))
 }
 
 /// A `check_key` verdict landed. Settings-origin: `Ok` persists
@@ -585,7 +619,7 @@ pub(crate) fn provider_key_removed(app: &mut App, kind: ProviderKind) -> Task<Me
         .as_ref()
         .is_some_and(|pending| pending.kind == kind)
     {
-        app.pending_key_check = None;
+        clear_pending_check(app);
     }
     Task::none()
 }
@@ -631,15 +665,23 @@ pub(crate) fn panel_head(
     })
     .style(move |_theme: &iced::Theme, status: button::Status| {
         // `.simple-back:disabled { opacity: .45 }`: at step 0 the
-        // guide's Back renders dimmed (muted text/border, no hover
-        // lift) while its click still closes, per the brief.
+        // guide's Back is visually distinct AT REST — transparent
+        // fill, translucent border, 45%-alpha muted text, no hover
+        // lift — while its click still closes, per the brief. (The
+        // baked-grey back icon cannot be dimmed; known limitation.)
         let hovered = home::is_hovered(status) && !back_disabled;
         button::Style {
-            background: Some(iced::Background::Color(p.surface)),
+            background: Some(iced::Background::Color(if back_disabled {
+                Color::TRANSPARENT
+            } else {
+                p.surface
+            })),
             border: home::focus_ring(
                 focused,
                 iced::Border {
-                    color: if hovered {
+                    color: if back_disabled {
+                        Color::from_rgba(p.border.r, p.border.g, p.border.b, 0.5)
+                    } else if hovered {
                         Color::from_rgba(1.0, 1.0, 1.0, 0.18)
                     } else {
                         p.border
@@ -649,7 +691,13 @@ pub(crate) fn panel_head(
                 },
             ),
             shadow: iced::Shadow::default(),
-            text_color: if hovered { p.fg } else { p.muted },
+            text_color: if back_disabled {
+                Color::from_rgba(p.muted.r, p.muted.g, p.muted.b, 0.45)
+            } else if hovered {
+                p.fg
+            } else {
+                p.muted
+            },
             ..button::Style::default()
         }
     });
@@ -1568,5 +1616,105 @@ mod tests {
             app.pending_key_check.is_none(),
             "empty draft after mask backspace spawns no check"
         );
+    }
+
+    #[test]
+    fn stale_same_kind_check_stream_dropped_by_generation_guard() {
+        // Fix round 2 regression (same-kind scenario): guide Ryuu
+        // check A → guide closed → settings Ryuu B registers →
+        // A's late Ryuu Ok must be dropped at the stream level by
+        // the generation guard (Task 23's pattern), never reaching
+        // `App::update` where kind alone would match B unchecked.
+        use iced::futures::StreamExt;
+        use std::sync::atomic::Ordering;
+
+        let mut app = home_app(|_| {});
+        let _task = app.update(Message::OpenKeyGuide(Ryuu));
+        for _ in 0..3 {
+            let _task = app.update(Message::GuideNext);
+        }
+        let _task = app.update(Message::GuideInputChanged("key-a".to_string()));
+        // The returned check task is dropped unexecuted (no network);
+        // registration itself is synchronous and in the handler.
+        let _task = app.update(Message::GuideCheckPressed);
+        assert_eq!(
+            app.pending_key_check.as_ref().expect("check A pending").key,
+            "key-a"
+        );
+        let captured_a = app.key_check_generation.load(Ordering::SeqCst);
+        // A's stream exactly as `key_check_task` builds it.
+        let mut stale_stream = Box::pin(crate::screens::provider_flow::generation_guard(
+            iced::futures::stream::once(async { Message::KeyCheckFinished(Ryuu, KeyVerdict::Ok) }),
+            app.key_check_generation.clone(),
+            captured_a,
+        ));
+
+        // Guide closed (slot cleared, generation bumped), then the
+        // settings Ryuu save B registers (generation bumped again).
+        let _task = app.update(Message::ClosePanel);
+        assert!(app.pending_key_check.is_none());
+        let _task = app.update(Message::SettingsKeySaved(Ryuu, "key-b".to_string()));
+        assert_eq!(app.pending_key_check.as_ref().unwrap().key, "key-b");
+        assert!(app.settings_panel.ryuu.checking);
+        assert_ne!(captured_a, app.key_check_generation.load(Ordering::SeqCst));
+
+        // A's late verdict through its guarded stream: dropped
+        // before `App::update`, so B is not persisted unchecked.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let landed: Vec<Message> = runtime.block_on(stale_stream.by_ref().collect());
+        assert!(
+            landed.is_empty(),
+            "stale same-kind verdict dropped at stream level"
+        );
+        assert_eq!(
+            app.settings.ryuu_key(),
+            None,
+            "B not persisted by A's verdict"
+        );
+        assert_eq!(
+            app.pending_key_check.as_ref().expect("B still pending").key,
+            "key-b"
+        );
+
+        // B's own verdict persists B only.
+        let _task = app.update(Message::KeyCheckFinished(Ryuu, KeyVerdict::Ok));
+        assert_eq!(app.settings.ryuu_key().as_deref(), Some("key-b"));
+        assert!(!app.settings_panel.ryuu.checking);
+    }
+
+    #[test]
+    fn empty_save_clears_mask_and_refocuses() {
+        // Fix round 2: an empty/mask Save clears the mask display
+        // (routing through the focus handler's clearing) so the
+        // user faces an empty focused field, then focuses it.
+        let mut app = home_app(|s| {
+            s.set_secret(keys::MORRENUS_KEY, "saved-key");
+        });
+        assert_eq!(
+            app.settings_panel.input_value(&app.settings, Hubcap),
+            SAVED_KEY_MASK
+        );
+        let _task = app.update(Message::SettingsKeySaved(Hubcap, String::new()));
+        assert_eq!(app.settings_panel.input_value(&app.settings, Hubcap), "");
+        assert!(!app.settings_panel.hubcap.mask_active);
+        assert_eq!(app.settings_key_focused, Some(Hubcap));
+        assert!(
+            app.pending_key_check.is_none(),
+            "empty save spawns no check"
+        );
+
+        // The literal mask value takes the same path.
+        let mut app = home_app(|s| {
+            s.set_secret(keys::MORRENUS_KEY, "saved-key");
+        });
+        let _task = app.update(Message::SettingsKeySaved(
+            Hubcap,
+            SAVED_KEY_MASK.to_string(),
+        ));
+        assert_eq!(app.settings_panel.input_value(&app.settings, Hubcap), "");
+        assert!(app.pending_key_check.is_none());
     }
 }
