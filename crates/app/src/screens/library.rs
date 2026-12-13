@@ -32,10 +32,9 @@
 //!   CSS `.fixes-row-muted .simple-result-name` rule alone.
 //! - Covers always load, as in `library_simple.js` (the hide-store-
 //!   images setting gates the home search rows only).
-//! - The Python generic task toast for `delete_game` is not ported
-//!   (Task 22 precedent): the reload after removal is the feedback,
-//!   and failures are logged. The Online Fix toasts keep the Python
-//!   bridge/launch-options copy verbatim.
+//! - Delete outcomes toast with the Python bridge's message verbatim
+//!   (the generic `app.js` task toast), on success and failure alike;
+//!   the pending-match guard still gates the list reload.
 //! - Steam-close kills via sysinfo (`Process::kill`, TerminateProcess
 //!   on Windows) where Python runs `taskkill /F /IM steam.exe` with a
 //!   psutil fallback; the 10 s poll and failure copy are mirrored.
@@ -51,7 +50,8 @@ use iced::widget::{Space, button, column, container, image, row, scrollable, svg
 use iced::{Alignment, Color, Element, Length, Padding, Task};
 use neomidra_core::library::{LibraryGame, Reason, list_games};
 use neomidra_core::online_fix;
-use neomidra_core::remove::{RemoveMode, delete_game};
+use neomidra_core::remove::{RemoveError, RemoveMode, delete_game};
+use neomidra_core::settings::data_dir;
 use neomidra_core::steam_path;
 use std::collections::HashSet;
 use std::path::Path;
@@ -336,7 +336,6 @@ fn start_toggle(app: &mut App, game: &LibraryGame) -> Task<Message> {
     };
     app.library.busy_online_fix.insert(game.app_id.clone());
     let app_id = game.app_id.clone();
-    let currently_enabled = game.online_fix;
     let running_override = app.steam_running_override;
     let killer = app.steam_killer.clone();
     use iced::futures::channel::mpsc;
@@ -353,7 +352,6 @@ fn start_toggle(app: &mut App, game: &LibraryGame) -> Task<Message> {
                 let result = perform_toggle(
                     &task_root,
                     &task_app_id,
-                    currently_enabled,
                     running_override,
                     &*task_killer,
                     STEAM_CLOSE_WAIT,
@@ -377,13 +375,16 @@ fn start_toggle(app: &mut App, game: &LibraryGame) -> Task<Message> {
 /// The toggle itself: close Steam first when it is running (kill,
 /// then poll up to `max_wait`), flip the `-onlinefix` token, and
 /// report the re-read state — the Python bridge's `_bridge_toggle_
-/// online_fix` + `toggle_online_fix` pair, copy verbatim. The caller
-/// (production worker) passes the real process probe and killer; the
-/// seams keep tests off the real process table.
+/// online_fix` + `toggle_online_fix` pair, copy verbatim. The file is
+/// read fresh after the Steam-close wait (Python's `toggle_online_
+/// fix` reads current launch options at toggle time), so a flag
+/// changed behind the panel's back flips from the file, not from the
+/// click-time row snapshot. The caller (production worker) passes the
+/// real process probe and killer; the seams keep tests off the real
+/// process table.
 pub(crate) fn perform_toggle(
     steam_path: &Path,
     app_id: &str,
-    currently_enabled: bool,
     running_override: Option<bool>,
     kill: &dyn Fn(),
     max_wait: Duration,
@@ -403,7 +404,8 @@ pub(crate) fn perform_toggle(
             );
         }
     }
-    online_fix::set_enabled(steam_path, app_id, !currently_enabled)
+    let enabled = online_fix::is_enabled(steam_path, app_id);
+    online_fix::set_enabled(steam_path, app_id, !enabled)
         .map_err(|_| "Failed to write localconfig.vdf — see log".to_string())?;
     Ok(online_fix::is_enabled(steam_path, app_id))
 }
@@ -486,7 +488,19 @@ pub(crate) fn remove_confirmed(app: &mut App) -> Task<Message> {
     if app.library.deleting {
         return Task::none();
     }
-    let Some(game) = app.library.pending.clone() else {
+    // A pending game that is gone from the rows (or no longer pending
+    // at all) has nothing to confirm against: fall back to the list
+    // instead of stranding the user on a dead prompt.
+    let game = app
+        .library
+        .pending
+        .clone()
+        .filter(|game| find_game(app, &game.app_id).is_some());
+    let Some(game) = game else {
+        app.library.pending = None;
+        app.library.screen = LibraryScreen::List;
+        app.library.deleting = false;
+        app.focus_target = None;
         return Task::none();
     };
     let Some(root) = app.steam_path.clone() else {
@@ -506,26 +520,162 @@ pub(crate) fn remove_confirmed(app: &mut App) -> Task<Message> {
 }
 
 /// The deletion itself, shared by the confirm task and the tests.
-/// Errors ride back in the message for the finish handler's log line.
+/// Returns the Python bridge's `(success, message)` pair as
+/// `Ok(message)` / `Err(message)` so the finish handler can toast it
+/// verbatim like the generic `app.js` task toast. The pre-state the
+/// per-mode success messages depend on (folder present, ACF present,
+/// Python-glob manifest count) is sampled before the core delete.
 pub(crate) fn perform_delete(
     steam_path: &Path,
     app_id: &str,
     game_path: &Path,
     mode: RemoveMode,
-) -> Result<(), String> {
-    delete_game(steam_path, app_id, game_path, mode).map_err(|err| err.to_string())
+) -> Result<String, String> {
+    let folder_existed = !game_path.as_os_str().is_empty() && game_path.is_dir();
+    let acf_existed = steam_path::libraries(steam_path).iter().any(|lib| {
+        lib.join("steamapps")
+            .join(format!("appmanifest_{app_id}.acf"))
+            .is_file()
+    });
+    let purged = python_purged_manifest_count(steam_path, app_id);
+    delete_game(steam_path, app_id, game_path, mode).map_err(|err| match err {
+        RemoveError::InvalidAppId(_) => "Invalid App ID".to_string(),
+        RemoveError::NoGamePath => "No install folder is recorded for this game".to_string(),
+        RemoveError::FolderRemovalFailed { source, .. } => {
+            format!("Could not delete the game folder: {source}")
+        }
+        RemoveError::InvalidSteamPath(path) => format!("invalid Steam path: {}", path.display()),
+    })?;
+    Ok(match mode {
+        RemoveMode::Files => {
+            if folder_existed {
+                "Game files deleted and Steam now lists the game as not installed. \
+                 Manifests are kept, so installing it again reuses them."
+                    .to_string()
+            } else {
+                "Game files were already gone; manifests and the Steam entry are untouched."
+                    .to_string()
+            }
+        }
+        RemoveMode::Manifests => format!(
+            "Removed from Steam and deleted {purged} manifest file(s). \
+             The game files are still on disk."
+        ),
+        RemoveMode::Full => {
+            if acf_existed || folder_existed {
+                "Game removed and deleted from disk. \
+                 Restart Steam if it still shows in the library."
+                    .to_string()
+            } else {
+                "Removed from library (game folder not found or already gone). \
+                 Restart Steam if it still shows in the library."
+                    .to_string()
+            }
+        }
+        // Not offered on the library page; the bridge's applist-ok
+        // copy (its Lua removal succeeded) for completeness.
+        RemoveMode::AppList => {
+            "Removed from library. If the game still shows in Steam, restart Steam \
+             (or run Auto LC Setup if you haven't yet)."
+                .to_string()
+        }
+    })
 }
 
-/// `onTask`'s delete_game branch: only the pending game's finish
-/// acts — pending clears, the list drops to its loading state, and
-/// the reload runs. Other finishes are ignored.
+/// Every `addappid(<id>)` number in Lua `text` (Python's
+/// `parse_lua_contents` depot list, approximated by the raw scan).
+fn addappid_ids(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C);
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = text[pos..].find("addappid") {
+        let mut i = pos + rel + "addappid".len();
+        while i < bytes.len() && is_ws(bytes[i]) {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'(') {
+            pos = i;
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && is_ws(bytes[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if start < i {
+            out.push(text[start..i].to_string());
+        }
+        pos = i;
+    }
+    out
+}
+
+/// The manifests-mode success message's count: `<depot>_*.manifest`
+/// files across the staging dir, `depotcache`, and `config/depotcache`
+/// for the app and the depots named in the cwd `saved_lua` copy —
+/// Python's purge glob, sampled before the core delete runs.
+fn python_purged_manifest_count(steam_path: &Path, app_id: &str) -> usize {
+    let mut depots = vec![app_id.to_string()];
+    if let Ok(cwd) = std::env::current_dir()
+        && let Ok(text) =
+            std::fs::read_to_string(cwd.join("saved_lua").join(format!("{app_id}.lua")))
+    {
+        for id in addappid_ids(&text) {
+            if !depots.contains(&id) {
+                depots.push(id);
+            }
+        }
+    }
+    let dirs = [
+        data_dir().join("manifests"),
+        steam_path.join("depotcache"),
+        steam_path.join("config").join("depotcache"),
+    ];
+    let mut count = 0;
+    for dir in &dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if depots
+                .iter()
+                .any(|depot| name.starts_with(&format!("{depot}_")) && name.ends_with(".manifest"))
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// The delete task's finish, in two layers like Python: the bridge
+/// message always toasts (the generic `app.js` task toast, success
+/// and failure alike), and only the pending game's finish reloads
+/// the list (`onTask`'s delete_game branch — pending clears, rows
+/// drop to loading, reload runs). Other finishes don't reload.
 pub(crate) fn remove_finished(
     app: &mut App,
     app_id: String,
-    result: Result<(), String>,
+    result: Result<String, String>,
 ) -> Task<Message> {
-    if let Err(err) = &result {
-        tracing::warn!("library remove failed for {app_id}: {err}");
+    match &result {
+        Ok(message) => push_toast(app, message.clone()),
+        Err(message) => {
+            tracing::warn!("library remove failed for {app_id}: {message}");
+            push_toast(app, message.clone());
+        }
     }
     let is_pending = app
         .library
@@ -584,8 +734,8 @@ pub(crate) fn focus_targets(app: &App) -> Vec<FocusTarget> {
             targets.push(FocusTarget::LibraryCancel);
         }
         LibraryScreen::RemoveConfirm(_) => {
-            targets.push(FocusTarget::LibraryRemoveYes);
             targets.push(FocusTarget::LibraryCancel);
+            targets.push(FocusTarget::LibraryRemoveYes);
         }
     }
     targets
@@ -1191,10 +1341,23 @@ fn remove_confirm_body(app: &App, mode: RemoveMode) -> Element<'_, Message> {
         text("?").size(14).color(p.muted),
     ]
     .align_y(Alignment::Center);
-    let detail = format!("{title}. {desc}");
+    // `<strong>{title}.</strong> {desc}` — semibold title run, then
+    // the regular description (the question line's styling).
+    let detail = row![
+        text(format!("{title}."))
+            .size(14)
+            .font(home::semibold())
+            .color(p.fg),
+        text(desc.to_string())
+            .size(14)
+            .color(p.muted)
+            .width(Length::Fill),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Start);
     let mut body = column![
         question,
-        container(text(detail).size(14).color(p.muted)).padding(Padding {
+        container(detail).padding(Padding {
             top: 18.0,
             right: 0.0,
             bottom: 0.0,
@@ -1493,7 +1656,7 @@ mod tests {
             kill_count.fetch_add(1, Ordering::SeqCst);
         };
         assert_eq!(
-            perform_toggle(&root, "400", false, Some(false), &kill, Duration::ZERO),
+            perform_toggle(&root, "400", Some(false), &kill, Duration::ZERO),
             Ok(true)
         );
         assert!(neomidra_core::online_fix::is_enabled(&root, "400"));
@@ -1503,12 +1666,21 @@ mod tests {
             "no kill when Steam is down"
         );
         assert_eq!(
-            perform_toggle(&root, "400", true, Some(false), &kill, Duration::ZERO),
+            perform_toggle(&root, "400", Some(false), &kill, Duration::ZERO),
+            Ok(false)
+        );
+        assert!(!neomidra_core::online_fix::is_enabled(&root, "400"));
+        // Fresh read: the file is flipped behind the panel's back, and
+        // the toggle must negate the file's current state, not any
+        // click-time snapshot (there is none anymore).
+        neomidra_core::online_fix::set_enabled(&root, "400", true).unwrap();
+        assert_eq!(
+            perform_toggle(&root, "400", Some(false), &kill, Duration::ZERO),
             Ok(false)
         );
         assert!(!neomidra_core::online_fix::is_enabled(&root, "400"));
         assert_eq!(
-            perform_toggle(&root, "400", false, Some(true), &kill, Duration::ZERO),
+            perform_toggle(&root, "400", Some(true), &kill, Duration::ZERO),
             Err("Steam did not close in time. Close it manually and try again.".to_string())
         );
         assert_eq!(kills.load(Ordering::SeqCst), 1, "kill attempted once");
@@ -1556,6 +1728,10 @@ mod tests {
         std::fs::create_dir_all(root.join("depotcache")).unwrap();
         let manifest = root.join("depotcache/400.manifest");
         std::fs::write(&manifest, "m").unwrap();
+        // Python-glob form (`<depot>_*.manifest`): the bridge's
+        // manifests-mode message counts these, so exactly one lands.
+        let depot_manifest = root.join("depotcache/400_999.manifest");
+        std::fs::write(&depot_manifest, "m").unwrap();
 
         let mut app = loaded_app(vec![game(
             "400",
@@ -1583,6 +1759,16 @@ mod tests {
             app.library.screen,
             LibraryScreen::RemoveConfirm(RemoveMode::Full)
         );
+        // Confirm-page tab order matches the visual/DOM order: Cancel
+        // renders before Yes.
+        assert_eq!(
+            focus_targets(&app),
+            vec![
+                FocusTarget::PanelClose,
+                FocusTarget::LibraryCancel,
+                FocusTarget::LibraryRemoveYes,
+            ]
+        );
         let _task = app.update(Message::LibraryCancelPressed);
         assert_eq!(app.library.screen, LibraryScreen::RemoveMode);
 
@@ -1596,8 +1782,13 @@ mod tests {
         );
         assert!(app.library.deleting);
 
-        // A finish for another game is ignored (JS pending-removal check).
-        let _task = app.update(Message::LibraryRemoveFinished("999".to_string(), Ok(())));
+        // A finish for another game does not reload (JS pending-removal
+        // check), though its message still toasts like Python's
+        // generic task toast.
+        let _task = app.update(Message::LibraryRemoveFinished(
+            "999".to_string(),
+            Ok("stale finish".to_string()),
+        ));
         assert_eq!(
             app.library.screen,
             LibraryScreen::RemoveConfirm(RemoveMode::Manifests)
@@ -1606,16 +1797,32 @@ mod tests {
 
         // The deletion itself (the spawned task is dropped in tests, so
         // drive the same function it runs): manifests mode removes the
-        // Lua, ACF, and manifests but keeps the game files.
-        assert!(perform_delete(&root, "400", &game_dir, RemoveMode::Manifests).is_ok());
+        // Lua, ACF, and manifests but keeps the game files, and reports
+        // the bridge's success copy with the Python-glob count (1).
+        let manifests_message =
+            "Removed from Steam and deleted 1 manifest file(s). The game files are still on disk.";
+        assert_eq!(
+            perform_delete(&root, "400", &game_dir, RemoveMode::Manifests),
+            Ok(manifests_message.to_string())
+        );
         assert!(!lua.exists());
         assert!(!acf.exists());
         assert!(!manifest.exists());
+        assert!(!depot_manifest.exists());
         assert!(game_file.exists(), "files stay in manifests mode");
 
-        // Finish for the pending game: back to the list in its loading
-        // state while the reload runs (JS `refresh()`).
-        let _task = app.update(Message::LibraryRemoveFinished("400".to_string(), Ok(())));
+        // Finish for the pending game: toast the bridge message, back
+        // to the list in its loading state while the reload runs
+        // (JS `refresh()`).
+        let _task = app.update(Message::LibraryRemoveFinished(
+            "400".to_string(),
+            Ok(manifests_message.to_string()),
+        ));
+        assert!(
+            app.toasts.iter().any(|t| t.text == manifests_message),
+            "toasts: {:?}",
+            app.toasts
+        );
         assert_eq!(app.library.screen, LibraryScreen::List);
         assert!(app.library.pending.is_none());
         assert!(!app.library.deleting);
@@ -1624,5 +1831,101 @@ mod tests {
         let _task = app.update(Message::LibraryLoaded(Vec::new()));
         assert_eq!(app.library.games, Some(Vec::new()));
         drop(app.view());
+
+        // Confirm with the pending game gone from the rows falls back
+        // to the list instead of stranding a dead prompt.
+        let mut app = loaded_app(vec![game(
+            "400",
+            "Portal",
+            true,
+            true,
+            Reason::Ready,
+            false,
+        )]);
+        let _task = app.update(Message::RemoveFromLibrary("400".to_string()));
+        let _task = app.update(Message::RemoveModePicked(RemoveMode::Full));
+        assert_eq!(
+            app.library.screen,
+            LibraryScreen::RemoveConfirm(RemoveMode::Full)
+        );
+        let _task = app.update(Message::LibraryLoaded(Vec::new()));
+        let _task = app.update(Message::RemoveFromLibraryConfirmed);
+        assert_eq!(app.library.screen, LibraryScreen::List);
+        assert!(app.library.pending.is_none());
+        assert!(!app.library.deleting);
+    }
+
+    #[test]
+    fn remove_finish_toasts_both_outcomes() {
+        // Failure copy: files mode with no recorded install folder.
+        let (_dir, root) = steam_root();
+        let failure = perform_delete(&root, "400", Path::new(""), RemoveMode::Files);
+        assert_eq!(
+            failure,
+            Err("No install folder is recorded for this game".to_string())
+        );
+
+        let mut app = loaded_app(vec![game(
+            "400",
+            "Portal",
+            true,
+            true,
+            Reason::Ready,
+            false,
+        )]);
+        let _task = app.update(Message::RemoveFromLibrary("400".to_string()));
+        let _task = app.update(Message::RemoveModePicked(RemoveMode::Files));
+        let _task = app.update(Message::RemoveFromLibraryConfirmed);
+        assert!(app.library.deleting);
+        let _task = app.update(Message::LibraryRemoveFinished("400".to_string(), failure));
+        assert!(
+            app.toasts
+                .iter()
+                .any(|t| t.text == "No install folder is recorded for this game"),
+            "failure toasts the reason: {:?}",
+            app.toasts
+        );
+        assert_eq!(app.library.screen, LibraryScreen::List);
+        assert!(app.library.games.is_none(), "reload still runs on failure");
+
+        // Success copy: files mode against a real folder.
+        let (_dir2, root2) = steam_root();
+        let game_dir = root2.join("steamapps/common/Game400");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::write(game_dir.join("game.dat"), "payload").unwrap();
+        assert_eq!(
+            perform_delete(&root2, "400", &game_dir, RemoveMode::Files),
+            Ok(
+                "Game files deleted and Steam now lists the game as not installed. \
+                 Manifests are kept, so installing it again reuses them."
+                    .to_string()
+            )
+        );
+        assert!(!game_dir.exists(), "files mode deleted the folder");
+
+        // The handler toasts a success message verbatim.
+        let mut app = loaded_app(vec![game(
+            "400",
+            "Portal",
+            true,
+            true,
+            Reason::Ready,
+            false,
+        )]);
+        let _task = app.update(Message::RemoveFromLibrary("400".to_string()));
+        let _task = app.update(Message::RemoveModePicked(RemoveMode::Full));
+        let _task = app.update(Message::RemoveFromLibraryConfirmed);
+        let success =
+            "Game removed and deleted from disk. Restart Steam if it still shows in the library.";
+        let _task = app.update(Message::LibraryRemoveFinished(
+            "400".to_string(),
+            Ok(success.to_string()),
+        ));
+        assert!(
+            app.toasts.iter().any(|t| t.text == success),
+            "success toasts the bridge copy: {:?}",
+            app.toasts
+        );
+        assert_eq!(app.library.screen, LibraryScreen::List);
     }
 }

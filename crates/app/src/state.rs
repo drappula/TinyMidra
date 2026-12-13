@@ -273,7 +273,7 @@ pub enum Message {
     LibraryCancelPressed,
     /// The library delete task finished (reloads when the pending game
     /// matches, like `onTask`'s delete_game branch).
-    LibraryRemoveFinished(String, Result<(), String>),
+    LibraryRemoveFinished(String, Result<String, String>),
 }
 
 /// A keyboard-focusable element for the custom focus-visible ring.
