@@ -283,11 +283,16 @@ pub(crate) fn guide_check_pressed(app: &mut App) -> Task<Message> {
         return Task::none();
     }
     if guide.checking {
+        tracing::debug!("key guide: check already running for {kind:?}; ignoring");
         return Task::none();
     }
     // One check in flight at a time across both surfaces (see
     // `settings_key_saved`): refuse rather than overwrite the slot.
-    if app.pending_key_check.is_some() {
+    if let Some(pending) = &app.pending_key_check {
+        tracing::debug!(
+            "key guide: check for {:?} already in flight; ignoring {kind:?} request",
+            pending.kind
+        );
         return Task::none();
     }
     let value = guide.draft.trim().to_string();

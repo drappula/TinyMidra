@@ -518,9 +518,11 @@ fn spawn_apply_thread(
             Ok(runtime) => runtime,
             Err(err) => {
                 let mut tx = sender;
-                let _ = tx.try_send(Message::FixStageReceived(FixStage::Error {
+                if let Err(send_err) = tx.try_send(Message::FixStageReceived(FixStage::Error {
                     message: format!("Fix failed: task runtime: {err}"),
-                }));
+                })) {
+                    tracing::debug!("fixes: runtime-failure notice dropped: {send_err}");
+                }
                 return;
             }
         };
@@ -533,12 +535,18 @@ fn spawn_apply_thread(
                 let mut tx = forward_sender;
                 while let Some(stage) = events_rx.recv().await {
                     if tx.send(Message::FixStageReceived(stage)).await.is_err() {
+                        tracing::debug!("fixes: stage forwarding stopped (receiver gone)");
                         break;
                     }
                 }
             });
-            let _result = apply_fix(&ctx, &app_id, cancel, supply_rx, events_tx).await;
-            let _ = forward.await;
+            let result = apply_fix(&ctx, &app_id, cancel, supply_rx, events_tx).await;
+            if let Err(err) = &result {
+                tracing::debug!("fixes: apply flow for app {app_id} ended: {err}");
+            }
+            if let Err(err) = forward.await {
+                tracing::debug!("fixes: stage forwarder failed: {err}");
+            }
         });
     });
 }
@@ -552,6 +560,10 @@ fn spawn_apply_thread(
 // generation guard carry that role.
 pub(crate) fn stage_received(app: &mut App, stage: FixStage) -> Task<Message> {
     if app.fixes.active.is_none() {
+        tracing::debug!(
+            "fixes: dropping stage {} with no active flow",
+            stage_kind(&stage)
+        );
         return Task::none();
     }
     let prev_kind = app.fixes.stage.as_ref().map(stage_kind);
@@ -733,11 +745,23 @@ async fn pick_fix_file() -> PathBuf {
 /// core wait also drops non-file paths and keeps waiting, like the
 /// bridge).
 pub(crate) fn file_supplied(app: &mut App, generation: u64, path: PathBuf) -> Task<Message> {
-    if generation != app.fixes_generation.load(Ordering::SeqCst) {
+    let current_generation = app.fixes_generation.load(Ordering::SeqCst);
+    if generation != current_generation {
+        tracing::debug!(
+            "fixes: dropping picked file from stale generation {generation} (current {current_generation})"
+        );
         return Task::none();
     }
     app.fixes.picker_open = false;
-    if path.as_os_str().is_empty() || app.fixes.active.is_none() {
+    if path.as_os_str().is_empty() {
+        tracing::debug!("fixes: file picker cancelled (empty path); ignoring");
+        return Task::none();
+    }
+    if app.fixes.active.is_none() {
+        tracing::debug!(
+            "fixes: dropping picked file {} with no active flow",
+            path.display()
+        );
         return Task::none();
     }
     if !matches!(
@@ -747,12 +771,18 @@ pub(crate) fn file_supplied(app: &mut App, generation: u64, path: PathBuf) -> Ta
         tracing::debug!("fixes: ignoring supplied file outside manual-download wait");
         return Task::none();
     }
-    if let Some(supply) = &app.fixes.supply {
-        match supply.try_send(path) {
+    match &app.fixes.supply {
+        Some(supply) => match supply.try_send(path) {
             Ok(()) => {}
             Err(err) => {
                 tracing::warn!("fixes: could not supply picked file to the flow: {err}");
             }
+        },
+        None => {
+            tracing::warn!(
+                "fixes: picked file {} dropped: no supply channel for the active flow",
+                path.display()
+            );
         }
     }
     Task::none()

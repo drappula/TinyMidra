@@ -477,7 +477,12 @@ pub(crate) fn register_pending_check(app: &mut App, pending: PendingKeyCheck) ->
 /// never land on the next registered check — not even a same-kind
 /// one (`KeyCheckFinished` carries no key, only kind + verdict).
 pub(crate) fn clear_pending_check(app: &mut App) {
-    app.pending_key_check = None;
+    if let Some(abandoned) = app.pending_key_check.take() {
+        tracing::debug!(
+            "key check: abandoning in-flight {:?} check (late verdict will be dropped)",
+            abandoned.kind
+        );
+    }
     app.key_check_generation.fetch_add(1, Ordering::SeqCst);
 }
 
@@ -496,7 +501,10 @@ pub(crate) fn key_check_task(
         let verdict = match kind {
             ProviderKind::Hubcap => HubcapClient { http: &http }.check_key(&key).await,
             ProviderKind::Ryuu => RyuuClient { http: &http }.check_key(&key).await,
-            _ => KeyVerdict::Unknown,
+            other => {
+                tracing::debug!("key check: no probe implemented for {other:?}; reporting unknown");
+                KeyVerdict::Unknown
+            }
         };
         Message::KeyCheckFinished(kind, verdict)
     });
@@ -521,6 +529,9 @@ pub(crate) fn key_check_finished(
         // No check registered (its slot was cleared by a close path
         // while the probe ran): drop the verdict, but unwedge the
         // finished kind's checking flags so no surface spins forever.
+        tracing::debug!(
+            "key check: dropping {verdict:?} verdict for {kind:?} (no check in flight)"
+        );
         clear_checking(app, kind);
         return Task::none();
     };
@@ -529,6 +540,10 @@ pub(crate) fn key_check_finished(
         // (its slot was cleared + a new check started): drop it,
         // keep waiting for the pending one, and unwedge the finished
         // kind's checking flags on both surfaces.
+        tracing::debug!(
+            "key check: dropping {verdict:?} verdict for {kind:?} (pending check is {:?})",
+            pending.kind
+        );
         clear_checking(app, kind);
         app.pending_key_check = Some(pending);
         return Task::none();
@@ -562,6 +577,9 @@ pub(crate) fn key_check_finished(
                     .as_ref()
                     .is_some_and(|guide| guide.kind == kind);
             if !guide_open {
+                tracing::debug!(
+                    "key check: dropping guide-origin {verdict:?} verdict for {kind:?} (guide not open)"
+                );
                 return Task::none();
             }
             if let Some(guide) = &mut app.key_guide_state {

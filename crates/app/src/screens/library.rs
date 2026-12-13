@@ -361,7 +361,9 @@ fn start_toggle(app: &mut App, game: &LibraryGame) -> Task<Message> {
                     Err(text) => Message::OnlineFixToggleFailed(task_app_id, text),
                 };
                 let mut tx = task_sender;
-                let _ = tx.try_send(message);
+                if let Err(send_err) = tx.try_send(message) {
+                    tracing::debug!("library: online-fix toggle result dropped: {send_err}");
+                }
             });
             receiver
         });

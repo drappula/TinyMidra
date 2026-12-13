@@ -309,6 +309,12 @@ pub(crate) fn started(app: &mut App, result: SearchResult) -> Task<Message> {
     reset_focus(app);
     let (chain, index) = initial_chain(&app.settings);
     let first = chain.get(index).copied().unwrap_or(ProviderKind::Free);
+    tracing::debug!(
+        "provider-flow: started for app {} ({}) drm={} first={first:?}",
+        result.app_id,
+        result.name,
+        result.drm
+    );
     app.provider = Some(ProviderFlowState {
         app_id: result.app_id.clone(),
         name: result.name.clone(),
@@ -346,12 +352,19 @@ pub(crate) fn started(app: &mut App, result: SearchResult) -> Task<Message> {
 pub(crate) fn run_next(app: &mut App) -> Task<Message> {
     let (switching, mut index, chain, attempted) = match &app.provider {
         Some(f) => (f.switching, f.index, f.chain.clone(), f.attempted.clone()),
-        None => return Task::none(),
+        None => {
+            tracing::debug!("provider-flow: run_next with no active flow; ignoring");
+            return Task::none();
+        }
     };
     if let Some(flow) = &mut app.provider {
         flow.switching = false;
     }
     if index >= chain.len() {
+        tracing::debug!(
+            "provider-flow: chain exhausted (index {index} of {}); showing Unavailable",
+            chain.len()
+        );
         set_screen(app, ProviderScreen::Unavailable);
         return Task::none();
     }
@@ -375,6 +388,9 @@ pub(crate) fn run_next(app: &mut App) -> Task<Message> {
                 }
             }
             None => {
+                tracing::debug!(
+                    "provider-flow: no unattempted provider left in chain; showing Unavailable"
+                );
                 set_screen(app, ProviderScreen::Unavailable);
                 return Task::none();
             }
@@ -427,12 +443,15 @@ pub(crate) fn provider_chosen(app: &mut App, kind: ProviderKind) -> Task<Message
         None => return Task::none(),
     };
     if attempted.contains(&kind) {
+        tracing::debug!("provider-flow: choice {kind:?} already attempted; ignoring");
         return Task::none();
     }
     if kind == ProviderKind::Ryuu && ryuu_status == Availability::Missing {
+        tracing::debug!("provider-flow: choice Ryuu unavailable (missing); ignoring");
         return Task::none();
     }
     if kind == ProviderKind::Hubcap && hubcap_status == Availability::Missing {
+        tracing::debug!("provider-flow: choice Hubcap unavailable (missing); ignoring");
         return Task::none();
     }
     let mut chain = vec![ProviderKind::Free];
@@ -443,6 +462,7 @@ pub(crate) fn provider_chosen(app: &mut App, kind: ProviderKind) -> Task<Message
         chain.push(ProviderKind::Ryuu);
     }
     let Some(index) = chain.iter().position(|k| *k == kind) else {
+        tracing::debug!("provider-flow: choice {kind:?} not in rebuilt chain; ignoring");
         return Task::none();
     };
     if let Some(flow) = &mut app.provider {
@@ -571,9 +591,15 @@ pub(crate) fn add_game_finished(
             f.app_id.clone(),
             f.chain.get(f.index) == Some(&kind) || f.screen == ProviderScreen::Searching(kind),
         ),
-        None => return Task::none(),
+        None => {
+            tracing::debug!("provider-flow: completion for {kind:?} dropped (no active flow)");
+            return Task::none();
+        }
     };
     if !matches_current {
+        tracing::debug!(
+            "provider-flow: completion for {kind:?} app {app_id} dropped (flow moved on)"
+        );
         return Task::none();
     }
     match result {
@@ -655,6 +681,10 @@ pub(crate) fn availability_ready(
 ) -> Task<Message> {
     if let Some(flow) = &mut app.provider {
         if flow.app_id != app_id {
+            tracing::debug!(
+                "provider-flow: {kind:?} availability for app {app_id} dropped (flow is for app {})",
+                flow.app_id
+            );
             return Task::none();
         }
         match kind {
@@ -805,6 +835,7 @@ pub(crate) fn open_steam_install(app: &mut App) -> Task<Message> {
 /// bridge reading settings per download.
 fn spawn_add_game_task(app: &App, kind: ProviderKind) -> Task<Message> {
     let Some(steam_path) = app.steam_path.clone() else {
+        tracing::debug!("provider-flow: {kind:?} spawn aborted: no Steam path resolved");
         return Task::perform(
             async move {
                 (
@@ -818,6 +849,7 @@ fn spawn_add_game_task(app: &App, kind: ProviderKind) -> Task<Message> {
         );
     };
     let Some(app_id) = app.provider.as_ref().map(|f| f.app_id.clone()) else {
+        tracing::debug!("provider-flow: {kind:?} spawn aborted: no active flow");
         return Task::none();
     };
     let metadata = app.metadata.clone();
@@ -860,10 +892,16 @@ pub(crate) fn generation_guard(
         loop {
             match stream.as_mut().poll_next(cx) {
                 std::task::Poll::Ready(Some(message)) => {
-                    if generation.load(Ordering::SeqCst) == captured {
+                    let current = generation.load(Ordering::SeqCst);
+                    if current == captured {
                         return std::task::Poll::Ready(Some(message));
                     }
-                    // Stale: drop and poll again for the next item.
+                    // Stale: drop and poll again for the next item. Only
+                    // the generation pair is logged — message payloads
+                    // can carry keystrokes and must never reach the log.
+                    tracing::debug!(
+                        "generation guard: dropping stale message (captured={captured}, current={current})"
+                    );
                 }
                 other => return other,
             }
@@ -886,10 +924,14 @@ fn spawn_add_game_thread(
             Ok(runtime) => runtime,
             Err(err) => {
                 let mut tx = sender;
-                let _ = tx.try_send(Message::AddGameFinished(
+                if let Err(send_err) = tx.try_send(Message::AddGameFinished(
                     kind,
                     Err(ProviderError::Transport(format!("task runtime: {err}"))),
-                ));
+                )) {
+                    tracing::debug!(
+                        "provider-flow: runtime-failure notice for {kind:?} dropped: {send_err}"
+                    );
+                }
                 return;
             }
         };
@@ -903,11 +945,17 @@ fn spawn_add_game_thread(
             let progress_sender = sender.clone();
             let progress = move |step: InstallStep| {
                 let mut tx = progress_sender.clone();
-                let _ = tx.try_send(Message::InstallProgress(step));
+                if let Err(send_err) = tx.try_send(Message::InstallProgress(step)) {
+                    tracing::debug!("provider-flow: install progress dropped: {send_err}");
+                }
             };
             let result = add_game(&ctx, &http, &metadata, &app_id, kind, &progress).await;
             let mut tx = sender;
-            let _ = tx.try_send(Message::AddGameFinished(kind, result));
+            if let Err(send_err) = tx.try_send(Message::AddGameFinished(kind, result)) {
+                tracing::debug!(
+                    "provider-flow: completion notice for {kind:?} dropped: {send_err}"
+                );
+            }
         });
     });
 }

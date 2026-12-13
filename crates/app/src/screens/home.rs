@@ -123,6 +123,10 @@ pub(crate) fn query_changed(app: &mut App, value: String) -> Task<Message> {
 /// the 30 s deadline arms, and the search + timeout tasks spawn.
 pub(crate) fn debounce_elapsed(app: &mut App, generation: u64, tag: String) -> Task<Message> {
     if generation != app.home.search_generation || tag.trim() != app.home.query.trim() {
+        tracing::debug!(
+            "home search: dropping stale debounce (generation {generation} != current {})",
+            app.home.search_generation
+        );
         return Task::none();
     }
     let query = tag.trim().to_string();
@@ -200,6 +204,11 @@ pub(crate) fn search_finished(
         || tag.trim() != app.home.query.trim()
         || app.home.query.trim().is_empty()
     {
+        tracing::debug!(
+            "home search: dropping stale results (generation {generation} != current {}, {} result(s) discarded)",
+            app.home.search_generation,
+            results.len()
+        );
         return Task::none();
     }
     app.home.searching = false;
@@ -263,6 +272,10 @@ pub(crate) fn search_timed_out(app: &mut App, generation: u64, tag: String) -> T
         || tag.trim() != app.home.query.trim()
         || !app.home.searching
     {
+        tracing::debug!(
+            "home search: dropping stale timeout (generation {generation} != current {})",
+            app.home.search_generation
+        );
         return Task::none();
     }
     app.home.searching = false;

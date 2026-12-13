@@ -709,6 +709,7 @@ impl App {
                 }
             }
             Message::SteamPathChosen(None) => {
+                tracing::debug!("first-run: Steam folder pick cancelled; quitting");
                 self.picker_open = false;
                 self.request_quit()
             }
@@ -719,7 +720,16 @@ impl App {
                     // same way (falling back to the raw pick) so the
                     // stored setting and `app.steam_path` share one
                     // spelling.
-                    let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    let resolved = match path.canonicalize() {
+                        Ok(resolved) => resolved,
+                        Err(err) => {
+                            tracing::debug!(
+                                "first-run: could not canonicalize picked Steam path {} ({err}); using it as picked",
+                                path.display()
+                            );
+                            path.clone()
+                        }
+                    };
                     let rendered = resolved.to_string_lossy().into_owned();
                     self.settings.set_string(keys::STEAM_PATH, &rendered);
                     if let Err(err) = self.settings.save() {

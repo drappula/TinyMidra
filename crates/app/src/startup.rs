@@ -211,7 +211,10 @@ const TRAY_PERMANENT_ERROR: &str = "not on the main thread";
 
 fn try_create_tray(app: &mut App) {
     match Tray::new() {
-        Ok(tray) => app.tray = Some(tray),
+        Ok(tray) => {
+            tracing::debug!("system tray created");
+            app.tray = Some(tray);
+        }
         Err(err) if err.contains(TRAY_PERMANENT_ERROR) => {
             tracing::error!("system tray creation failed permanently ({err}); not retrying");
             app.tray_retry_attempts = TRAY_RETRY_MAX_ATTEMPTS;
@@ -433,6 +436,7 @@ pub(crate) fn steam_ready_jobs(app: &mut App) -> Task<Message> {
         return Task::none();
     }
     let Some(root) = app.steam_path.clone() else {
+        tracing::debug!("startup: Steam-dependent jobs deferred (no Steam path yet)");
         return Task::none();
     };
     app.steam_startup_done = true;

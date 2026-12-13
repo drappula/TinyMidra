@@ -119,7 +119,9 @@ fn install_panic_hook(dir: PathBuf) {
             "thread '{thread_name}' panicked at {location}:\n{payload}\n\nStack backtrace:\n{}",
             std::backtrace::Backtrace::force_capture()
         );
-        let _ = std::fs::write(dir.join("crash.log"), message);
+        if let Err(err) = std::fs::write(dir.join("crash.log"), &message) {
+            eprintln!("failed to write crash.log: {err}");
+        }
         previous(info);
     }));
 }

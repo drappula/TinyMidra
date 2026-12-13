@@ -118,13 +118,31 @@ pub(crate) async fn fetch_cover(app_id: &str) -> Result<Vec<u8>, ()> {
             .await
         {
             Ok(response) if response.status().is_success() => response,
-            _ => continue,
+            Ok(response) => {
+                tracing::debug!(
+                    "cover for app {app_id}: {url} returned {}",
+                    response.status()
+                );
+                continue;
+            }
+            Err(err) => {
+                tracing::debug!("cover for app {app_id}: request to {url} failed: {err}");
+                continue;
+            }
         };
         match response.bytes().await {
             Ok(bytes) if looks_like_image(&bytes) => return Ok(bytes.to_vec()),
-            _ => continue,
+            Ok(_) => {
+                tracing::debug!(
+                    "cover for app {app_id}: {url} did not return image bytes; trying next"
+                );
+            }
+            Err(err) => {
+                tracing::debug!("cover for app {app_id}: reading {url} failed: {err}");
+            }
         }
     }
+    tracing::debug!("cover for app {app_id}: no URL in the chain returned an image");
     Err(())
 }
 
