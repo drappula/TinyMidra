@@ -189,6 +189,9 @@ pub(crate) fn open_guide(app: &mut App, kind: ProviderKind) -> Task<Message> {
     }
     app.panel = Panel::KeyGuide(kind);
     app.key_guide_state = Some(GuideState::new(kind));
+    // A fresh guide abandons whatever check was in flight; its late
+    // verdict will find no pending slot and be dropped.
+    app.pending_key_check = None;
     app.focus_target = None;
     reset_input_focus(app);
     Task::none()
@@ -200,6 +203,9 @@ fn close_guide(app: &mut App) {
     app.panel = Panel::None;
     app.key_guide_state = None;
     app.guide_key_focused = false;
+    // Closing abandons an in-flight check: its verdict must not
+    // persist whatever key a later surface check registers.
+    app.pending_key_check = None;
 }
 
 /// The nav Next button: advance one step, stopping at the last
@@ -269,11 +275,19 @@ pub(crate) fn guide_check_pressed(app: &mut App) -> Task<Message> {
     };
     let kind = guide.kind;
     if let Some(verified) = guide.verified_key.clone() {
-        settings_screen::persist_key(app, kind, &verified);
-        close_guide(app);
+        // Stay open on a failed save (persist_key toasts it) so the
+        // verified key can be retried; close only on success.
+        if settings_screen::persist_key(app, kind, &verified) {
+            close_guide(app);
+        }
         return Task::none();
     }
     if guide.checking {
+        return Task::none();
+    }
+    // One check in flight at a time across both surfaces (see
+    // `settings_key_saved`): refuse rather than overwrite the slot.
+    if app.pending_key_check.is_some() {
         return Task::none();
     }
     let value = guide.draft.trim().to_string();
@@ -499,6 +513,7 @@ pub fn view(app: &App, kind: ProviderKind) -> Element<'_, Message> {
     let head = settings_screen::panel_head(
         &title,
         Message::GuideBack,
+        guide.index == 0,
         focused(FocusTarget::GuideHeaderBack),
     );
 

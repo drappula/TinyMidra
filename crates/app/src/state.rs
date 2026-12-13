@@ -566,6 +566,8 @@ impl App {
                 self.key_guide_state = None;
                 self.guide_key_focused = false;
                 self.settings_key_focused = None;
+                // Closing a panel abandons its in-flight key check.
+                self.pending_key_check = None;
                 Task::none()
             }
             Message::ToastShown(text) => {

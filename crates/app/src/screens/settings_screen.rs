@@ -232,21 +232,30 @@ fn persist_secret(app: &mut App, kind: ProviderKind, key: &str) {
 
 /// Persist a verified key, save settings, and re-sync the exported
 /// provider credentials (Python's `setting_changed` hook). Shared by
-/// the settings save and the key guide's Done click.
-pub(crate) fn persist_key(app: &mut App, kind: ProviderKind, key: &str) {
+/// the settings save and the key guide's Done click. Returns false
+/// when the settings save failed: the error is toasted and the
+/// credential sync is skipped, mirroring Python's `set_setting`
+/// raising before its `setting_changed` sync runs.
+pub(crate) fn persist_key(app: &mut App, kind: ProviderKind, key: &str) -> bool {
     let key = key.trim();
     if key.is_empty() {
-        return;
+        return false;
     }
     persist_secret(app, kind, key);
     if let Err(err) = app.settings.save() {
         tracing::warn!("failed to save provider key: {err}");
+        push_toast(
+            app,
+            format!("Failed to save the {} key.", provider_label(kind)),
+        );
+        return false;
     }
     if let Some(root) = app.steam_path.clone()
         && let Err(err) = sync_provider_credentials(&root, &app.settings)
     {
         tracing::warn!("failed to sync provider credentials: {err}");
     }
+    true
 }
 
 /// Clear a provider's secret(s) + dead flag, save, and re-sync —
@@ -266,6 +275,11 @@ fn remove_secret(app: &mut App, kind: ProviderKind) {
     }
     if let Err(err) = app.settings.save() {
         tracing::warn!("failed to save settings after removing provider key: {err}");
+        push_toast(
+            app,
+            format!("Failed to remove the {} key.", provider_label(kind)),
+        );
+        return;
     }
     if let Some(root) = app.steam_path.clone()
         && let Err(err) = sync_provider_credentials(&root, &app.settings)
@@ -314,6 +328,7 @@ pub(crate) fn toggle_flipped(app: &mut App, key: &'static str) -> Task<Message> 
     app.settings.set_bool(def.key, stored);
     if let Err(err) = app.settings.save() {
         tracing::warn!("failed to save setting {key}: {err}");
+        return Task::none();
     }
     if def.key == keys::ONLINEFIX_SHOW_PRESENCE
         && let Some(root) = app.steam_path.clone()
@@ -332,14 +347,18 @@ pub(crate) fn settings_key_input_changed(
     kind: ProviderKind,
     value: String,
 ) -> Task<Message> {
+    // Was the mask on screen before this edit? (saved + untouched)
+    let prev_was_mask = app.settings_panel.input_value(&app.settings, kind) == SAVED_KEY_MASK;
     let Some(row) = app.settings_panel.row_mut(kind) else {
         return Task::none();
     };
-    let value = if row.mask_active {
-        value
-            .strip_prefix(SAVED_KEY_MASK)
-            .map(str::to_string)
-            .unwrap_or(value)
+    // A first edit over the displayed mask keeps a bullet prefix in
+    // the widget value (append: mask + typed; backspace: mask minus
+    // one bullet). Strip the whole bullet run so the draft is only
+    // what the user actually typed — Python's focus handler clears
+    // the mask before typing for the same reason.
+    let value = if prev_was_mask && row.mask_active {
+        value.trim_start_matches('\u{2022}').to_string()
     } else {
         value
     };
@@ -415,6 +434,12 @@ pub(crate) fn settings_key_saved(
     if row.checking {
         return Task::none();
     }
+    // One check in flight at a time across both surfaces: starting a
+    // second would overwrite the pending slot and strand the first
+    // verdict (its key is gone; only kind+verdict ride back).
+    if app.pending_key_check.is_some() {
+        return Task::none();
+    }
     let value = value.trim().to_string();
     if value.is_empty() || value == SAVED_KEY_MASK {
         return focus_settings_input(app, kind);
@@ -459,11 +484,18 @@ pub(crate) fn key_check_finished(
     verdict: KeyVerdict,
 ) -> Task<Message> {
     let Some(pending) = app.pending_key_check.take() else {
+        // No check registered (its slot was cleared by a close path
+        // while the probe ran): drop the verdict, but unwedge the
+        // finished kind's checking flags so no surface spins forever.
+        clear_checking(app, kind);
         return Task::none();
     };
     if pending.kind != kind {
-        // A verdict for a different provider than the one in flight:
-        // drop it, keep waiting for the pending one.
+        // A verdict for a different provider than the one in flight
+        // (its slot was cleared + a new check started): drop it,
+        // keep waiting for the pending one, and unwedge the finished
+        // kind's checking flags on both surfaces.
+        clear_checking(app, kind);
         app.pending_key_check = Some(pending);
         return Task::none();
     }
@@ -474,12 +506,16 @@ pub(crate) fn key_check_finished(
             }
             match verdict {
                 KeyVerdict::Ok => {
-                    persist_key(app, kind, &pending.key);
-                    if let Some(row) = app.settings_panel.row_mut(kind) {
-                        row.draft.clear();
-                        row.mask_active = true;
+                    // Draft resets (back to the mask) and the success
+                    // toast fire only when the save actually landed;
+                    // persist_key toasts the failure itself.
+                    if persist_key(app, kind, &pending.key) {
+                        if let Some(row) = app.settings_panel.row_mut(kind) {
+                            row.draft.clear();
+                            row.mask_active = true;
+                        }
+                        push_toast(app, saved_toast(kind));
                     }
-                    push_toast(app, saved_toast(kind));
                 }
                 KeyVerdict::Rejected => push_toast(app, rejected_toast(kind)),
                 KeyVerdict::Unknown => push_toast(app, unknown_toast(kind)),
@@ -514,6 +550,21 @@ pub(crate) fn key_check_finished(
         }
     }
     Task::none()
+}
+
+/// Clear the `checking` flag for a provider on both surfaces
+/// (settings row + guide when it shows that provider). Used when a
+/// verdict lands with no matching pending check, so a superseded
+/// check can never wedge a spinner.
+fn clear_checking(app: &mut App, kind: ProviderKind) {
+    if let Some(row) = app.settings_panel.row_mut(kind) {
+        row.checking = false;
+    }
+    if let Some(guide) = &mut app.key_guide_state
+        && guide.kind == kind
+    {
+        guide.checking = false;
+    }
 }
 
 /// "Remove" on a provider key row: clear the secret + dead flag,
@@ -562,6 +613,7 @@ pub(crate) fn focus_targets(app: &App) -> Vec<FocusTarget> {
 pub(crate) fn panel_head(
     title: &str,
     message: Message,
+    back_disabled: bool,
     focused: bool,
 ) -> Element<'static, Message> {
     let p = theme::palette();
@@ -578,7 +630,10 @@ pub(crate) fn panel_head(
         left: 10.0,
     })
     .style(move |_theme: &iced::Theme, status: button::Status| {
-        let hovered = home::is_hovered(status);
+        // `.simple-back:disabled { opacity: .45 }`: at step 0 the
+        // guide's Back renders dimmed (muted text/border, no hover
+        // lift) while its click still closes, per the brief.
+        let hovered = home::is_hovered(status) && !back_disabled;
         button::Style {
             background: Some(iced::Background::Color(p.surface)),
             border: home::focus_ring(
@@ -623,6 +678,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let head = panel_head(
         "Settings",
         Message::ClosePanel,
+        false,
         app.focus_target == Some(FocusTarget::PanelClose),
     );
     let mut toggles = column![].spacing(0);
@@ -1345,5 +1401,172 @@ mod tests {
             }
         }
         assert!(seen_get_key, "tab order reaches Hubcap Get key");
+    }
+
+    #[test]
+    fn second_check_refused_while_one_is_pending() {
+        // Fix round 1: both starters refuse while any check is in
+        // flight, so the single pending slot is never overwritten.
+        let mut app = home_app(|_| {});
+        let _task = app.update(Message::SettingsKeySaved(Hubcap, "key-b".to_string()));
+        let pending = app.pending_key_check.as_ref().expect("check B pending");
+        assert_eq!(pending.kind, Hubcap);
+        assert_eq!(pending.key, "key-b");
+        assert!(app.settings_panel.hubcap.checking);
+
+        // A second settings save is refused: slot and flags untouched.
+        let _task = app.update(Message::SettingsKeySaved(Ryuu, "key-c".to_string()));
+        let pending = app.pending_key_check.as_ref().unwrap();
+        assert_eq!(pending.kind, Hubcap);
+        assert_eq!(pending.key, "key-b");
+        assert!(
+            !app.settings_panel.ryuu.checking,
+            "refused start sets no flag"
+        );
+
+        // The guide starter refuses too (guide state installed
+        // directly: `open_guide` clears pending by design, which is
+        // the close-side half of the same guard).
+        app.panel = Panel::KeyGuide(Ryuu);
+        app.key_guide_state = Some(crate::screens::key_guide::GuideState::new(Ryuu));
+        let _task = app.update(Message::GuideInputChanged("key-a".to_string()));
+        let _task = app.update(Message::GuideCheckPressed);
+        let pending = app.pending_key_check.as_ref().unwrap();
+        assert_eq!(pending.kind, Hubcap);
+        assert_eq!(pending.key, "key-b");
+        assert!(
+            !app.key_guide_state.as_ref().unwrap().checking,
+            "refused guide start sets no flag"
+        );
+        assert_eq!(app.settings.get_secret(keys::MORRENUS_KEY), None);
+
+        // The original check still resolves and persists normally.
+        let _task = app.update(Message::KeyCheckFinished(Hubcap, KeyVerdict::Ok));
+        assert_eq!(
+            app.settings.get_secret(keys::MORRENUS_KEY).as_deref(),
+            Some("key-b")
+        );
+        assert!(!app.settings_panel.hubcap.checking);
+    }
+
+    #[test]
+    fn stale_guide_verdict_after_close_never_persists_pending_key() {
+        // Fix round 1 regression: guide check A → close guide →
+        // settings save B → A's late Ok verdict must persist
+        // neither A (abandoned) nor B (unchecked by that verdict),
+        // and no checking flag may wedge.
+        let mut app = home_app(|_| {});
+        let _task = app.update(Message::OpenKeyGuide(Ryuu));
+        for _ in 0..3 {
+            let _task = app.update(Message::GuideNext);
+        }
+        let _task = app.update(Message::GuideInputChanged("key-a".to_string()));
+        let _task = app.update(Message::GuideCheckPressed);
+        assert_eq!(
+            app.pending_key_check.as_ref().expect("check A pending").key,
+            "key-a"
+        );
+        assert!(app.key_guide_state.as_ref().unwrap().checking);
+
+        // Closing the guide abandons the in-flight check.
+        let _task = app.update(Message::ClosePanel);
+        assert_eq!(app.panel, Panel::None);
+        assert!(app.key_guide_state.is_none());
+        assert!(app.pending_key_check.is_none(), "close cleared the slot");
+
+        // Settings save B registers in the freed slot.
+        let _task = app.update(Message::SettingsKeySaved(Hubcap, "key-b".to_string()));
+        assert_eq!(app.pending_key_check.as_ref().unwrap().key, "key-b");
+        assert!(app.settings_panel.hubcap.checking);
+
+        // A's late verdict (Ryuu) lands while B is pending: dropped
+        // as a mismatch — nothing persists, B stays pending, the
+        // finished kind's flags are cleared.
+        let _task = app.update(Message::KeyCheckFinished(Ryuu, KeyVerdict::Ok));
+        assert_eq!(
+            app.settings.ryuu_key(),
+            None,
+            "A was abandoned, never persisted"
+        );
+        assert_eq!(
+            app.settings.get_secret(keys::MORRENUS_KEY),
+            None,
+            "B must not be persisted by A's verdict"
+        );
+        assert_eq!(
+            app.pending_key_check.as_ref().expect("B still pending").key,
+            "key-b"
+        );
+        assert!(!app.settings_panel.ryuu.checking, "finished kind unwedged");
+
+        // B's own verdict persists B and clears its flag.
+        let _task = app.update(Message::KeyCheckFinished(Hubcap, KeyVerdict::Ok));
+        assert_eq!(
+            app.settings.get_secret(keys::MORRENUS_KEY).as_deref(),
+            Some("key-b")
+        );
+        assert!(!app.settings_panel.hubcap.checking);
+        assert_eq!(app.settings.ryuu_key(), None);
+    }
+
+    #[test]
+    fn save_failure_skips_sync_and_success_toast() {
+        // Fix round 1: a failed settings save must not run the
+        // credential sync or claim the key was saved.
+        let root = steam_root();
+        std::fs::write(root.join("steam.exe"), b"").unwrap();
+        std::fs::write(root.join("steamclient64.dll"), b"").unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        // A directory where settings.bin belongs makes every save
+        // fail at rename time (load tolerates it, warn-only).
+        std::fs::create_dir(data_dir.path().join("settings.bin")).unwrap();
+        let settings = test_settings(data_dir.path());
+        std::mem::forget(data_dir);
+        let mut app = App::with_settings_for_test(settings, Some(root.clone()));
+
+        let _task = app.update(Message::SettingsKeyInputChanged(Hubcap, "key".to_string()));
+        let _task = app.update(Message::SettingsKeySaved(Hubcap, "key".to_string()));
+        let _task = app.update(Message::KeyCheckFinished(Hubcap, KeyVerdict::Ok));
+
+        assert!(
+            app.toasts.iter().any(|t| t.text.contains("Failed to save")),
+            "failure toast expected: {:?}",
+            app.toasts
+        );
+        assert!(
+            !app.toasts.iter().any(|t| t.text.contains("key saved.")),
+            "no success toast on save failure: {:?}",
+            app.toasts
+        );
+        assert!(
+            !root.join("lumacore/provider_credentials.dat").exists(),
+            "credential sync skipped after failed save"
+        );
+        assert_eq!(
+            app.settings_panel.hubcap.draft, "key",
+            "draft retained for retry"
+        );
+        assert!(!app.settings_panel.hubcap.checking);
+    }
+
+    #[test]
+    fn mask_backspace_first_edit_strips_bullets() {
+        // Fix round 1: backspacing the shown mask as the first edit
+        // leaves 9 bullets in the widget value; the draft must be
+        // the (empty) suffix, not a bullet string that slips past
+        // the exact-mask save guard into a spurious check.
+        let mut app = home_app(|s| {
+            s.set_secret(keys::MORRENUS_KEY, "saved-key");
+        });
+        let nine_bullets = "\u{2022}".repeat(9);
+        let _task = app.update(Message::SettingsKeyInputChanged(Hubcap, nine_bullets));
+        assert_eq!(app.settings_panel.hubcap.draft, "");
+
+        let draft = app.settings_panel.hubcap.draft.clone();
+        let _task = app.update(Message::SettingsKeySaved(Hubcap, draft));
+        assert!(
+            app.pending_key_check.is_none(),
+            "empty draft after mask backspace spawns no check"
+        );
     }
 }
