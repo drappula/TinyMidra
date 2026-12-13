@@ -35,6 +35,7 @@ use neomidra_providers::{Availability, ProviderError, ProviderKind};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 /// Warning shown in-app when the picked folder is not a Steam root.
@@ -370,6 +371,11 @@ pub struct App {
     /// production opener spawns `cmd /C start`; tests substitute a
     /// recorder (Task 23's ready-screen test).
     pub url_opener: Arc<dyn Fn(&str) + Send + Sync>,
+    /// Provider-flow generation token (fix round 1): bumped on flow
+    /// start and on close, so a spawn stream captured under an older
+    /// flow drops its stale completions instead of misattributing
+    /// them to the next flow on the same provider.
+    pub provider_generation: Arc<AtomicU64>,
 }
 
 impl App {
@@ -423,6 +429,7 @@ impl App {
             provider: None,
             provider_key_focused: false,
             url_opener: default_url_opener(),
+            provider_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 

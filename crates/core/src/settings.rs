@@ -263,6 +263,14 @@ impl Settings {
         }
     }
 
+    /// The settings file this instance loaded from
+    /// (`<data_dir>/settings.bin`). Lets callers reload a fresh
+    /// instance from the same file, mirroring the web UI's
+    /// `loadProviderSettings` re-read.
+    pub fn file_path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn steam_path(&self) -> Option<PathBuf> {
         self.get_string(keys::STEAM_PATH)
             .filter(|s| !s.is_empty())

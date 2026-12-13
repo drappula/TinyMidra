@@ -45,11 +45,12 @@
 //!   wiring are transliterated anyway so the state machine stays
 //!   complete.
 //! - The hubcap dead-key reload (`loadProviderSettings` in
-//!   `onProviderTask`) reads the app's live `Settings` — the Rust
-//!   app owns the one settings instance, so there is no stale JS
-//!   cache to refresh from disk. The flag itself is written by the
-//!   startup key probe, exactly as in Python (the download bridge
-//!   never writes it).
+//!   `onProviderTask`) re-reads `Settings` from the app settings
+//!   file at failure time and adopts the fresh instance: the
+//!   startup probe writes its dead flag through its own instance,
+//!   so the app's live copy can be stale (fix round 1). The flag
+//!   itself is written by the startup key probe, exactly as in
+//!   Python (the download bridge never writes it).
 
 use crate::cover;
 use crate::screens::home::{self, SHELL_WIDTH};
@@ -70,6 +71,7 @@ use neomidra_providers::steam_search::SearchResult;
 use neomidra_providers::{Availability, ProviderError, ProviderKind};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Discord invite linked from the DRM warning (Python's
@@ -259,8 +261,31 @@ fn reset_focus(app: &mut App) {
     app.provider_key_focused = false;
 }
 
+/// Bump the flow generation token: any spawn stream captured under
+/// the previous value drops its messages from now on.
+fn bump_generation(app: &App) {
+    app.provider_generation.fetch_add(1, Ordering::SeqCst);
+}
+
 /// `setScreen`: push the current renderer, then show the next one.
+/// A not-found page with no next provider in the chain lands on
+/// Unavailable instead (`showNotFound`'s entry check,
+/// `simple.js:722-723`).
 fn set_screen(app: &mut App, next: ProviderScreen) {
+    let next = match next {
+        screen @ ProviderScreen::NotFound(_) => {
+            let has_next = app
+                .provider
+                .as_ref()
+                .is_some_and(|flow| flow.index + 1 < flow.chain.len());
+            if has_next {
+                screen
+            } else {
+                ProviderScreen::Unavailable
+            }
+        }
+        other => other,
+    };
     if let Some(flow) = &mut app.provider {
         if flow.screen_set {
             flow.back_stack.push(flow.screen);
@@ -274,6 +299,7 @@ fn set_screen(app: &mut App, next: ProviderScreen) {
 
 /// `beginProviderFlow` (settings are the app's live ones here).
 pub(crate) fn started(app: &mut App, result: SearchResult) -> Task<Message> {
+    bump_generation(app);
     app.home.pending_search_result = None;
     app.home.clicked_app_id = None;
     app.home.remove = None;
@@ -464,6 +490,14 @@ fn continue_after_failure(app: &mut App, source: ProviderKind) -> Task<Message> 
 /// Ryuu was attempted; `simple_check_hubcap` only with a saved key).
 fn enter_choices(app: &mut App) -> Task<Message> {
     set_screen(app, ProviderScreen::ProviderChoices);
+    kick_availability(app)
+}
+
+/// The one-shot availability kicks of `showProviderChoices`
+/// (`simple.js:583-590`), sent-guarded so re-renders (a choices
+/// round-trip through Back, `goBackScreen`) only fire checks that
+/// have not been sent yet.
+fn kick_availability(app: &mut App) -> Task<Message> {
     let (app_id, ryuu_needed, hubcap_needed, hubcap_key) = match &app.provider {
         Some(f) => (
             f.app_id.clone(),
@@ -562,6 +596,16 @@ pub(crate) fn add_game_finished(
                         ProviderKind::Hubcap => flow.hubcap_status = Availability::Missing,
                         _ => {}
                     }
+                }
+            }
+            if kind == ProviderKind::Hubcap {
+                // `loadProviderSettings` reload: the startup probe
+                // persists the dead flag through its own Settings
+                // instance, so the live copy here can be stale.
+                // Adopt a fresh instance from the settings file
+                // before the dead check, like the JS callback does.
+                if let Some(dir) = app.settings.file_path().parent() {
+                    app.settings = Settings::load(dir);
                 }
             }
             if kind == ProviderKind::Hubcap && app.settings.is_key_dead(keys::HUBCAP_KEY_DEAD) {
@@ -701,14 +745,24 @@ pub(crate) fn provider_back(app: &mut App) -> Task<Message> {
                 }
             }
             reset_focus(app);
-            Task::none()
+            // Re-rendering the choices re-kicks any unsent
+            // availability checks (`showProviderChoices` entry,
+            // reached via `goBackScreen` in the JS).
+            if screen == ProviderScreen::ProviderChoices {
+                kick_availability(app)
+            } else {
+                Task::none()
+            }
         }
         None => close_flow(app),
     }
 }
 
-/// `closeProviderFlow`: drop the cascade and return Home.
+/// `closeProviderFlow`: drop the cascade and return Home. The
+/// generation bump orphans any still-running spawn stream from
+/// this flow, so its late completion cannot land on a later flow.
 pub(crate) fn close_flow(app: &mut App) -> Task<Message> {
+    bump_generation(app);
     app.provider = None;
     app.home.pending_search_result = None;
     app.home.clicked_app_id = None;
@@ -780,7 +834,39 @@ fn spawn_add_game_task(app: &App, kind: ProviderKind) -> Task<Message> {
             );
             receiver
         });
-    Task::stream(stream)
+    // Capture the flow generation at spawn: if the flow is closed
+    // and a new one started (same provider kind included) before
+    // the worker finishes, its late progress/completion is stale
+    // and dropped here instead of landing on the new flow.
+    let generation = app.provider_generation.clone();
+    let captured = generation.load(Ordering::SeqCst);
+    Task::stream(generation_guard(stream, generation, captured))
+}
+
+/// Drop every item produced under a superseded flow generation.
+/// The token bumps on flow start and on close, so completions
+/// from a closed flow can never be forwarded into `App::update`
+/// (where the generation is no longer visible — the messages
+/// carry no app id by design).
+fn generation_guard(
+    stream: impl iced::futures::Stream<Item = Message> + Send + 'static,
+    generation: Arc<AtomicU64>,
+    captured: u64,
+) -> impl iced::futures::Stream<Item = Message> + Send + 'static {
+    let mut stream = Box::pin(stream);
+    iced::futures::stream::poll_fn(move |cx| {
+        loop {
+            match stream.as_mut().poll_next(cx) {
+                std::task::Poll::Ready(Some(message)) => {
+                    if generation.load(Ordering::SeqCst) == captured {
+                        return std::task::Poll::Ready(Some(message));
+                    }
+                    // Stale: drop and poll again for the next item.
+                }
+                other => return other,
+            }
+        }
+    })
 }
 
 fn spawn_add_game_thread(
@@ -824,14 +910,6 @@ fn spawn_add_game_thread(
     });
 }
 
-/// Whether a ranked choice renders disabled (attempted, or known
-/// missing on its provider) — the JS `aria-disabled` rows.
-fn choice_disabled(flow: &ProviderFlowState, kind: ProviderKind) -> bool {
-    flow.attempted.contains(&kind)
-        || (kind == ProviderKind::Ryuu && flow.ryuu_status == Availability::Missing)
-        || (kind == ProviderKind::Hubcap && flow.hubcap_status == Availability::Missing)
-}
-
 fn choice_get_key(settings: &Settings, kind: ProviderKind) -> bool {
     match kind {
         ProviderKind::Hubcap => !has_hubcap_key(settings),
@@ -861,9 +939,10 @@ pub(crate) fn focus_targets(app: &App) -> Vec<FocusTarget> {
         }
         ProviderScreen::ProviderChoices => {
             for kind in rank_choices(&flow.attempted, flow.ryuu_status, flow.hubcap_status) {
-                if !choice_disabled(flow, kind) {
-                    targets.push(FocusTarget::ProviderChoice(kind));
-                }
+                // Disabled (aria-disabled) rows stay in the tab
+                // order in the JS (`tabindex=0`); activation is
+                // inert via `provider_chosen`'s guards.
+                targets.push(FocusTarget::ProviderChoice(kind));
                 if choice_get_key(&app.settings, kind) {
                     targets.push(FocusTarget::ProviderGetKey(kind));
                 }
@@ -1837,13 +1916,26 @@ mod tests {
 
     #[test]
     fn dead_hubcap_key_reprompts() {
-        let mut app = started_app(false, |s| {
-            s.set_secret(keys::MORRENUS_KEY, "hub-key");
-        });
+        // Built on a kept-alive data dir so a SECOND Settings
+        // instance (the startup probe, `probe.rs`) can persist the
+        // dead flag to the same file the app instance loaded from.
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = test_settings(dir.path());
+        settings.set_secret(keys::MORRENUS_KEY, "hub-key");
+        settings.save().unwrap();
+        let steam_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(steam_dir.path().join("steamapps")).unwrap();
+        let mut app = App::with_settings_for_test(settings, Some(steam_dir.path().to_path_buf()));
+        let _task = app.update(Message::ProviderStarted(result("400", "Portal", false)));
         assert_eq!(flow(&app).screen, ProviderScreen::Searching(Hubcap));
-        // The startup-probe dead flag is in settings by the time the
-        // finished download reloads them (simple.js `onProviderTask`).
-        app.settings.set_bool(keys::HUBCAP_KEY_DEAD, true);
+
+        // The probe's instance writes the flag + saves; the app's
+        // live copy stays stale (the reload must pick it up, like
+        // `loadProviderSettings` in simple.js `onProviderTask`).
+        let mut probe = test_settings(dir.path());
+        probe.set_bool(keys::HUBCAP_KEY_DEAD, true);
+        probe.save().unwrap();
+        assert!(!app.settings.is_key_dead(keys::HUBCAP_KEY_DEAD));
 
         let _task = app.update(Message::AddGameFinished(
             Hubcap,
@@ -2030,13 +2122,42 @@ mod tests {
         ));
         assert_eq!(flow(&app).screen, ProviderScreen::ProviderChoices);
 
-        // Back, then the ranked choices (Ryuu before Hubcap at equal
-        // unknown rank; attempted Free is disabled and skipped).
+        // Back, then each ranked choice with its Get-key button
+        // (Ryuu before Hubcap at equal unknown rank). The attempted
+        // Free row is disabled but stays in the tab order, like the
+        // JS `tabindex=0` + aria-disabled rows.
+        for expected in [
+            FocusTarget::ProviderBack,
+            FocusTarget::ProviderChoice(Ryuu),
+            FocusTarget::ProviderGetKey(Ryuu),
+            FocusTarget::ProviderChoice(Hubcap),
+            FocusTarget::ProviderGetKey(Hubcap),
+            FocusTarget::ProviderChoice(Free),
+        ] {
+            let _task = app.update(Message::FocusNext);
+            assert_eq!(app.focus_target, Some(expected));
+        }
+
+        // Activating the disabled row is inert.
+        let _task = app.update(Message::ActivateFocused);
+        assert_eq!(flow(&app).screen, ProviderScreen::ProviderChoices);
+
         let _task = app.update(Message::FocusNext);
-        assert_eq!(app.focus_target, Some(FocusTarget::ProviderBack));
+        assert_eq!(app.focus_target, Some(FocusTarget::ProviderCancel));
+        let _task = app.update(Message::ActivateFocused);
+        assert!(app.provider.is_none());
+        assert_eq!(app.screen, Screen::Home);
+
+        // A fresh flow: activating an enabled choice runs it (here
+        // Ryuu is keyless, so its key prompt opens).
+        let mut app = started_app(false, |_| {});
+        let _task = app.update(Message::AddGameFinished(
+            Free,
+            Err(ProviderError::SourceEmpty),
+        ));
+        let _task = app.update(Message::FocusNext);
         let _task = app.update(Message::FocusNext);
         assert_eq!(app.focus_target, Some(FocusTarget::ProviderChoice(Ryuu)));
-
         let _task = app.update(Message::ActivateFocused);
         assert_eq!(flow(&app).screen, ProviderScreen::KeyPrompt(Ryuu));
     }
@@ -2050,5 +2171,87 @@ mod tests {
         let _task = app.update(Message::ProviderNext);
         // Hubcap is next in the chain and keyless: its key prompt.
         assert_eq!(flow(&app).screen, ProviderScreen::KeyPrompt(Hubcap));
+    }
+
+    #[test]
+    fn not_found_without_next_becomes_unavailable() {
+        let mut app = started_app(false, |_| {});
+        if let Some(flow) = &mut app.provider {
+            flow.index = flow.chain.len() - 1;
+        }
+        // `showNotFound` entry check (simple.js:722-723): no next
+        // provider in the chain lands on Unavailable instead.
+        set_screen(&mut app, ProviderScreen::NotFound(Ryuu));
+        assert_eq!(flow(&app).screen, ProviderScreen::Unavailable);
+    }
+
+    #[test]
+    fn back_to_choices_rekicks_availability() {
+        let mut app = started_app(false, |_| {});
+        let _task = app.update(Message::AddGameFinished(
+            Free,
+            Err(ProviderError::SourceEmpty),
+        ));
+        assert_eq!(flow(&app).screen, ProviderScreen::ProviderChoices);
+        assert!(flow(&app).ryuu_check_sent, "entry kicked Ryuu");
+
+        // Simulate unsent checks with the choices page on the back
+        // stack under a searching page; popping to it re-renders
+        // the choices (`goBackScreen`) and re-kicks.
+        if let Some(flow) = &mut app.provider {
+            flow.ryuu_check_sent = false;
+            flow.screen = ProviderScreen::Searching(Free);
+            flow.back_stack = vec![ProviderScreen::ProviderChoices];
+        }
+        let _task = app.update(Message::ProviderBack);
+        assert_eq!(flow(&app).screen, ProviderScreen::ProviderChoices);
+        assert!(flow(&app).ryuu_check_sent, "pop re-kicked the Ryuu check");
+    }
+
+    #[test]
+    fn stale_completion_dropped_after_flow_restart() {
+        let mut app = started_app(false, |_| {});
+        let generation = app.provider_generation.clone();
+        let captured = generation.load(Ordering::SeqCst);
+        use iced::futures::channel::mpsc;
+        let (mut tx, rx) = mpsc::channel::<Message>(16);
+        let mut stream = generation_guard(rx, generation, captured);
+
+        // A completion from the current generation passes through.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tx.try_send(Message::InstallProgress(
+            neomidra_providers::install::InstallStep::Registering,
+        ))
+        .unwrap();
+        let first = runtime.block_on(stream.by_ref().next());
+        assert!(matches!(
+            first,
+            Some(Message::InstallProgress(
+                neomidra_providers::install::InstallStep::Registering
+            ))
+        ));
+
+        // Close the flow and start a new one on the same provider:
+        // the old stream's late completion (the spawn thread
+        // forwards unconditionally) must be dropped by the guard
+        // instead of landing on the new flow.
+        let _task = app.update(Message::ProviderCancel);
+        assert!(app.provider.is_none());
+        let _task = app.update(Message::ProviderStarted(result("400", "Portal", false)));
+        assert_eq!(flow(&app).screen, ProviderScreen::Searching(Free));
+
+        tx.try_send(Message::AddGameFinished(Free, Ok(()))).unwrap();
+        tx.try_send(Message::InstallProgress(
+            neomidra_providers::install::InstallStep::Lua,
+        ))
+        .unwrap();
+        drop(tx);
+        let rest: Vec<Message> = runtime.block_on(stream.collect());
+        assert!(rest.is_empty(), "stale completions dropped by the guard");
+        assert_eq!(flow(&app).screen, ProviderScreen::Searching(Free));
+        assert!(flow(&app).attempted.is_empty());
     }
 }
