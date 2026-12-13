@@ -64,6 +64,10 @@ impl Metadata {
     /// all datasets) plus any caches takes seconds, mirroring Python's
     /// parse-once memoization in `load_provider`/`ensure_loaded`.
     pub fn load(data_dir: &Path) -> Metadata {
+        tracing::debug!(
+            "datasets: loading metadata (embedded seeds + cache under {})",
+            data_dir.display()
+        );
         let mut md = Metadata::default();
         let store_dir = data_dir.join("store_metadata");
 
@@ -133,6 +137,13 @@ impl Metadata {
             }
         }
 
+        tracing::debug!(
+            "datasets: loaded ({} games, {} names, {} ryuu flags, {} depot keys)",
+            md.games.len(),
+            md.names.len(),
+            md.ryuu_drm.len(),
+            md.depot_keys.len()
+        );
         md
     }
 
@@ -546,6 +557,7 @@ fn provider_update_due(settings: &Settings, now: i64) -> bool {
 /// is the timer's job).
 pub async fn maybe_refresh(http: &reqwest::Client, data_dir: &Path, settings: &mut Settings) {
     if !provider_update_due(settings, now_epoch()) {
+        tracing::debug!("datasets: provider DB refresh not due; skipping");
         return;
     }
     let urls: Vec<String> = PROVIDER_URLS.iter().map(|u| u.to_string()).collect();
@@ -558,6 +570,10 @@ async fn maybe_refresh_with_urls(
     settings: &mut Settings,
     urls: &[String],
 ) {
+    tracing::debug!(
+        "datasets: provider DB refresh starting ({} source(s))",
+        urls.len()
+    );
     let attempted_at = now_epoch();
     let mut errors: Vec<String> = Vec::new();
     for url in urls {
@@ -566,13 +582,27 @@ async fn maybe_refresh_with_urls(
                 let target = provider_cache_path(data_dir);
                 match atomic_write_provider_cache(&target, &cleaned) {
                     Ok(()) => {
+                        tracing::debug!(
+                            "datasets: provider DB refreshed from {url} ({} entries) -> {}",
+                            cleaned.len(),
+                            target.display()
+                        );
                         record_provider_update_attempt(settings, attempted_at, true, "");
                         return;
                     }
-                    Err(err) => errors.push(format!("{}: {err}", target.display())),
+                    Err(err) => {
+                        tracing::debug!(
+                            "datasets: could not write provider DB cache {}: {err}",
+                            target.display()
+                        );
+                        errors.push(format!("{}: {err}", target.display()));
+                    }
                 }
             }
-            Err(err) => errors.push(format!("{url}: {err}")),
+            Err(err) => {
+                tracing::debug!("datasets: provider DB fetch from {url} failed: {err}");
+                errors.push(format!("{url}: {err}"));
+            }
         }
     }
     let error = errors
@@ -581,6 +611,9 @@ async fn maybe_refresh_with_urls(
         .cloned()
         .collect::<Vec<_>>()
         .join("; ");
+    if !error.is_empty() {
+        tracing::warn!("datasets: provider DB refresh failed: {error}");
+    }
     record_provider_update_attempt(settings, attempted_at, false, &error);
 }
 

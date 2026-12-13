@@ -146,16 +146,31 @@ pub fn install_lua_to_steam(
     bundle: &LuaBundle,
     progress: &(dyn Fn(InstallStep) + Sync),
 ) -> Result<(), InstallError> {
+    tracing::debug!(
+        "install: installing bundle for app {app_id} ({} manifest(s), {} depot key(s)) under {}",
+        bundle.manifests.len(),
+        bundle.depot_keys.len(),
+        steam_path.display()
+    );
     // Validate everything before writing anything: HTML error
     // pages saved as manifests must never reach the Steam tree.
     if !is_digit_str(app_id) {
+        tracing::debug!("install: rejected invalid app id {app_id:?}");
         return Err(InstallError::InvalidAppId(app_id.to_string()));
     }
     for manifest in &bundle.manifests {
         if !is_plain_file_name(&manifest.name) {
+            tracing::debug!(
+                "install: rejected manifest with unsafe name {:?}",
+                manifest.name
+            );
             return Err(InstallError::InvalidManifestName(manifest.name.clone()));
         }
         if !has_manifest_magic(&manifest.bytes) {
+            tracing::debug!(
+                "install: rejected manifest {:?} without manifest magic",
+                manifest.name
+            );
             return Err(InstallError::InvalidManifest {
                 name: manifest.name.clone(),
             });
@@ -185,6 +200,10 @@ pub fn install_lua_to_steam(
             let mirror = config_depotcache.join(&manifest.name);
             fs::write(&mirror, &manifest.bytes).map_err(|e| io_error(&mirror, e))?;
         }
+        tracing::debug!(
+            "install: wrote {} manifest(s) to depotcache + config mirror",
+            bundle.manifests.len()
+        );
     }
     progress(InstallStep::Manifests);
 
@@ -260,6 +279,10 @@ fn register_depot_keys(
     steam_path: &Path,
     depot_keys: &HashMap<String, [u8; 32]>,
 ) -> Result<(), InstallError> {
+    tracing::debug!(
+        "install: registering {} depot key(s) in config.vdf",
+        depot_keys.len()
+    );
     let config_dir = steam_path.join("config");
     let vdf_file = config_dir.join("config.vdf");
     let backup_file = config_dir.join("config.vdf.backup");
@@ -276,7 +299,13 @@ fn register_depot_keys(
             })?;
             (Some(bytes), doc)
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (None, VdfValue::Table(Vec::new())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            tracing::debug!(
+                "install: no config.vdf at {}; starting from an empty document",
+                vdf_file.display()
+            );
+            (None, VdfValue::Table(Vec::new()))
+        }
         Err(e) => return Err(io_error(&vdf_file, e)),
     };
 
@@ -299,21 +328,28 @@ fn register_depot_keys(
         added = true;
     }
     if !added {
+        tracing::debug!("install: no new depot keys; config.vdf left unchanged");
         return Ok(());
     }
 
     // Back up the original before overwriting (Python copies
     // `config.vdf.backup` up front and only warns on failure).
     if let Some(bytes) = &original {
-        if let Err(e) = fs::write(&backup_file, bytes) {
-            tracing::warn!(
-                "could not back up config.vdf to {}: {e}",
-                backup_file.display()
-            );
+        match fs::write(&backup_file, bytes) {
+            Ok(()) => {
+                tracing::debug!("install: backed up config.vdf to {}", backup_file.display());
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "could not back up config.vdf to {}: {e}",
+                    backup_file.display()
+                );
+            }
         }
     }
     fs::create_dir_all(&config_dir).map_err(|e| io_error(&config_dir, e))?;
     fs::write(&vdf_file, vdf::render(&doc)).map_err(|e| io_error(&vdf_file, e))?;
+    tracing::debug!("install: config.vdf rewritten with new depot keys");
     Ok(())
 }
 

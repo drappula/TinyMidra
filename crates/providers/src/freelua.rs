@@ -148,6 +148,7 @@ pub(crate) async fn fetch_bundle_free_at(
             "freelua: invalid app id {app_id:?}"
         )));
     }
+    tracing::debug!("freelua: starting free-provider cascade for app {app_id}");
 
     // Step 1: trionine-built Lua from steamcmd info + the depotkey
     // dump, with Metadata filling depots the dump lacks. The dump
@@ -161,12 +162,16 @@ pub(crate) async fn fetch_bundle_free_at(
             bundle.manifests = seed_pins(http, endpoints, app_id, &pins).await;
             return Ok(bundle);
         }
+        tracing::debug!(
+            "freelua: steamcmd/trionine step built no usable lua for {app_id}; trying next source"
+        );
     }
 
     // Step 2: revobd pre-built zip (lua + real manifest files).
     if let Some(bundle) = fetch_revobd(http, &endpoints.revobd_template, app_id).await {
         return Ok(bundle);
     }
+    tracing::debug!("freelua: revobd step missed for {app_id}; trying ManifestHub branch luas");
 
     // Steps 3-4: ManifestHub / ManifestHub3 branch Luas.
     for template in &endpoints.mh_lua_templates {
@@ -220,13 +225,24 @@ async fn fetch_steamcmd_info(
             return None;
         }
     };
-    if data.get("status").and_then(|value| value.as_str()) != Some("success") {
-        return None;
+    match data.get("status").and_then(|value| value.as_str()) {
+        Some("success") => {}
+        other => {
+            tracing::debug!("freelua steamcmd info status {other:?} for {app_id}; falling through");
+            return None;
+        }
     }
-    let apps = data.get("data").and_then(|value| value.as_object())?;
-    apps.get(app_id)
-        .and_then(|value| value.as_object())
-        .cloned()
+    let Some(apps) = data.get("data").and_then(|value| value.as_object()) else {
+        tracing::debug!("freelua steamcmd info for {app_id} carries no data object");
+        return None;
+    };
+    match apps.get(app_id).and_then(|value| value.as_object()) {
+        Some(info) => Some(info.clone()),
+        None => {
+            tracing::debug!("freelua steamcmd info has no entry for {app_id}");
+            None
+        }
+    }
 }
 
 /// `_trionine_depotkeys` fetch half: HTTP 200 JSON object only;
@@ -243,6 +259,7 @@ async fn fetch_trionine_keys(http: &reqwest::Client, url: &str) -> HashMap<Strin
         }
     };
     if response.status().as_u16() != 200 {
+        tracing::debug!("freelua trionine key dump returned {}", response.status());
         return HashMap::new();
     }
     let data: serde_json::Value = match response.json().await {
@@ -253,6 +270,7 @@ async fn fetch_trionine_keys(http: &reqwest::Client, url: &str) -> HashMap<Strin
         }
     };
     let Some(object) = data.as_object() else {
+        tracing::debug!("freelua trionine key dump is not a JSON object");
         return HashMap::new();
     };
     let mut keys = HashMap::new();
@@ -341,6 +359,9 @@ fn build_trionine_lua(
     }
 
     if !lines.iter().any(|line| line.contains(",0,\"")) {
+        tracing::debug!(
+            "freelua: no depot key available for any depot of {app_id}; built lua unusable"
+        );
         return None;
     }
     Some((format!("{}\n", lines.join("\n")), pins))
@@ -403,6 +424,7 @@ async fn fetch_revobd(http: &reqwest::Client, template: &str, app_id: &str) -> O
         }
     };
     if response.status().as_u16() != 200 {
+        tracing::debug!("freelua revobd returned {} for {app_id}", response.status());
         return None;
     }
     let bytes = match response.bytes().await {
@@ -413,6 +435,7 @@ async fn fetch_revobd(http: &reqwest::Client, template: &str, app_id: &str) -> O
         }
     };
     if bytes.is_empty() {
+        tracing::debug!("freelua revobd returned an empty body for {app_id}");
         return None;
     }
     let bundle = match bundle_from_zip_bytes(&bytes) {
@@ -447,6 +470,10 @@ async fn fetch_mh_lua_text(http: &reqwest::Client, template: &str, app_id: &str)
         }
     };
     if response.status().as_u16() != 200 {
+        tracing::debug!(
+            "freelua branch lua at {url} returned {} for {app_id}",
+            response.status()
+        );
         return None;
     }
     let text = match response.text().await {
@@ -459,6 +486,7 @@ async fn fetch_mh_lua_text(http: &reqwest::Client, template: &str, app_id: &str)
     if text.trim_start().starts_with("addappid") {
         Some(text)
     } else {
+        tracing::debug!("freelua branch lua at {url} for {app_id} is not addappid-led lua");
         None
     }
 }
@@ -474,6 +502,12 @@ pub(crate) async fn seed_pins(
     app_id: &str,
     pins: &[(String, String)],
 ) -> Vec<ManifestFile> {
+    if !pins.is_empty() {
+        tracing::debug!(
+            "freelua: seeding {} pinned manifest(s) for app {app_id}",
+            pins.len()
+        );
+    }
     let mut manifests = Vec::new();
     for (depot_id, gid) in pins {
         for template in &endpoints.seed_mirror_templates {
@@ -493,6 +527,10 @@ pub(crate) async fn seed_pins(
                 }
             };
             if response.status().as_u16() != 200 {
+                tracing::debug!(
+                    "freelua seed mirror {url} returned {} for {depot_id}_{gid}",
+                    response.status()
+                );
                 continue;
             }
             let bytes = match response.bytes().await {
@@ -503,14 +541,26 @@ pub(crate) async fn seed_pins(
                 }
             };
             if bytes.is_empty() || bytes.len() > MAX_SEED_BYTES {
+                tracing::debug!(
+                    "freelua seed from {url} for {depot_id}_{gid} rejected: {} bytes (empty or over the {MAX_SEED_BYTES}-byte cap)",
+                    bytes.len()
+                );
                 continue;
             }
-            if let Some(data) = decode_seeded_manifest(&bytes, depot_id, gid) {
-                manifests.push(ManifestFile {
-                    name: format!("{depot_id}_{gid}.manifest"),
-                    bytes: data,
-                });
-                break;
+            match decode_seeded_manifest(&bytes, depot_id, gid) {
+                Some(data) => {
+                    tracing::debug!("freelua: seeded {depot_id}_{gid}.manifest from {url}");
+                    manifests.push(ManifestFile {
+                        name: format!("{depot_id}_{gid}.manifest"),
+                        bytes: data,
+                    });
+                    break;
+                }
+                None => {
+                    tracing::debug!(
+                        "freelua seed from {url} rejected for {depot_id}_{gid}: not a valid manifest"
+                    );
+                }
             }
         }
     }

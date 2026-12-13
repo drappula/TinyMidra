@@ -130,6 +130,10 @@ pub(crate) async fn add_game_at(
     freelua_endpoints: &FreeluaEndpoints,
 ) -> Result<(), ProviderError> {
     let app_id = app_id.trim();
+    tracing::debug!(
+        "add_game: fetching {source:?} bundle for app {app_id} (steam under {})",
+        ctx.steam_path.display()
+    );
 
     // Fetch. Keyed sources resolve their key from settings first:
     // a missing/blank key is KeyRejected before any HTTP (the
@@ -139,26 +143,38 @@ pub(crate) async fn add_game_at(
             fetch_bundle_free_at(http, metadata, app_id, freelua_endpoints).await?
         }
         ProviderKind::Hubcap => {
-            let key = configured_key(ctx.settings.get_secret(keys::MORRENUS_KEY))
-                .ok_or(ProviderError::KeyRejected)?;
+            let Some(key) = configured_key(ctx.settings.get_secret(keys::MORRENUS_KEY)) else {
+                tracing::debug!("add_game: no Hubcap key configured for app {app_id}");
+                return Err(ProviderError::KeyRejected);
+            };
             HubcapClient { http }
                 .fetch_bundle_at(hubcap_base, &key, app_id)
                 .await?
         }
         ProviderKind::Ryuu => {
-            let key = configured_key(ctx.settings.ryuu_key()).ok_or(ProviderError::KeyRejected)?;
+            let Some(key) = configured_key(ctx.settings.ryuu_key()) else {
+                tracing::debug!("add_game: no Ryuu key configured for app {app_id}");
+                return Err(ProviderError::KeyRejected);
+            };
             RyuuClient { http }
                 .fetch_bundle_at(ryuu_base, &key, app_id)
                 .await?
         }
         ProviderKind::DepotBox => {
-            let key = configured_key(ctx.settings.get_secret(keys::DEPOTBOX_KEY))
-                .ok_or(ProviderError::KeyRejected)?;
+            let Some(key) = configured_key(ctx.settings.get_secret(keys::DEPOTBOX_KEY)) else {
+                tracing::debug!("add_game: no DepotBox key configured for app {app_id}");
+                return Err(ProviderError::KeyRejected);
+            };
             DepotBoxClient { http }
                 .fetch_bundle_at(depotbox_base, &key, app_id)
                 .await?
         }
     };
+    tracing::debug!(
+        "add_game: fetched {source:?} bundle for app {app_id} ({} manifest(s), {} depot key(s))",
+        bundle.manifests.len(),
+        bundle.depot_keys.len()
+    );
 
     // Python `_seed_missing_manifests` (Ryuu save / DepotBox): seed
     // pinned manifests a bare-Lua bundle lacks, best-effort.
@@ -167,14 +183,19 @@ pub(crate) async fn add_game_at(
     }
 
     // Identity-gate every manifest (keyed ones also decrypt-validate).
-    validate_manifests(&bundle)?;
+    validate_manifests(&bundle).map_err(|err| {
+        tracing::debug!("add_game: bundle validation failed for app {app_id}: {err}");
+        err
+    })?;
 
     // Snapshot the previously-registered state before install
     // overwrites the on-disk Lua (the bridges' ordering).
     let was_registered = steam_game_has_pins(ctx.steam_path, app_id);
 
-    install_lua_to_steam(ctx.steam_path, app_id, &bundle, progress)
-        .map_err(|err| ProviderError::Transport(err.to_string()))?;
+    install_lua_to_steam(ctx.steam_path, app_id, &bundle, progress).map_err(|err| {
+        tracing::debug!("add_game: install failed for app {app_id}: {err}");
+        ProviderError::Transport(err.to_string())
+    })?;
 
     // Fold Python's auto_enable_new_games_enabled() gate (Windows
     // only — always true in this Windows-only port — and absent
@@ -188,6 +209,10 @@ pub(crate) async fn add_game_at(
     let outcome = update_pins::apply_new_game_update_default(ctx.steam_path, app_id, enabled);
     if outcome.ok && outcome.target_found {
         tracing::info!("Auto Update enabled for new game {app_id}.");
+    } else if outcome.errors.is_empty() {
+        tracing::debug!(
+            "add_game: new-game update default not applied for app {app_id} (enabled={enabled}, was_registered={was_registered})"
+        );
     }
     // The bridges swallow apply failures (debug log only, per
     // download_bridge.py's exception handler): the install above
@@ -233,7 +258,16 @@ async fn seed_missing_manifests(
     if missing.is_empty() {
         return;
     }
+    tracing::debug!(
+        "add_game: seeding {} missing pinned manifest(s) for app {app_id}",
+        missing.len()
+    );
     let seeded = seed_pins(http, endpoints, app_id, &missing).await;
+    tracing::debug!(
+        "add_game: seeded {} of {} missing manifest(s) for app {app_id}",
+        seeded.len(),
+        missing.len()
+    );
     bundle.manifests.extend(seeded);
 }
 
@@ -392,7 +426,13 @@ fn lua_has_pins(path: &Path) -> bool {
     // `_read_text` utf-8-sig/cp1252 chain cannot hide them either).
     match std::fs::read(path) {
         Ok(bytes) => text_has_pin(&decode_lua_lossy(&bytes)),
-        Err(_) => false,
+        Err(err) => {
+            tracing::debug!(
+                "add_game: could not read {} for pin check: {err}",
+                path.display()
+            );
+            false
+        }
     }
 }
 
@@ -450,14 +490,29 @@ fn lua_candidates(root: &Path) -> Vec<PathBuf> {
                 .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("lua"))
                 .unwrap_or(false)
     };
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::debug!(
+                "add_game: could not list {} for pin check: {err}",
+                root.display()
+            );
+            return Vec::new();
+        }
     };
     let entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     let mut out: Vec<PathBuf> = entries.iter().filter(|p| is_lua_file(p)).cloned().collect();
     for dir in entries.iter().filter(|p| p.is_dir()) {
-        if let Ok(sub) = std::fs::read_dir(dir) {
-            out.extend(sub.flatten().map(|e| e.path()).filter(|p| is_lua_file(p)));
+        match std::fs::read_dir(dir) {
+            Ok(sub) => {
+                out.extend(sub.flatten().map(|e| e.path()).filter(|p| is_lua_file(p)));
+            }
+            Err(err) => {
+                tracing::debug!(
+                    "add_game: could not list {} for pin check: {err}",
+                    dir.display()
+                );
+            }
         }
     }
     out
@@ -470,6 +525,10 @@ fn steam_game_has_pins(steam_path: &Path, app_id: &str) -> bool {
     }
     let root = steam_path.join("config").join("stplug-in");
     if !root.is_dir() {
+        tracing::debug!(
+            "add_game: no stplug-in dir at {}; app {target} reads as not previously registered",
+            root.display()
+        );
         return false;
     }
     let wanted = format!("{target}.lua");
@@ -489,8 +548,15 @@ fn steam_game_has_pins(steam_path: &Path, app_id: &str) -> bool {
         if !looks_like_game_lua(path) {
             return false;
         }
-        let Ok(bytes) = std::fs::read(path) else {
-            return false;
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::debug!(
+                    "add_game: could not read {} for pin sweep: {err}",
+                    path.display()
+                );
+                return false;
+            }
         };
         let text = decode_lua_lossy(&bytes);
         app_id_from_lua(path, &text) == target && text_has_pin(&text)

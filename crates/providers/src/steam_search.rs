@@ -130,12 +130,16 @@ async fn resolve_app_id_at(
     // equivalent when called directly.
     let query = query.trim();
     if query.is_empty() || query.len() > 10 || !query.bytes().all(|b| b.is_ascii_digit()) {
+        tracing::debug!("simple search: query {query:?} is not a numeric app id; skipping resolve");
         return Vec::new();
     }
     // `str(int(query))` normalization (leading zeros dropped).
     let numeric: u64 = match query.parse() {
         Ok(n) => n,
-        Err(_) => return Vec::new(),
+        Err(err) => {
+            tracing::debug!("simple search: app id {query:?} unparseable ({err}); skipping");
+            return Vec::new();
+        }
     };
     let app_id = numeric.to_string();
     let id_u32 = u32::try_from(numeric).ok();
@@ -237,9 +241,11 @@ async fn fetch_app_name(http: &reqwest::Client, base_url: &str, app_id: &str) ->
         }
     };
     let Some(entry) = json.get(app_id) else {
+        tracing::debug!("simple search: appdetails has no entry for {app_id}");
         return String::new();
     };
     if !entry.get("success").map(py_bool).unwrap_or(false) {
+        tracing::debug!("simple search: appdetails reports no success for {app_id}");
         return String::new();
     }
     // `str((entry.get("data") or {}).get("name") or "").strip()`; a
@@ -247,7 +253,17 @@ async fn fetch_app_name(http: &reqwest::Client, base_url: &str, app_id: &str) ->
     // leaving the name empty — same outcome here.
     let name = match entry.get("data") {
         Some(data) if py_bool(data) && data.is_object() => py_str_or(data.get("name")),
-        _ => String::new(),
+        other => {
+            tracing::debug!(
+                "simple search: appdetails data for {app_id} is {}, name unreadable",
+                if other.is_none() {
+                    "absent"
+                } else {
+                    "not an object"
+                }
+            );
+            String::new()
+        }
     };
     name.trim().to_string()
 }

@@ -175,6 +175,14 @@ fn read_member_bounded(
 /// failure (Python's `read_lua_from_zip` returning `None`), never
 /// as a catalog miss.
 pub(crate) fn bundle_from_zip_bytes(bytes: &[u8]) -> Result<LuaBundle, ProviderError> {
+    let result = bundle_from_zip_bytes_inner(bytes);
+    if let Err(err) = &result {
+        tracing::debug!("provider bundle unpack rejected: {err}");
+    }
+    result
+}
+
+fn bundle_from_zip_bytes_inner(bytes: &[u8]) -> Result<LuaBundle, ProviderError> {
     use std::collections::HashSet;
     use std::io::Cursor;
 

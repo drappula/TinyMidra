@@ -83,17 +83,19 @@ pub(crate) async fn probe_keys_at(
     let mut outcomes = Vec::new();
     let mut changed = false;
 
-    if !settings.get_bool(keys::HUBCAP_DISABLED, false) {
-        if let Some(key) = configured_key(settings.get_secret(keys::MORRENUS_KEY)) {
-            let verdict = hubcap.check_key_at(hubcap_base, &key).await;
-            changed |= apply_verdict(
-                settings,
-                ProviderKind::Hubcap,
-                keys::HUBCAP_KEY_DEAD,
-                verdict,
-                &mut outcomes,
-            );
-        }
+    if settings.get_bool(keys::HUBCAP_DISABLED, false) {
+        tracing::debug!("probe: Hubcap disabled by user; skipping key probe");
+    } else if let Some(key) = configured_key(settings.get_secret(keys::MORRENUS_KEY)) {
+        let verdict = hubcap.check_key_at(hubcap_base, &key).await;
+        changed |= apply_verdict(
+            settings,
+            ProviderKind::Hubcap,
+            keys::HUBCAP_KEY_DEAD,
+            verdict,
+            &mut outcomes,
+        );
+    } else {
+        tracing::debug!("probe: no Hubcap key configured; skipping key probe");
     }
     if let Some(key) = configured_key(settings.ryuu_key()) {
         let verdict = ryuu.check_key_at(ryuu_base, &key).await;
@@ -104,6 +106,8 @@ pub(crate) async fn probe_keys_at(
             verdict,
             &mut outcomes,
         );
+    } else {
+        tracing::debug!("probe: no Ryuu key configured; skipping key probe");
     }
     if let Some(key) = configured_key(settings.get_secret(keys::DEPOTBOX_KEY)) {
         let verdict = depotbox.check_key_at(depotbox_base, &key).await;
@@ -114,6 +118,8 @@ pub(crate) async fn probe_keys_at(
             verdict,
             &mut outcomes,
         );
+    } else {
+        tracing::debug!("probe: no DepotBox key configured; skipping key probe");
     }
 
     if changed {

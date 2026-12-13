@@ -96,6 +96,10 @@ impl HubcapClient<'_> {
         let key = key.trim();
         let app_id = app_id.trim();
         if key.is_empty() || !is_digit_str(app_id) {
+            tracing::debug!(
+                "hubcap availability skipped (key_empty={}, app_id={app_id:?})",
+                key.is_empty()
+            );
             return Availability::Unknown;
         }
         let url = format!("{}/status/{app_id}", base.trim_end_matches('/'));
@@ -120,9 +124,17 @@ impl HubcapClient<'_> {
                 Availability::Unknown
             }
             200 => match response.json::<serde_json::Value>().await {
-                Err(_) => Availability::Current,
+                Err(err) => {
+                    tracing::debug!(
+                        "hubcap status for app {app_id} unparseable ({err}); assuming current"
+                    );
+                    Availability::Current
+                }
                 Ok(data) => {
                     let Some(object) = data.as_object() else {
+                        tracing::debug!(
+                            "hubcap status for app {app_id} is not a JSON object; verdict unknown"
+                        );
                         return Availability::Unknown;
                     };
                     let status = py_str_or(object.get("status")).to_lowercase();
@@ -205,10 +217,13 @@ impl HubcapClient<'_> {
         // Status deliberately ignored (see doc comment): the body
         // shape decides, exactly like `download_to_tempfile` +
         // `read_lua_from_zip` + the HTML detection in `get_hubcap`.
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        let bytes = match response.bytes().await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::debug!("hubcap manifest body read failed for app {app_id}: {err}");
+                return Err(ProviderError::Transport(err.to_string()));
+            }
+        };
         match bundle_from_zip_bytes(&bytes) {
             Ok(bundle) => Ok(bundle),
             Err(ProviderError::Transport(message)) => {
@@ -222,6 +237,9 @@ impl HubcapClient<'_> {
                         );
                         Err(ProviderError::SourceEmpty)
                     } else {
+                        tracing::debug!(
+                            "hubcap returned an HTML interstitial instead of a bundle for app {app_id}"
+                        );
                         Err(ProviderError::Transport(
                             "hubcap returned an HTML page instead of a Lua zip \
                              (rate limit, Cloudflare challenge, or service down)"
@@ -258,14 +276,18 @@ impl HubcapClient<'_> {
         };
         let code = response.status().as_u16();
         if code == 401 {
+            tracing::debug!("hubcap stats pre-flight: key rejected (HTTP 401)");
             return Err(ProviderError::KeyRejected);
         }
         if code != 200 {
-            let bytes = response
-                .bytes()
-                .await
-                .map(|bytes| bytes.to_vec())
-                .unwrap_or_default();
+            tracing::debug!("hubcap stats pre-flight returned HTTP {code}");
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes.to_vec(),
+                Err(err) => {
+                    tracing::debug!("hubcap stats error body unreadable: {err}");
+                    Vec::new()
+                }
+            };
             let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
                 .ok()
                 .and_then(|value| value.get("detail").cloned())
@@ -288,11 +310,17 @@ impl HubcapClient<'_> {
                 _ => format!("Hubcap Manifest API returned HTTP {code}"),
             }));
         }
-        let data: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|err| ProviderError::Transport(format!("hubcap stats unparseable: {err}")))?;
+        let data: serde_json::Value = match response.json().await {
+            Ok(data) => data,
+            Err(err) => {
+                tracing::debug!("hubcap stats response unparseable: {err}");
+                return Err(ProviderError::Transport(format!(
+                    "hubcap stats unparseable: {err}"
+                )));
+            }
+        };
         let Some(stats) = data.as_object() else {
+            tracing::debug!("hubcap stats response is not a JSON object");
             return Err(ProviderError::Transport(
                 "hubcap stats response is not an object".to_string(),
             ));
@@ -308,6 +336,7 @@ impl HubcapClient<'_> {
                 .map(py_str)
                 .filter(|text| !text.is_empty())
                 .unwrap_or_else(|| "None".to_string());
+            tracing::debug!("hubcap daily request limit reached ({usage}/{limit})");
             return Err(ProviderError::Transport(format!(
                 "Daily limit exceeded! You used {usage}/{limit}"
             )));

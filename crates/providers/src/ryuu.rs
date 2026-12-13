@@ -72,22 +72,27 @@ impl RyuuClient<'_> {
                 return KeyVerdict::Unknown;
             }
         };
-        match response.status().as_u16() {
+        let status = response.status().as_u16();
+        let verdict = match status {
             200 => KeyVerdict::Ok,
             401 | 403 => KeyVerdict::Rejected,
             _ => {
-                let text = response
-                    .bytes()
-                    .await
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                    .unwrap_or_default();
+                let text = match response.bytes().await {
+                    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Err(err) => {
+                        tracing::debug!("ryuu key probe body unreadable: {err}");
+                        String::new()
+                    }
+                };
                 if text.to_lowercase().contains("key") {
                     KeyVerdict::Rejected
                 } else {
                     KeyVerdict::Unknown
                 }
             }
-        }
+        };
+        tracing::debug!("ryuu key probe status {status}: {verdict:?}");
+        verdict
     }
 
     /// Freshness check via the unauthenticated
@@ -104,6 +109,7 @@ impl RyuuClient<'_> {
     async fn availability_at(&self, base: &str, _key: &str, app_id: &str) -> Availability {
         let app_id = app_id.trim();
         if !is_digit_str(app_id) {
+            tracing::debug!("ryuu availability skipped: invalid app id {app_id:?}");
             return Availability::Unknown;
         }
         let url = format!("{}/manifestinfo/{app_id}", base.trim_end_matches('/'));
@@ -128,7 +134,11 @@ impl RyuuClient<'_> {
             return Availability::Unknown;
         }
         match response.json::<serde_json::Value>().await {
-            Ok(data) => evaluate_manifest_info(&data),
+            Ok(data) => {
+                let verdict = evaluate_manifest_info(&data);
+                tracing::debug!("ryuu manifest info verdict for app {app_id}: {verdict:?}");
+                verdict
+            }
             Err(err) => {
                 tracing::debug!("ryuu manifest info for app {app_id} unparseable: {err}");
                 Availability::Unknown
@@ -178,15 +188,25 @@ impl RyuuClient<'_> {
         };
         match response.status().as_u16() {
             200 => {
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|err| ProviderError::Transport(err.to_string()))?;
+                let bytes = match response.bytes().await {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        tracing::debug!("ryuu download body read failed for app {app_id}: {err}");
+                        return Err(ProviderError::Transport(err.to_string()));
+                    }
+                };
                 bundle_from_zip_bytes(&bytes)
             }
-            401 => Err(ProviderError::KeyRejected),
-            404 => Err(ProviderError::SourceEmpty),
+            401 => {
+                tracing::debug!("ryuu download for app {app_id}: key rejected (HTTP 401)");
+                Err(ProviderError::KeyRejected)
+            }
+            404 => {
+                tracing::debug!("ryuu download for app {app_id}: not in catalog (HTTP 404)");
+                Err(ProviderError::SourceEmpty)
+            }
             code => {
+                tracing::debug!("ryuu download for app {app_id} returned HTTP {code}");
                 let snippet = response
                     .bytes()
                     .await

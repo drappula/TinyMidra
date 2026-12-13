@@ -33,7 +33,7 @@ use crate::{
 };
 use std::time::Duration;
 
-pub(crate) const DEPOTBOX_BASE_URL: &str = "https://depotbox.org";
+pub(crate) const DEPOTBOX_BASE_URL: &str = "https://depotbox.lol";
 /// Startup probe timeout in `web_bridge.py` (`timeout=30`).
 const CHECK_KEY_TIMEOUT: Duration = Duration::from_secs(30);
 /// `get_depotbox` read timeout (`timeout=(10, 300)`).
@@ -76,7 +76,10 @@ impl DepotBoxClient<'_> {
             Ok(response) => match response.status().as_u16() {
                 200 | 404 => KeyVerdict::Ok,
                 401 | 403 => KeyVerdict::Rejected,
-                _ => KeyVerdict::Unknown,
+                code => {
+                    tracing::debug!("depotbox key probe got HTTP {code}; verdict unknown");
+                    KeyVerdict::Unknown
+                }
             },
         }
     }
@@ -140,10 +143,13 @@ impl DepotBoxClient<'_> {
         };
         match response.status().as_u16() {
             200 => {
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|err| ProviderError::Transport(err.to_string()))?;
+                let bytes = match response.bytes().await {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        tracing::debug!("depotbox body read failed for app {app_id}: {err}");
+                        return Err(ProviderError::Transport(err.to_string()));
+                    }
+                };
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 let lua = text.trim().to_string();
                 if lua.is_empty() || !lua.starts_with("--") {
@@ -158,9 +164,16 @@ impl DepotBoxClient<'_> {
                 }
                 Ok(bundle_from_lua_text(lua))
             }
-            401 => Err(ProviderError::KeyRejected),
-            404 => Err(ProviderError::SourceEmpty),
+            401 => {
+                tracing::debug!("depotbox download for app {app_id}: key rejected (HTTP 401)");
+                Err(ProviderError::KeyRejected)
+            }
+            404 => {
+                tracing::debug!("depotbox download for app {app_id}: not in catalog (HTTP 404)");
+                Err(ProviderError::SourceEmpty)
+            }
             code => {
+                tracing::debug!("depotbox download for app {app_id} returned HTTP {code}");
                 let snippet = response
                     .bytes()
                     .await
