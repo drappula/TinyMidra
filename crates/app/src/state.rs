@@ -76,7 +76,10 @@ pub struct Toast {
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum Message {
-    WindowOpened,
+    /// A window opened; carries its id straight from
+    /// `window::open_events()` so tray show/hide works from the first
+    /// frame (no `window::latest()` round-trip).
+    WindowOpened(window::Id),
     SteamPathChosen(Option<PathBuf>),
     OpenPanel(Panel),
     ClosePanel,
@@ -90,8 +93,6 @@ pub enum Message {
     /// off, iced reports this instead of closing so close-to-tray can
     /// hide instead of quitting).
     WindowCloseRequested(window::Id),
-    /// Resolves the main window id once after `WindowOpened`.
-    MainWindowId(Option<window::Id>),
     /// Periodic tray-event drain tick (only subscribed with a tray).
     TrayPoll,
 }
@@ -135,6 +136,11 @@ pub struct App {
     pub quit_requested: bool,
     /// First-run warning for an invalid folder pick.
     pub first_run_error: Option<String>,
+    /// A folder-picker task is in flight. Python's modal `QFileDialog`
+    /// loop cannot stack dialogs; this guard keeps a double-clicked
+    /// "Choose Steam folder" button from doing the same here. Set when
+    /// the picker spawns, cleared when its choice comes back.
+    pub picker_open: bool,
 }
 
 impl App {
@@ -178,6 +184,7 @@ impl App {
             window_visible: true,
             quit_requested: false,
             first_run_error: None,
+            picker_open: false,
         }
     }
 
@@ -192,7 +199,8 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::WindowOpened => {
+            Message::WindowOpened(id) => {
+                self.window_id = Some(id);
                 self.window_visible = true;
                 if self.tray.is_none() {
                     match Tray::new() {
@@ -204,27 +212,34 @@ impl App {
                 }
                 // Startup jobs (preserver start, updates, probes…) hook
                 // in here in a later task.
-                window::latest().map(Message::MainWindowId)
-            }
-            Message::MainWindowId(id) => {
-                self.window_id = id;
-                if id.is_some() {
-                    self.window_visible = true;
-                }
                 Task::none()
             }
             Message::ChooseSteamFolderRequested => {
-                Task::perform(pick_steam_folder(), Message::SteamPathChosen)
+                if self.picker_open {
+                    Task::none()
+                } else {
+                    self.picker_open = true;
+                    Task::perform(pick_steam_folder(), Message::SteamPathChosen)
+                }
             }
-            Message::SteamPathChosen(None) => self.request_quit(),
+            Message::SteamPathChosen(None) => {
+                self.picker_open = false;
+                self.request_quit()
+            }
             Message::SteamPathChosen(Some(path)) => {
+                self.picker_open = false;
                 if steam_path::validate(&path) {
-                    let rendered = path.to_string_lossy().into_owned();
+                    // Python persists `path.resolve()`; canonicalize the
+                    // same way (falling back to the raw pick) so the
+                    // stored setting and `app.steam_path` share one
+                    // spelling.
+                    let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    let rendered = resolved.to_string_lossy().into_owned();
                     self.settings.set_string(keys::STEAM_PATH, &rendered);
                     if let Err(err) = self.settings.save() {
                         tracing::warn!("failed to save Steam path setting: {err}");
                     }
-                    self.steam_path = Some(path);
+                    self.steam_path = Some(resolved);
                     self.first_run_error = None;
                     self.screen = Screen::Home;
                 } else {
@@ -321,7 +336,7 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
-            window::open_events().map(|_| Message::WindowOpened),
+            window::open_events().map(Message::WindowOpened),
             window::close_requests().map(Message::WindowCloseRequested),
         ];
         if self.tray.is_some() {
@@ -501,7 +516,11 @@ mod tests {
 
         let _task = app.update(Message::SteamPathChosen(Some(valid_path.clone())));
         assert_eq!(app.screen, Screen::Home);
-        assert_eq!(app.settings.steam_path(), Some(valid_path));
+        // The pick is canonicalized before persisting (Python
+        // `path.resolve()`), and app state shares that spelling.
+        let canonical = valid_path.canonicalize().unwrap();
+        assert_eq!(app.steam_path, Some(canonical.clone()));
+        assert_eq!(app.settings.steam_path(), Some(canonical));
 
         // Cancelling the folder pick mirrors Python's `sys.exit(0)`.
         let mut app = App::with_settings_for_test(test_settings(data_dir.path()), None);
@@ -526,6 +545,51 @@ mod tests {
             )
         );
         assert!(!app.quit_requested);
+    }
+
+    #[test]
+    fn picker_guard_blocks_second_press_and_clears_on_choice() {
+        let (_steam_dir, valid_path) = valid_steam_root();
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app = App::with_settings_for_test(test_settings(data_dir.path()), None);
+        assert!(!app.picker_open);
+
+        // First press spawns the picker task (dropped unexecuted here —
+        // rfd's native dialog can't run in tests) and arms the guard.
+        let _task = app.update(Message::ChooseSteamFolderRequested);
+        assert!(app.picker_open);
+
+        // A second press while the picker is open is ignored — the
+        // guard stays armed and no second dialog task is spawned.
+        let _task = app.update(Message::ChooseSteamFolderRequested);
+        assert!(app.picker_open);
+
+        // The choice coming back clears the guard (valid pick here).
+        let _task = app.update(Message::SteamPathChosen(Some(valid_path)));
+        assert!(!app.picker_open);
+        assert_eq!(app.screen, Screen::Home);
+
+        // Cancel also clears it (before the quit takes effect).
+        let mut app = App::with_settings_for_test(test_settings(data_dir.path()), None);
+        let _task = app.update(Message::ChooseSteamFolderRequested);
+        assert!(app.picker_open);
+        let _task = app.update(Message::SteamPathChosen(None));
+        assert!(!app.picker_open);
+        assert!(app.quit_requested);
+    }
+
+    #[test]
+    fn window_opened_carries_its_id_into_state() {
+        let (_steam_dir, valid_path) = valid_steam_root();
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app = App::with_settings_for_test(test_settings(data_dir.path()), Some(valid_path));
+
+        let id = iced::window::Id::unique();
+        let _task = app.update(Message::WindowOpened(id));
+        // The id from `open_events()` lands in state directly, so tray
+        // show/hide can target the window from the first frame.
+        assert_eq!(app.window_id, Some(id));
+        assert!(app.window_visible);
     }
 
     #[test]

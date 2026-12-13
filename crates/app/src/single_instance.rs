@@ -78,8 +78,14 @@ pub fn try_acquire() -> Option<SingleInstanceGuard> {
                 let last_error = unsafe { windows::Win32::Foundation::GetLastError() };
                 if last_error == ERROR_ALREADY_EXISTS {
                     let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
-                    activate_existing_window();
-                    tracing::info!("existing NeoMidra instance found — activated its window");
+                    if activate_existing_window() {
+                        tracing::info!("existing NeoMidra instance found — activated its window");
+                    } else {
+                        tracing::warn!(
+                            "existing NeoMidra instance found, but its window could not \
+                             be brought to the foreground (SetForegroundWindow failed)"
+                        );
+                    }
                     None
                 } else {
                     Some(SingleInstanceGuard { handle })
@@ -102,10 +108,13 @@ pub fn try_acquire() -> Option<SingleInstanceGuard> {
 }
 
 /// Find the running instance's main window by title and bring it to the
-/// foreground (Python: showNormal + activateWindow + raise).
+/// foreground (Python: showNormal + activateWindow + raise). Returns
+/// whether `SetForegroundWindow` actually succeeded — Windows refuses
+/// foreground steals from background processes, so callers must not log
+/// activation success unconditionally.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn activate_existing_window() {
+fn activate_existing_window() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
     };
@@ -119,12 +128,18 @@ fn activate_existing_window() {
     // null class pointer is valid for `FindWindowW`.
     let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title_wide.as_ptr())) }) else {
         tracing::debug!("single-instance: no existing NeoMidra window found to activate");
-        return;
+        return false;
     };
     unsafe {
         // SAFETY: `hwnd` came from `FindWindowW` above; both calls only
         // consume the handle value and do not extend its lifetime.
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-        let _ = SetForegroundWindow(hwnd);
+        let shown = ShowWindow(hwnd, SW_RESTORE);
+        let focused = SetForegroundWindow(hwnd);
+        tracing::debug!(
+            "single-instance: existing window restored={} foregrounded={}",
+            shown.as_bool(),
+            focused.as_bool()
+        );
+        focused.as_bool()
     }
 }
