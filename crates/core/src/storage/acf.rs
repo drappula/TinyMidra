@@ -31,6 +31,7 @@
 //! [`status_for`] never returns it.
 
 use crate::storage::vdf::{self, VdfValue};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 // `AppState` flag values from `sff/core/storage/acf.py` (only the bits
@@ -105,6 +106,9 @@ pub(crate) struct AcfInfo {
     /// False when the `AppState` table is absent or empty; Python's
     /// `_readiness` treats that like a missing ACF.
     pub has_app_state: bool,
+    /// `InstalledDepots` as depot -> manifest gid digit strings
+    /// (Python `_installed_manifest_map` in `fixes_bridge.py`).
+    pub installed_depots: HashMap<String, String>,
 }
 
 impl AcfInfo {
@@ -154,6 +158,25 @@ pub(crate) fn read_acf(path: &Path, library_root: &Path) -> Option<AcfInfo> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
+    // Python `_installed_manifest_map`: digit depot keys whose
+    // sub-table carries a digit `manifest` gid.
+    let mut installed_depots: HashMap<String, String> = HashMap::new();
+    if let Some(entries) = app_state
+        .and_then(|state| state.get("InstalledDepots"))
+        .and_then(VdfValue::as_table)
+    {
+        for (depot, entry) in entries {
+            if depot.is_empty() || !depot.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Some(gid) = entry.get("manifest").and_then(VdfValue::as_str) {
+                let gid = gid.trim();
+                if !gid.is_empty() && gid.bytes().all(|b| b.is_ascii_digit()) {
+                    installed_depots.insert(depot.clone(), gid.to_string());
+                }
+            }
+        }
+    }
     Some(AcfInfo {
         library_root: library_root.to_path_buf(),
         name: field("name"),
@@ -162,6 +185,7 @@ pub(crate) fn read_acf(path: &Path, library_root: &Path) -> Option<AcfInfo> {
         bytes_downloaded: as_int(app_state.and_then(|state| state.get("BytesDownloaded"))),
         bytes_total: as_int(app_state.and_then(|state| state.get("BytesToDownload"))),
         has_app_state,
+        installed_depots,
     })
 }
 

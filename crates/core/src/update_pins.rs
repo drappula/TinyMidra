@@ -84,7 +84,7 @@ const REDIST_DEPOTS: &[u64] = &[
     229011, 229012, 229020, 229021, 229030, 229031, 229032, 229033, 229040, 229060, 229080,
 ];
 
-fn is_digits(text: &str) -> bool {
+pub(crate) fn is_digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -296,11 +296,11 @@ fn read_lua_text(path: &Path) -> Option<String> {
 
 /// [`read_lua_text`] with the underlying IO error surfaced, for the
 /// apply path which records failures in the outcome.
-fn read_lua_text_result(path: &Path) -> std::io::Result<String> {
+pub(crate) fn read_lua_text_result(path: &Path) -> std::io::Result<String> {
     Ok(decode_lua_bytes(&std::fs::read(path)?))
 }
 
-fn skip_ws(line: &str, start: usize) -> usize {
+pub(crate) fn skip_ws(line: &str, start: usize) -> usize {
     let mut i = start;
     while let Some(c) = line[i..].chars().next() {
         if c.is_whitespace() {
@@ -312,7 +312,7 @@ fn skip_ws(line: &str, start: usize) -> usize {
     i
 }
 
-fn has_set_manifestid_at(line: &str, start: usize) -> bool {
+pub(crate) fn has_set_manifestid_at(line: &str, start: usize) -> bool {
     line[start..]
         .get(.."setManifestid".len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("setManifestid"))
@@ -332,7 +332,7 @@ fn active_pin_indent(line: &str) -> Option<usize> {
 /// If `line` is a commented pin (Python's `_COMMENTED_PIN_RE`:
 /// `^(\s*)--\s*(setManifestid\s*\()`), the byte length of the
 /// leading whitespace.
-fn commented_pin_indent(line: &str) -> Option<usize> {
+pub(crate) fn commented_pin_indent(line: &str) -> Option<usize> {
     let indent = skip_ws(line, 0);
     let mut i = indent;
     if !line[i..].starts_with("--") {

@@ -43,19 +43,19 @@
 //!   decision, matching the core engine's unsupported-format error
 //!   for `.rar`/`.7z`); Python's archive dialog also allowed those.
 //!   Accepted (controller ruling, fix round 1).
-//! - The core stages carry no message strings except `Error`, so
-//!   states without a reason keep the JS `_messageForStage`
-//!   fallbacks ("Waiting for Steam", "Extracting the fix", …).
-//!   States carrying a `Reason` use the bridge's `_REASON_TEXT`
-//!   verbatim (fix round 1). The richer bridge strings that need
-//!   core stage enrichment (manifests-installing, extracting-into,
-//!   applied-to-N-files) are DEFERRED to Task 11b; their JS
-//!   fallbacks stand until then.
+//! - Core stages carry the bridge's `_message` strings (Task 11b):
+//!   `stage_message` prefers a non-empty carried message and keeps
+//!   the JS `_messageForStage` fallbacks for empty ones (the
+//!   panel-synthesized initial `Start`, and tests). Downloading
+//!   keeps its byte/speed suffixes on the carried base text, as JS
+//!   `_downloadingText` does. Note the bridge text now shows for
+//!   `download_required`/`manual_download` too, where JS ignores
+//!   `_message` — the brief-mandated preference (Task 11b).
 //! - The step-2 `manual_reason_manifests` flag is armed by the
-//!   `Manifests` stage itself: the simplified core engine emits no
-//!   `download_required` with a manifests reason, and its
-//!   post-manifest re-download wait is `WaitingDownload`, which in
-//!   Python sits at step 2 for the same reason.
+//!   `Manifests` stage: in the differ flow the manifests
+//!   `download_required` and the manifests-pending wait follow it,
+//!   and the flag puts both at step 2 like JS
+//!   `_manual.reason === 'manifests'`.
 //! - The muted (not-ready) row CSS filter (grayscale + dim) has no
 //!   iced analogue; those rows dim their name text instead, like
 //!   the library rows (Task 25).
@@ -112,7 +112,7 @@ pub fn status_line(game: &FixGameRow) -> &'static str {
 /// check (see the module docs for how the panel arms it).
 pub fn stage_step(stage: &FixStage, manual_reason_manifests: bool) -> u8 {
     match stage {
-        FixStage::Manifests => 2,
+        FixStage::Manifests { .. } => 2,
         FixStage::DownloadRequired { .. } | FixStage::WaitingDownload { .. } => {
             if manual_reason_manifests {
                 2
@@ -120,8 +120,10 @@ pub fn stage_step(stage: &FixStage, manual_reason_manifests: bool) -> u8 {
                 1
             }
         }
-        FixStage::Downloading { .. } | FixStage::ManualDownload { .. } | FixStage::WaitingFile => 3,
-        FixStage::Extracting | FixStage::Done => 4,
+        FixStage::Downloading { .. }
+        | FixStage::ManualDownload { .. }
+        | FixStage::WaitingFile { .. } => 3,
+        FixStage::Extracting { .. } | FixStage::Done { .. } => 4,
         _ => 1,
     }
 }
@@ -187,15 +189,15 @@ pub fn flow_buttons(stage: &FixStage) -> Vec<FixButton> {
         FixStage::DownloadRequired { .. } | FixStage::WaitingDownload { .. } => {
             vec![FixButton::OpenSteam, FixButton::Cancel]
         }
-        FixStage::ManualDownload { .. } | FixStage::WaitingFile => {
+        FixStage::ManualDownload { .. } | FixStage::WaitingFile { .. } => {
             vec![
                 FixButton::OpenDownloadPage,
                 FixButton::PickFile,
                 FixButton::Cancel,
             ]
         }
-        FixStage::Done => vec![FixButton::StartGame, FixButton::Back],
-        FixStage::Error { .. } | FixStage::Cancelled => vec![FixButton::BackToGames],
+        FixStage::Done { .. } => vec![FixButton::StartGame, FixButton::Back],
+        FixStage::Error { .. } | FixStage::Cancelled { .. } => vec![FixButton::BackToGames],
         _ => vec![FixButton::Cancel],
     }
 }
@@ -242,11 +244,10 @@ pub struct FixesState {
     pub picker_open: bool,
 }
 
-/// `_REASON_TEXT` in `fixes_bridge.py`, verbatim. The bridge's
-/// `manifests_pending` entry has no core `Reason` variant (the
-/// simplified engine folds that wait into `WaitingDownload`), and
-/// `Ready` never rides a `DownloadRequired`; both keep the JS
-/// fallback for `download_required`.
+/// `_REASON_TEXT` in `fixes_bridge.py`, verbatim — the fallback for
+/// a carried-message-less `DownloadRequired` (core stages normally
+/// carry the bridge text since Task 11b). `Ready` never rides a
+/// `DownloadRequired`.
 pub fn reason_status_text(reason: Reason) -> &'static str {
     match reason {
         Reason::NotDownloaded => "Waiting for Steam to start the download",
@@ -258,23 +259,39 @@ pub fn reason_status_text(reason: Reason) -> &'static str {
     }
 }
 
-/// `_messageForStage` in `fixes.js`, over the panel state. States
-/// carrying a `Reason` read the bridge's `_REASON_TEXT` (fix round
-/// 1); the rest keep the JS fallbacks until Task 11b enriches the
-/// core stages (see the module docs).
+/// The carried bridge message when non-empty, else the JS
+/// `_messageForStage` fallback (Task 11b preference rule).
+fn carried(message: &str, fallback: &str) -> String {
+    if message.is_empty() {
+        fallback.to_string()
+    } else {
+        message.to_string()
+    }
+}
+
+/// `_messageForStage` in `fixes.js`, over the panel state, with the
+/// Task 11b preference: a stage's carried bridge message wins when
+/// non-empty; the JS fallbacks (and `_REASON_TEXT` for a
+/// message-less `DownloadRequired`) stand otherwise.
 fn stage_message(state: &FixesState) -> String {
     let Some(stage) = &state.stage else {
         return "Working…".to_string();
     };
     match stage {
-        FixStage::DownloadRequired { reason } => reason_status_text(*reason).to_string(),
-        FixStage::WaitingDownload { .. } => "Waiting for Steam".to_string(),
-        FixStage::Manifests => "Preparing manifests".to_string(),
-        FixStage::ManualDownload { .. } | FixStage::WaitingFile => {
-            "Waiting for the fix file".to_string()
+        FixStage::DownloadRequired { reason, message } => {
+            if message.is_empty() {
+                reason_status_text(*reason).to_string()
+            } else {
+                message.clone()
+            }
         }
-        FixStage::Downloading { .. } => {
-            let mut text = "Downloading the fix".to_string();
+        FixStage::WaitingDownload { message, .. } => carried(message, "Waiting for Steam"),
+        FixStage::Manifests { message } => carried(message, "Preparing manifests"),
+        FixStage::ManualDownload { message, .. } | FixStage::WaitingFile { message } => {
+            carried(message, "Waiting for the fix file")
+        }
+        FixStage::Downloading { message, .. } => {
+            let mut text = carried(message, "Downloading the fix");
             if state.dl_total > 0 {
                 text += &format!(
                     " — {} MB / {} MB",
@@ -287,8 +304,8 @@ fn stage_message(state: &FixesState) -> String {
             }
             text
         }
-        FixStage::Extracting => "Extracting the fix".to_string(),
-        FixStage::Done => "Fix applied".to_string(),
+        FixStage::Extracting { message } => carried(message, "Extracting the fix"),
+        FixStage::Done { message } => carried(message, "Fix applied"),
         FixStage::Error { message } => {
             if message.is_empty() {
                 "Something went wrong".to_string()
@@ -296,8 +313,8 @@ fn stage_message(state: &FixesState) -> String {
                 message.clone()
             }
         }
-        FixStage::Cancelled => "Cancelled".to_string(),
-        FixStage::Start => "Working…".to_string(),
+        FixStage::Cancelled { message } => carried(message, "Cancelled"),
+        FixStage::Start { message } => carried(message, "Working…"),
     }
 }
 
@@ -305,17 +322,17 @@ fn stage_message(state: &FixesState) -> String {
 /// JS makes against its `_stage` string.
 fn stage_kind(stage: &FixStage) -> u8 {
     match stage {
-        FixStage::Start => 0,
-        FixStage::Manifests => 1,
+        FixStage::Start { .. } => 0,
+        FixStage::Manifests { .. } => 1,
         FixStage::DownloadRequired { .. } => 2,
         FixStage::WaitingDownload { .. } => 3,
         FixStage::ManualDownload { .. } => 4,
-        FixStage::WaitingFile => 5,
+        FixStage::WaitingFile { .. } => 5,
         FixStage::Downloading { .. } => 6,
-        FixStage::Extracting => 7,
-        FixStage::Done => 8,
+        FixStage::Extracting { .. } => 7,
+        FixStage::Done { .. } => 8,
         FixStage::Error { .. } => 9,
-        FixStage::Cancelled => 10,
+        FixStage::Cancelled { .. } => 10,
     }
 }
 
@@ -349,7 +366,7 @@ fn reset_flow(state: &mut FixesState) {
 fn finished(state: &FixesState) -> bool {
     matches!(
         state.stage,
-        Some(FixStage::Done | FixStage::Error { .. } | FixStage::Cancelled)
+        Some(FixStage::Done { .. } | FixStage::Error { .. } | FixStage::Cancelled { .. })
     )
 }
 
@@ -443,7 +460,9 @@ pub(crate) fn game_clicked(app: &mut App, app_id: String) -> Task<Message> {
     let (supply_tx, supply_rx) = tokio::sync::mpsc::channel::<PathBuf>(16);
     reset_flow(&mut app.fixes);
     app.fixes.active = Some(game.clone());
-    app.fixes.stage = Some(FixStage::Start);
+    app.fixes.stage = Some(FixStage::Start {
+        message: String::new(),
+    });
     app.fixes.cancel = Some(cancel.clone());
     app.fixes.supply = Some(supply_tx);
     reset_focus(app);
@@ -545,23 +564,25 @@ pub(crate) fn stage_received(app: &mut App, stage: FixStage) -> Task<Message> {
         app.fixes.steam_opened = false;
     }
     match &stage {
-        FixStage::ManualDownload { url, name } => {
+        FixStage::ManualDownload { url, name, .. } => {
             app.fixes.manual = Some(ManualFix {
                 url: url.clone(),
                 name: name.clone(),
             });
         }
-        FixStage::Manifests => {
+        FixStage::Manifests { .. } => {
             app.fixes.manual_reason_manifests = true;
         }
         FixStage::Downloading {
             bytes_done,
             bytes_total,
+            ..
         } => {
             if prev_kind
                 != Some(stage_kind(&FixStage::Downloading {
                     bytes_done: 0,
                     bytes_total: 0,
+                    message: String::new(),
                 }))
             {
                 // First chunk of a download: the JS resets its
@@ -597,14 +618,14 @@ pub(crate) fn stage_received(app: &mut App, stage: FixStage) -> Task<Message> {
                 app.fixes.progress = download_pct(*bytes_done, *bytes_total);
             }
         }
-        FixStage::WaitingDownload { pct } => {
+        FixStage::WaitingDownload { pct, .. } => {
             app.fixes.progress = pct.clamp(0.0, 100.0);
         }
         _ => {}
     }
     if matches!(
         stage,
-        FixStage::Done | FixStage::Error { .. } | FixStage::Cancelled
+        FixStage::Done { .. } | FixStage::Error { .. } | FixStage::Cancelled { .. }
     ) {
         // `_games = null` on terminal stages: the list reloads when
         // the flow screen is left.
@@ -723,7 +744,7 @@ pub(crate) fn file_supplied(app: &mut App, generation: u64, path: PathBuf) -> Ta
     }
     if !matches!(
         app.fixes.stage,
-        Some(FixStage::ManualDownload { .. } | FixStage::WaitingFile)
+        Some(FixStage::ManualDownload { .. } | FixStage::WaitingFile { .. })
     ) {
         tracing::debug!("fixes: ignoring supplied file outside manual-download wait");
         return Task::none();
@@ -810,7 +831,9 @@ pub(crate) fn focus_targets(app: &App) -> Vec<FocusTarget> {
         }
         return targets;
     }
-    let start = FixStage::Start;
+    let start = FixStage::Start {
+        message: String::new(),
+    };
     let stage = app.fixes.stage.as_ref().unwrap_or(&start);
     for button in flow_buttons(stage) {
         match button {
@@ -1081,7 +1104,9 @@ fn status_chip(game: &FixGameRow) -> Element<'static, Message> {
 fn flow_body(app: &App) -> Element<'_, Message> {
     let p = theme::palette();
     let state = &app.fixes;
-    let stage = state.stage.clone().unwrap_or(FixStage::Start);
+    let stage = state.stage.clone().unwrap_or(FixStage::Start {
+        message: String::new(),
+    });
     let mut body = column![
         // `stepsMarkup` over the provider flow's shared card
         // chrome (fix round 1): Full download / Manifests /
@@ -1152,7 +1177,7 @@ fn flow_detail(state: &FixesState, stage: &FixStage) -> Option<Element<'static, 
                     .into(),
             )
         }
-        FixStage::ManualDownload { .. } | FixStage::WaitingFile => {
+        FixStage::ManualDownload { .. } | FixStage::WaitingFile { .. } => {
             // One wrapping paragraph (`renderFlow`'s detail markup):
             // a `text::Rich` span list so the semibold
             // `<strong>{name}</strong>` run flows with the muted
@@ -1168,7 +1193,7 @@ fn flow_detail(state: &FixesState, stage: &FixStage) -> Option<Element<'static, 
                 .on_link_click(iced::never);
             Some(container(paragraph).width(Length::Fill).into())
         }
-        FixStage::Done => Some(
+        FixStage::Done { .. } => Some(
             text("Start the game from Steam to check that it runs.")
                 .size(14)
                 .color(p.muted)
@@ -1432,58 +1457,114 @@ mod tests {
 
     #[test]
     fn stage_step_mapping() {
-        assert_eq!(stage_step(&FixStage::Manifests, false), 2);
+        assert_eq!(
+            stage_step(
+                &FixStage::Manifests {
+                    message: String::new()
+                },
+                false
+            ),
+            2
+        );
         assert_eq!(
             stage_step(
                 &FixStage::Downloading {
                     bytes_done: 0,
-                    bytes_total: 1
+                    bytes_total: 1,
+                    message: String::new()
                 },
                 false
             ),
             3
         );
-        assert_eq!(stage_step(&FixStage::Extracting, false), 4);
+        assert_eq!(
+            stage_step(
+                &FixStage::Extracting {
+                    message: String::new()
+                },
+                false
+            ),
+            4
+        );
         assert_eq!(
             stage_step(
                 &FixStage::DownloadRequired {
-                    reason: Reason::NotDownloaded
+                    reason: Reason::NotDownloaded,
+                    message: String::new()
                 },
                 true
             ),
             2
         );
         // The rest of the `stageStep()` table (`fixes.js`).
-        assert_eq!(stage_step(&FixStage::Start, false), 1);
         assert_eq!(
             stage_step(
-                &FixStage::DownloadRequired {
-                    reason: Reason::Busy
+                &FixStage::Start {
+                    message: String::new()
                 },
                 false
             ),
             1
         );
         assert_eq!(
-            stage_step(&FixStage::WaitingDownload { pct: 10.0 }, false),
+            stage_step(
+                &FixStage::DownloadRequired {
+                    reason: Reason::Busy,
+                    message: String::new()
+                },
+                false
+            ),
             1
         );
         assert_eq!(
-            stage_step(&FixStage::WaitingDownload { pct: 10.0 }, true),
+            stage_step(
+                &FixStage::WaitingDownload {
+                    pct: 10.0,
+                    message: String::new()
+                },
+                false
+            ),
+            1
+        );
+        assert_eq!(
+            stage_step(
+                &FixStage::WaitingDownload {
+                    pct: 10.0,
+                    message: String::new()
+                },
+                true
+            ),
             2
         );
         assert_eq!(
             stage_step(
                 &FixStage::ManualDownload {
                     url: "https://example.invalid/f.zip".to_string(),
-                    name: "x".to_string()
+                    name: "x".to_string(),
+                    message: String::new()
                 },
                 false
             ),
             3
         );
-        assert_eq!(stage_step(&FixStage::WaitingFile, false), 3);
-        assert_eq!(stage_step(&FixStage::Done, false), 4);
+        assert_eq!(
+            stage_step(
+                &FixStage::WaitingFile {
+                    message: String::new()
+                },
+                false
+            ),
+            3
+        );
+        assert_eq!(
+            stage_step(
+                &FixStage::Done {
+                    message: String::new()
+                },
+                false
+            ),
+            4
+        );
         assert_eq!(
             stage_step(
                 &FixStage::Error {
@@ -1493,7 +1574,15 @@ mod tests {
             ),
             1
         );
-        assert_eq!(stage_step(&FixStage::Cancelled, false), 1);
+        assert_eq!(
+            stage_step(
+                &FixStage::Cancelled {
+                    message: String::new()
+                },
+                false
+            ),
+            1
+        );
     }
 
     #[test]
@@ -1513,6 +1602,7 @@ mod tests {
             stage: Some(FixStage::Downloading {
                 bytes_done: 1_048_576,
                 bytes_total: 2_097_152,
+                message: "Downloading the fix".to_string(),
             }),
             dl_bytes: 1_048_576,
             dl_total: 2_097_152,
@@ -1533,44 +1623,126 @@ mod tests {
     fn fix_buttons_per_stage() {
         assert_eq!(
             button_labels(&FixStage::DownloadRequired {
-                reason: Reason::NotDownloaded
+                reason: Reason::NotDownloaded,
+                message: String::new()
             }),
             vec!["Download in Steam", "Cancel"]
         );
         assert_eq!(
-            button_labels(&FixStage::WaitingDownload { pct: 0.0 }),
+            button_labels(&FixStage::WaitingDownload {
+                pct: 0.0,
+                message: String::new()
+            }),
             vec!["Download in Steam", "Cancel"]
         );
         assert_eq!(
             button_labels(&FixStage::ManualDownload {
                 url: "https://example.invalid/f.zip".to_string(),
-                name: "x".to_string()
+                name: "x".to_string(),
+                message: String::new()
             }),
             vec!["Open download page", "I have the file", "Cancel"]
         );
         assert_eq!(
-            button_labels(&FixStage::WaitingFile),
+            button_labels(&FixStage::WaitingFile {
+                message: String::new()
+            }),
             vec!["Open download page", "I have the file", "Cancel"]
         );
-        assert_eq!(button_labels(&FixStage::Done), vec!["Start game", "Back"]);
+        assert_eq!(
+            button_labels(&FixStage::Done {
+                message: String::new()
+            }),
+            vec!["Start game", "Back"]
+        );
         assert_eq!(
             button_labels(&FixStage::Error {
                 message: "boom".to_string()
             }),
             vec!["Back to games"]
         );
-        assert_eq!(button_labels(&FixStage::Cancelled), vec!["Back to games"]);
-        // Every other stage falls through to the lone Cancel button.
-        assert_eq!(button_labels(&FixStage::Start), vec!["Cancel"]);
-        assert_eq!(button_labels(&FixStage::Manifests), vec!["Cancel"]);
         assert_eq!(
-            button_labels(&FixStage::Downloading {
-                bytes_done: 0,
-                bytes_total: 0
+            button_labels(&FixStage::Cancelled {
+                message: String::new()
+            }),
+            vec!["Back to games"]
+        );
+        // Every other stage falls through to the lone Cancel button.
+        assert_eq!(
+            button_labels(&FixStage::Start {
+                message: String::new()
             }),
             vec!["Cancel"]
         );
-        assert_eq!(button_labels(&FixStage::Extracting), vec!["Cancel"]);
+        assert_eq!(
+            button_labels(&FixStage::Manifests {
+                message: String::new()
+            }),
+            vec!["Cancel"]
+        );
+        assert_eq!(
+            button_labels(&FixStage::Downloading {
+                bytes_done: 0,
+                bytes_total: 0,
+                message: String::new()
+            }),
+            vec!["Cancel"]
+        );
+        assert_eq!(
+            button_labels(&FixStage::Extracting {
+                message: String::new()
+            }),
+            vec!["Cancel"]
+        );
+    }
+
+    #[test]
+    fn stage_message_prefers_carried_bridge_text() {
+        // Task 11b: a non-empty carried message wins over the JS
+        // fallback; an empty one keeps the fallback.
+        let mut state = FixesState {
+            stage: Some(FixStage::WaitingDownload {
+                pct: 10.0,
+                message: "Steam is working on the game files".to_string(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(stage_message(&state), "Steam is working on the game files");
+        state.stage = Some(FixStage::WaitingDownload {
+            pct: 10.0,
+            message: String::new(),
+        });
+        assert_eq!(stage_message(&state), "Waiting for Steam");
+        state.stage = Some(FixStage::Manifests {
+            message: "Installing the manifests this fix needs".to_string(),
+        });
+        assert_eq!(
+            stage_message(&state),
+            "Installing the manifests this fix needs"
+        );
+        state.stage = Some(FixStage::Extracting {
+            message: "Extracting the fix into Game400".to_string(),
+        });
+        assert_eq!(stage_message(&state), "Extracting the fix into Game400");
+        state.stage = Some(FixStage::Done {
+            message: "Fix applied to 2 file(s). Start the game from Steam.".to_string(),
+        });
+        assert_eq!(
+            stage_message(&state),
+            "Fix applied to 2 file(s). Start the game from Steam."
+        );
+        // Downloading keeps its byte suffixes on the carried base.
+        state.stage = Some(FixStage::Downloading {
+            bytes_done: 1_048_576,
+            bytes_total: 2_097_152,
+            message: "Downloading the fix".to_string(),
+        });
+        state.dl_bytes = 1_048_576;
+        state.dl_total = 2_097_152;
+        assert_eq!(
+            stage_message(&state),
+            "Downloading the fix — 1.0 MB / 2.0 MB"
+        );
     }
 
     #[test]
@@ -1633,7 +1805,12 @@ mod tests {
         let active = app.fixes.active.as_ref().expect("active game");
         assert_eq!(active.app_id, "400");
         assert_eq!(active.name, "Portal");
-        assert_eq!(app.fixes.stage, Some(FixStage::Start));
+        assert_eq!(
+            app.fixes.stage,
+            Some(FixStage::Start {
+                message: String::new()
+            })
+        );
         assert_eq!(app.fixes.progress, 0.0);
         let token = app.fixes.cancel.clone().expect("cancel token");
         assert!(!token.is_cancelled());
@@ -1655,6 +1832,7 @@ mod tests {
         let _task = app.update(Message::FixStageReceived(FixStage::Downloading {
             bytes_done: 1_048_576,
             bytes_total: 2_097_152,
+            message: "Downloading the fix".to_string(),
         }));
         assert_eq!(app.fixes.progress, 50.0);
         assert_eq!(app.fixes.dl_bytes, 1_048_576);
@@ -1676,6 +1854,7 @@ mod tests {
         let _task = app.update(Message::FixStageReceived(FixStage::Downloading {
             bytes_done: 1_048_576,
             bytes_total: 2_097_152,
+            message: "Downloading the fix".to_string(),
         }));
         assert!((app.fixes.dl_speed - 7_340_032.0).abs() < 1.0);
         assert_eq!(
@@ -1686,16 +1865,22 @@ mod tests {
         // Waiting polls carry their own percentage (bar source).
         let _task = app.update(Message::FixStageReceived(FixStage::WaitingDownload {
             pct: 25.0,
+            message: String::new(),
         }));
         assert_eq!(app.fixes.progress, 25.0);
 
         // The manifests stage arms the step-2 flag for the re-download
-        // wait that follows it in the simplified core engine.
-        let _task = app.update(Message::FixStageReceived(FixStage::Manifests));
+        // wait that follows it in the differ flow.
+        let _task = app.update(Message::FixStageReceived(FixStage::Manifests {
+            message: "Downloading manifests".to_string(),
+        }));
         assert!(app.fixes.manual_reason_manifests);
         assert_eq!(
             stage_step(
-                &FixStage::WaitingDownload { pct: 0.0 },
+                &FixStage::WaitingDownload {
+                    pct: 0.0,
+                    message: String::new()
+                },
                 app.fixes.manual_reason_manifests
             ),
             2
@@ -1703,9 +1888,14 @@ mod tests {
 
         // Terminal stages drop the cached list (`_games = null` in the
         // JS) so returning to the list reloads it.
-        let _task = app.update(Message::FixStageReceived(FixStage::Done));
+        let _task = app.update(Message::FixStageReceived(FixStage::Done {
+            message: "Fix applied to 2 file(s). Start the game from Steam.".to_string(),
+        }));
         assert!(app.fixes.games.is_none());
-        assert_eq!(stage_message(&app.fixes), "Fix applied");
+        assert_eq!(
+            stage_message(&app.fixes),
+            "Fix applied to 2 file(s). Start the game from Steam."
+        );
         drop(app.view());
 
         // Back from a finished flow does not cancel its token (the JS
@@ -1738,7 +1928,9 @@ mod tests {
         );
 
         // A late stage from the orphaned stream is dropped.
-        let _task = app.update(Message::FixStageReceived(FixStage::Done));
+        let _task = app.update(Message::FixStageReceived(FixStage::Done {
+            message: String::new(),
+        }));
         assert!(app.fixes.stage.is_none());
         assert!(app.fixes.active.is_none());
 
@@ -1780,6 +1972,7 @@ mod tests {
         // then the button disables itself as "Steam is open".
         let _task = app.update(Message::FixStageReceived(FixStage::DownloadRequired {
             reason: Reason::NotDownloaded,
+            message: "Download the game in Steam before applying a fix".to_string(),
         }));
         let _task = app.update(Message::FixOpenSteamClicked);
         assert_eq!(opened.lock().unwrap().as_slice(), ["steam://install/400"]);
@@ -1793,6 +1986,7 @@ mod tests {
         let _task = app.update(Message::FixStageReceived(FixStage::ManualDownload {
             url: "https://example.invalid/fix.zip".to_string(),
             name: "Portal Fix".to_string(),
+            message: "Download the fix in your browser".to_string(),
         }));
         assert!(
             !app.fixes.steam_opened,
@@ -1837,6 +2031,7 @@ mod tests {
         let _task = app.update(Message::FixStageReceived(FixStage::Downloading {
             bytes_done: 1,
             bytes_total: 2,
+            message: "Downloading the fix".to_string(),
         }));
         app.fixes.picker_open = true;
         let _task = app.update(Message::FixFileSupplied(generation, supplied.clone()));
@@ -1863,7 +2058,9 @@ mod tests {
             true,
         )]));
         let _task = app.update(Message::FixGameClicked("400".to_string()));
-        let _task = app.update(Message::FixStageReceived(FixStage::Done));
+        let _task = app.update(Message::FixStageReceived(FixStage::Done {
+            message: String::new(),
+        }));
         let _task = app.update(Message::FixStartGameClicked);
         assert_eq!(opened.lock().unwrap().as_slice(), ["steam://rungameid/400"]);
     }
@@ -1901,6 +2098,7 @@ mod tests {
         let _task = app.update(Message::FixGameClicked("400".to_string()));
         let _task = app.update(Message::FixStageReceived(FixStage::DownloadRequired {
             reason: Reason::NotDownloaded,
+            message: "Download the game in Steam before applying a fix".to_string(),
         }));
         assert_eq!(
             focus_targets(&app),
@@ -1920,6 +2118,7 @@ mod tests {
         let _task = app.update(Message::FixStageReceived(FixStage::ManualDownload {
             url: "https://example.invalid/fix.zip".to_string(),
             name: "Portal Fix".to_string(),
+            message: "Download the fix in your browser".to_string(),
         }));
         assert_eq!(
             focus_targets(&app),
@@ -1931,7 +2130,9 @@ mod tests {
             ]
         );
 
-        let _task = app.update(Message::FixStageReceived(FixStage::Done));
+        let _task = app.update(Message::FixStageReceived(FixStage::Done {
+            message: String::new(),
+        }));
         assert_eq!(
             focus_targets(&app),
             vec![
@@ -1980,18 +2181,22 @@ mod tests {
             "Waiting for the game download"
         );
 
-        // The status line routes DownloadRequired through the map.
+        // A message-less DownloadRequired routes through the map.
         let state = FixesState {
             stage: Some(FixStage::DownloadRequired {
                 reason: Reason::Busy,
+                message: String::new(),
             }),
             ..Default::default()
         };
         assert_eq!(stage_message(&state), "Steam is working on the game files");
-        // WaitingDownload carries no reason in the core, so its JS
-        // fallback stands (bridge reason text needs Task 11b).
+        // A message-less WaitingDownload keeps its JS fallback;
+        // core stages normally carry the bridge reason text (11b).
         let state = FixesState {
-            stage: Some(FixStage::WaitingDownload { pct: 40.0 }),
+            stage: Some(FixStage::WaitingDownload {
+                pct: 40.0,
+                message: String::new(),
+            }),
             ..Default::default()
         };
         assert_eq!(stage_message(&state), "Waiting for Steam");
@@ -2015,6 +2220,7 @@ mod tests {
         let _task = app.update(Message::FixGameClicked("400".to_string()));
         let _task = app.update(Message::FixStageReceived(FixStage::DownloadRequired {
             reason: Reason::Busy,
+            message: "Download the game in Steam before applying a fix".to_string(),
         }));
         let root = app.steam_path.clone().expect("steam root");
         std::fs::write(
@@ -2043,6 +2249,7 @@ mod tests {
         let _task = app.update(Message::FixStageReceived(FixStage::Downloading {
             bytes_done: 0,
             bytes_total: 0,
+            message: "Downloading the fix".to_string(),
         }));
         assert_eq!(app.fixes.dl_speed, 0.0);
         assert!(app.fixes.dl_last_at.is_none(), "prelude sets no baseline");
@@ -2051,6 +2258,7 @@ mod tests {
         let _task = app.update(Message::FixStageReceived(FixStage::Downloading {
             bytes_done: 1_048_576,
             bytes_total: 2_097_152,
+            message: "Downloading the fix".to_string(),
         }));
         assert_eq!(app.fixes.dl_speed, 0.0, "first real chunk takes no sample");
         assert!(
@@ -2063,6 +2271,7 @@ mod tests {
         let _task = app.update(Message::FixStageReceived(FixStage::Downloading {
             bytes_done: 2_097_152,
             bytes_total: 2_097_152,
+            message: "Downloading the fix".to_string(),
         }));
         assert!(app.fixes.dl_speed > 0.0, "second real chunk samples speed");
     }

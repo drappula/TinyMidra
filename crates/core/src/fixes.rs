@@ -20,22 +20,32 @@
 //! the staged apply flow (ACF completeness gate -> manifests refresh ->
 //! archive acquisition -> zip extraction over the game folder).
 //!
-//! Transliterates `sff/gui/bridges/fixes_bridge.py`.
+//! Transliterates `sff/gui/bridges/fixes_bridge.py`, including the
+//! manifests sub-flow (Task 11b): bundles are collected and inspected
+//! core-locally, differing manifests are published canonically,
+//! `setManifestid` pins are written into the Lua, ACF error state is
+//! cleared, and the expect-gids wait runs before the update lock —
+//! Python's `_run_fix_flow` order.
 //!
-//! Deliberate deviation — manifest parity is DEFERRED to a follow-up
-//! task after the providers manifest subsystem lands: Python downloads
-//! the bundles, inspects each `.manifest` (`sff.manifest.identity`),
-//! compares gids with the ACF `InstalledDepots`, publishes validated
-//! manifests, writes `setManifestid` pins into the Lua
-//! (`write_manifest_pins_to_lua` via `_apply_pins`), clears ACF error
-//! state, and waits for Steam to report the fix gids installed. Those
-//! helpers are not ported yet, so the Rust manifests stage downloads
-//! the bundles, publishes their `.manifest` zip members by file name
-//! into the primary depotcache and `<data_dir>/manifests`, then
-//! re-verifies ACF readiness (the regression guard). The update lock
-//! still follows Python's `_lock_manifests` placement — after
-//! manifests handling, only when manifests were processed — minus
-//! its deferred pin-writing half.
+//! Deliberate deviations, narrow:
+//! * Identity inspect is minimal: section framing plus the metadata
+//!   depot/gid protobuf walk (Python also validates the payload and
+//!   signature inner wires). Identity needs only the two metadata
+//!   fields, and a hand-rolled walk avoids a new protobuf dependency
+//!   in core; the providers crate keeps the full parse for its
+//!   decrypt path.
+//! * A bundle member failing identity validation (or whose file name
+//!   differs from its embedded identity) rejects the whole flow with
+//!   an `Error` stage; Python's `_collect_manifests` skips such
+//!   members and continues.
+//! * `_apply_pins`' steam-copy step (`install_lua_to_steam`,
+//!   providers-side) is not done: pins are written to the first
+//!   existing Lua candidate, which is the stplug-in file in the
+//!   normal case.
+//! * The manifests `DownloadRequired` stage carries
+//!   `Reason::Busy` as a placeholder: core `Reason` has no
+//!   manifests-pending variant, and the stage's `message` carries
+//!   the distinction (matching Python's `reason="manifests"` text).
 //! * Index cache: no in-memory cache / background refresh (the ctx
 //!   carries none); the disk cache (`fixes_index.json`, 10-minute TTL)
 //!   is honored synchronously and a stale copy is served only when the
@@ -76,19 +86,56 @@ const ARCHIVE_MAGICS: [(&[u8], &str); 3] = [
     (b"7z\xbc\xaf" as &[u8], ".7z"),
 ];
 
+/// One stage of the apply flow, carrying the bridge's `_message`
+/// string where Python emits one (every emit in `_run_fix_flow`
+/// does). The panel prefers a non-empty `message` over its JS
+/// fallbacks (Task 11b enrichment).
 #[derive(Clone, Debug, PartialEq)]
 pub enum FixStage {
-    Start,
-    Manifests,
-    DownloadRequired { reason: Reason },
-    WaitingDownload { pct: f32 },
-    ManualDownload { url: String, name: String },
-    WaitingFile,
-    Downloading { bytes_done: u64, bytes_total: u64 },
-    Extracting,
-    Done,
-    Error { message: String },
-    Cancelled,
+    /// "Checking game files".
+    Start {
+        message: String,
+    },
+    /// "Downloading manifests" while collecting, "Installing the
+    /// manifests this fix needs" when the ACF differs.
+    Manifests {
+        message: String,
+    },
+    DownloadRequired {
+        reason: Reason,
+        message: String,
+    },
+    WaitingDownload {
+        pct: f32,
+        message: String,
+    },
+    ManualDownload {
+        url: String,
+        name: String,
+        message: String,
+    },
+    WaitingFile {
+        message: String,
+    },
+    Downloading {
+        bytes_done: u64,
+        bytes_total: u64,
+        message: String,
+    },
+    /// "Extracting the fix into {game folder}".
+    Extracting {
+        message: String,
+    },
+    /// "Fix applied to {n} file(s). Start the game from Steam."
+    Done {
+        message: String,
+    },
+    Error {
+        message: String,
+    },
+    Cancelled {
+        message: String,
+    },
 }
 
 #[derive(Debug)]
@@ -168,7 +215,13 @@ async fn fail(
 
 /// Emit the terminal `Cancelled` stage and return its error.
 async fn cancelled(events: &tokio::sync::mpsc::Sender<FixStage>) -> FixError {
-    emit(events, FixStage::Cancelled).await;
+    emit(
+        events,
+        FixStage::Cancelled {
+            message: "Cancelled".to_string(),
+        },
+    )
+    .await;
     FixError::Cancelled
 }
 
@@ -191,6 +244,27 @@ fn percent(done: u64, total: u64) -> f32 {
         return 0.0;
     }
     (done as f32 * 100.0 / total as f32).clamp(0.0, 100.0)
+}
+
+/// The ACF `InstalledDepots` map (depot -> gid) for `app_id`; empty
+/// when no ACF is found (Python `_installed_manifest_map`).
+fn acf_installed_depots(steam_paths: &[PathBuf], app_id: &str) -> HashMap<String, String> {
+    crate::storage::acf::find_acf(steam_paths, app_id)
+        .map(|acf| acf.installed_depots)
+        .unwrap_or_default()
+}
+
+/// `_REASON_TEXT` in `fixes_bridge.py`, keyed by core `Reason`.
+/// `Ready` never rides a wait; it keeps Python's default text.
+fn reason_text(reason: Reason) -> &'static str {
+    match reason {
+        Reason::NotDownloaded => "Waiting for Steam to start the download",
+        Reason::Downloading => "Steam is downloading the game",
+        Reason::UpdateRequired => "Steam needs to update the game",
+        Reason::Busy => "Steam is working on the game files",
+        Reason::Incomplete => "The game files are incomplete",
+        Reason::Ready => "Waiting for Steam",
+    }
 }
 
 // ── Fixes index ──────────────────────────────────────────────────
@@ -330,33 +404,56 @@ fn parse_entry(raw: &Value) -> IndexEntry {
 // ── Waiting on Steam ─────────────────────────────────────────────
 
 /// Poll the ACF until the game reports ready, emitting
-/// `WaitingDownload` per poll (Python `_wait_ready`). Terminal emits
-/// (`Cancelled` / `Error`) happen here; the caller just propagates
-/// the error.
+/// `WaitingDownload` per poll (Python `_wait_ready`). With `expect`
+/// (depot -> gid pins), Steam must also report those manifests as
+/// installed; while only the gids are pending the wait message is
+/// `_REASON_TEXT["manifests_pending"]`. Terminal emits (`Cancelled`
+/// / `Error`) happen here; the caller just propagates the error.
 async fn wait_ready(
     ctx: &FixesCtx,
     app_id: &str,
     cancel: &CancellationToken,
     events: &tokio::sync::mpsc::Sender<FixStage>,
     timeout_message: &str,
+    expect: Option<&HashMap<String, String>>,
 ) -> Result<(), FixError> {
     let deadline = Instant::now() + ctx.wait_timeout;
     loop {
         if cancel.is_cancelled() {
             return Err(cancelled(events).await);
         }
-        let (ready, _reason, done, total) = acf_status(&ctx.steam_paths, app_id);
+        let (ready, reason, done, total) = acf_status(&ctx.steam_paths, app_id);
+        let mut manifests_pending = false;
+        let mut ready = ready;
         if ready {
-            return Ok(());
+            if let Some(expect) = expect {
+                let installed = acf_installed_depots(&ctx.steam_paths, app_id);
+                if expect
+                    .iter()
+                    .any(|(depot, gid)| installed.get(depot) != Some(gid))
+                {
+                    ready = false;
+                    manifests_pending = true;
+                }
+            }
+            if ready {
+                return Ok(());
+            }
         }
         if Instant::now() >= deadline {
             tracing::info!("fixes: gave up waiting on {app_id}");
             return Err(fail(events, timeout_message.to_string(), FixError::Timeout).await);
         }
+        let message = if manifests_pending {
+            "Steam is fetching the new manifests".to_string()
+        } else {
+            reason_text(reason).to_string()
+        };
         emit(
             events,
             FixStage::WaitingDownload {
                 pct: percent(done, total),
+                message,
             },
         )
         .await;
@@ -414,6 +511,7 @@ async fn download_bytes(
                         FixStage::Downloading {
                             bytes_done: buffer.len() as u64,
                             bytes_total: total,
+                            message: "Downloading the fix".to_string(),
                         },
                     )
                     .await;
@@ -436,43 +534,606 @@ async fn download_bytes(
     Some(buffer)
 }
 
-// ── Manifests refresh ────────────────────────────────────────────
+// ── Manifests ────────────────────────────────────────────────────
 
-/// Publish every `.manifest` member of a downloaded bundle (zip
-/// members by file name) into each depotcache-shaped directory.
-/// Non-zip bundles publish nothing.
-fn publish_manifest_members(data: &[u8], dirs: &[PathBuf]) {
-    let mut archive = match zip::ZipArchive::new(Cursor::new(data)) {
-        Ok(archive) => archive,
-        Err(_) => return,
+/// `MAX_MANIFEST` in `sff/manifest/identity.py`.
+const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+/// Section magics in `inspect_manifest` order (payload, metadata,
+/// signature).
+const MANIFEST_SECTIONS: [(u32, &str); 3] = [
+    (0x71F617D0, "payload"),
+    (0x1F4812BE, "metadata"),
+    (0x1B81B817, "signature"),
+];
+
+fn manifest_varint(data: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let mut value: u64 = 0;
+    for i in 0..10 {
+        if *pos >= data.len() {
+            return Err("Truncated manifest varint".to_string());
+        }
+        let byte = data[*pos];
+        *pos += 1;
+        if i == 9 && byte > 1 {
+            return Err("Manifest varint overflow".to_string());
+        }
+        value |= ((byte & 127) as u64) << (i * 7);
+        if byte & 128 == 0 {
+            return Ok(value);
+        }
+    }
+    Err("Manifest varint overflow".to_string())
+}
+
+/// The metadata section walk from `identity.py`'s `_wire` (metadata
+/// kind only): field/wire bounds, integer-overflow rules, and
+/// duplicate-identity rejection, returning `(depot_id, gid)` with
+/// absent fields as 0 (Python's `identity.get(field, 0)`).
+fn parse_metadata_identity(data: &[u8]) -> Result<(u64, u64), String> {
+    let mut pos = 0usize;
+    let mut depot: Option<u64> = None;
+    let mut gid: Option<u64> = None;
+    while pos < data.len() {
+        let tag = manifest_varint(data, &mut pos)?;
+        let field = tag >> 3;
+        let wire = tag & 7;
+        if field == 0 || field > 0x1FFF_FFFF {
+            return Err("Invalid manifest field".to_string());
+        }
+        if field <= 9 && wire != 0 {
+            return Err("Invalid metadata wire type".to_string());
+        }
+        match wire {
+            0 => {
+                let value = manifest_varint(data, &mut pos)?;
+                if [1, 3, 7, 8, 9].contains(&field) && value > 0xFFFF_FFFF {
+                    return Err("Metadata integer overflow".to_string());
+                }
+                if field == 4 && value > 1 {
+                    return Err("Metadata integer overflow".to_string());
+                }
+                match field {
+                    1 => {
+                        if depot.is_some() {
+                            return Err("Duplicate manifest identity".to_string());
+                        }
+                        depot = Some(value);
+                    }
+                    2 => {
+                        if gid.is_some() {
+                            return Err("Duplicate manifest identity".to_string());
+                        }
+                        gid = Some(value);
+                    }
+                    _ => {}
+                }
+            }
+            1 => {
+                if data.len() - pos < 8 {
+                    return Err("Truncated manifest field".to_string());
+                }
+                pos += 8;
+            }
+            5 => {
+                if data.len() - pos < 4 {
+                    return Err("Truncated manifest field".to_string());
+                }
+                pos += 4;
+            }
+            2 => {
+                let length = manifest_varint(data, &mut pos)? as usize;
+                if length > data.len() - pos {
+                    return Err("Truncated manifest field".to_string());
+                }
+                pos += length;
+            }
+            _ => return Err("Unsupported manifest wire type".to_string()),
+        }
+        if pos > data.len() {
+            return Err("Truncated manifest field".to_string());
+        }
+    }
+    Ok((depot.unwrap_or(0), gid.unwrap_or(0)))
+}
+
+/// Core-local minimal identity inspect (see module docs): section
+/// framing for payload/metadata/signature, the metadata depot/gid
+/// walk, terminal magic, size bounds, and zero-identity rejection —
+/// `inspect_manifest` in `sff/manifest/identity.py` minus the
+/// payload/signature inner-wire validation. Error strings mirror
+/// Python's `ValueError` texts.
+fn inspect_manifest(raw: &[u8]) -> Result<(u64, u64), String> {
+    if raw.len() < 28 || raw.len() > MAX_MANIFEST_BYTES {
+        return Err("Manifest size out of bounds".to_string());
+    }
+    let mut pos = 0usize;
+    let mut identity = (0u64, 0u64);
+    for (idx, (magic, kind)) in MANIFEST_SECTIONS.iter().enumerate() {
+        if raw.len() - pos < 8 {
+            return Err("Truncated manifest section".to_string());
+        }
+        let marker = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+        let length = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if marker != *magic || length > raw.len() - pos || (idx > 0 && length > 65_536) {
+            return Err("Invalid manifest section".to_string());
+        }
+        if *kind == "metadata" {
+            identity = parse_metadata_identity(&raw[pos..pos + length])?;
+        }
+        pos += length;
+    }
+    if raw.len() - pos != 4 {
+        return Err("Invalid manifest terminal".to_string());
+    }
+    let end = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+    if end != 0x32C4_15AB {
+        return Err("Invalid manifest terminal".to_string());
+    }
+    if identity.0 == 0 || identity.1 == 0 {
+        return Err("Missing manifest identity".to_string());
+    }
+    Ok(identity)
+}
+
+/// Why a manifest collection stopped: cancellation (partial results
+/// discarded, as Python checks its cancel event after collecting) or
+/// a whole-bundle identity rejection (see module docs).
+enum CollectError {
+    Cancelled,
+    Rejected(String),
+}
+
+/// Python `_collect_manifests`: download each bundle, take its
+/// `.manifest` members (a non-zip bundle is one raw member), inspect
+/// each, and key the validated bytes by `(depot, gid)`. Unreachable
+/// bundles are skipped with a debug log, as in Python.
+async fn collect_manifests(
+    urls: &[String],
+    cancel: &CancellationToken,
+) -> Result<HashMap<(String, String), Vec<u8>>, CollectError> {
+    let mut raws: HashMap<(String, String), Vec<u8>> = HashMap::new();
+    for url in urls {
+        if cancel.is_cancelled() {
+            return Err(CollectError::Cancelled);
+        }
+        let Some(data) = download_bytes(url, cancel, None).await else {
+            tracing::debug!("fixes: manifest bundle unreachable: {url}");
+            continue;
+        };
+        let mut members: Vec<(Option<String>, Vec<u8>)> = Vec::new();
+        let mut is_zip = false;
+        if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(&data)) {
+            is_zip = true;
+            for idx in 0..archive.len() {
+                let Ok(mut entry) = archive.by_index(idx) else {
+                    continue;
+                };
+                if entry.is_dir() || !entry.name().to_lowercase().ends_with(".manifest") {
+                    continue;
+                }
+                let basename = entry.name().rsplit('/').next().unwrap_or("").to_string();
+                let mut bytes = Vec::new();
+                if let Err(err) = entry.read_to_end(&mut bytes) {
+                    return Err(CollectError::Rejected(err.to_string()));
+                }
+                members.push((Some(basename), bytes));
+            }
+        }
+        if !is_zip {
+            members.push((None, data));
+        }
+        for (name, bytes) in members {
+            let (depot, gid) = inspect_manifest(&bytes).map_err(CollectError::Rejected)?;
+            if let Some(name) = &name {
+                let canonical = format!("{depot}_{gid}.manifest");
+                if *name != canonical {
+                    return Err(CollectError::Rejected(
+                        "Manifest filename does not match embedded identity".to_string(),
+                    ));
+                }
+            }
+            raws.insert((depot.to_string(), gid.to_string()), bytes);
+        }
+    }
+    Ok(raws)
+}
+
+/// Python `read_valid`: the target already holds a manifest with
+/// this identity (size-capped), so publishing is a no-op.
+fn read_valid_manifest(path: &Path, depot: &str, gid: &str) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
     };
-    for idx in 0..archive.len() {
-        let mut entry = match archive.by_index(idx) {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-        if entry.is_dir() || !entry.name().to_lowercase().ends_with(".manifest") {
-            continue;
-        }
-        let Some(rel) = entry.enclosed_name() else {
-            continue;
-        };
-        let Some(file_name) = rel.file_name().map(|n| n.to_os_string()) else {
-            continue;
-        };
-        let mut bytes = Vec::new();
-        if entry.read_to_end(&mut bytes).is_err() {
-            continue;
-        }
-        for dir in dirs {
-            let result =
-                fs::create_dir_all(dir).and_then(|()| fs::write(dir.join(&file_name), &bytes));
-            if let Err(err) = result {
+    if !metadata.is_file() || metadata.len() as usize > MAX_MANIFEST_BYTES {
+        return false;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    inspect_manifest(&bytes)
+        .map(|(d, g)| d.to_string() == depot && g.to_string() == gid)
+        .unwrap_or(false)
+}
+
+/// Python `publish_manifest` for an already-inspected raw manifest:
+/// canonical `{depot}_{gid}.manifest` name, atomic temp+rename
+/// write, 4 attempts with a 10 ms pause on permission errors (a
+/// racing valid copy short-circuits). Returns publish success.
+fn publish_manifest(dir: &Path, raw: &[u8], depot: &str, gid: &str) -> bool {
+    let target = dir.join(format!("{depot}_{gid}.manifest"));
+    if read_valid_manifest(&target, depot, gid) {
+        return true;
+    }
+    if let Err(err) = fs::create_dir_all(dir) {
+        tracing::debug!(
+            "fixes: could not create manifest dir {}: {err}",
+            dir.display()
+        );
+        return false;
+    }
+    for attempt in 0..4 {
+        match crate::fs_atomic::write_atomic(&target, raw) {
+            Ok(()) => return true,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                if read_valid_manifest(&target, depot, gid) {
+                    return true;
+                }
+                if attempt == 3 {
+                    tracing::debug!(
+                        "fixes: could not publish manifest {}: {err}",
+                        target.display()
+                    );
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
                 tracing::debug!(
                     "fixes: could not publish manifest {}: {err}",
-                    file_name.to_string_lossy()
+                    target.display()
                 );
+                return false;
             }
+        }
+    }
+    false
+}
+
+/// Python `_install_manifests`: publish every collected manifest to
+/// each target directory (primary depotcache, then the staging
+/// dir); the returned map holds only fully published depots.
+fn install_manifests(
+    raws: &HashMap<(String, String), Vec<u8>>,
+    dirs: &[PathBuf],
+) -> HashMap<String, String> {
+    let mut manifest_map: HashMap<String, String> = HashMap::new();
+    for ((depot, gid), raw) in raws {
+        let mut published = true;
+        for dir in dirs {
+            if !publish_manifest(dir, raw, depot, gid) {
+                tracing::warn!("fixes: could not publish manifest {depot}_{gid}");
+                published = false;
+                break;
+            }
+        }
+        if published {
+            manifest_map.insert(depot.clone(), gid.clone());
+        }
+    }
+    manifest_map
+}
+
+/// A full-line active pin (`_SETMANIFESTID_LINE_REGEX`):
+/// `(indent byte length, depot)` for
+/// `^\s*setManifestid\s*\(\s*(\d+)\s*,\s*['"]\d+['"]\s*(?:,\s*\d+\s*)?\)\s*$`.
+fn active_pin_line(line: &str) -> Option<(usize, String)> {
+    let skip_ws = crate::update_pins::skip_ws;
+    let indent = skip_ws(line, 0);
+    if !crate::update_pins::has_set_manifestid_at(line, indent) {
+        return None;
+    }
+    let mut i = skip_ws(line, indent + "setManifestid".len());
+    if !line[i..].starts_with('(') {
+        return None;
+    }
+    i = skip_ws(line, i + 1);
+    let start = i;
+    while line[i..].starts_with(|c: char| c.is_ascii_digit()) {
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    let depot = line[start..i].to_string();
+    i = skip_ws(line, i);
+    if !line[i..].starts_with(',') {
+        return None;
+    }
+    i = skip_ws(line, i + 1);
+    let quote = line[i..].chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    i += quote.len_utf8();
+    let start = i;
+    while line[i..].starts_with(|c: char| c.is_ascii_digit()) {
+        i += 1;
+    }
+    if i == start || line[i..].chars().next() != Some(quote) {
+        return None;
+    }
+    i += quote.len_utf8();
+    i = skip_ws(line, i);
+    if line[i..].starts_with(',') {
+        i = skip_ws(line, i + 1);
+        let start = i;
+        while line[i..].starts_with(|c: char| c.is_ascii_digit()) {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        i = skip_ws(line, i);
+    }
+    if !line[i..].starts_with(')') {
+        return None;
+    }
+    i = skip_ws(line, i + 1);
+    (i == line.len()).then_some((indent, depot))
+}
+
+/// The depot of a keyed `addappid(<depot>,<digit>,"<key>")` call
+/// anywhere in the line (`_KEYED_ADDAPPID_LINE_REGEX`, searched).
+fn keyed_addappid_depot(line: &str) -> Option<String> {
+    let skip_ws = crate::update_pins::skip_ws;
+    let at = line.find("addappid")?;
+    let mut i = skip_ws(line, at + "addappid".len());
+    if !line[i..].starts_with('(') {
+        return None;
+    }
+    i = skip_ws(line, i + 1);
+    let start = i;
+    while line[i..].starts_with(|c: char| c.is_ascii_digit()) {
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    let depot = line[start..i].to_string();
+    i = skip_ws(line, i);
+    if !line[i..].starts_with(',') {
+        return None;
+    }
+    i = skip_ws(line, i + 1);
+    // Exactly one digit (Python's `\d` depot-key slot).
+    if !line[i..].starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    i += 1;
+    i = skip_ws(line, i);
+    if !line[i..].starts_with(',') {
+        return None;
+    }
+    i = skip_ws(line, i + 1);
+    let quote = line[i..].chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    i += quote.len_utf8();
+    let rel = line[i..].find(quote)?;
+    let token = &line[i..i + rel];
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return None;
+    }
+    i = skip_ws(line, i + rel + quote.len_utf8());
+    line[i..].starts_with(')').then_some(depot)
+}
+
+/// Transliteration of `write_manifest_pins_to_lua` in
+/// `sff/lua/manager.py`: commented pins dropped, the first active
+/// pin per pinned depot rewritten (later duplicates dropped), a pin
+/// inserted after a keyed `addappid` line when the depot has no
+/// active pin anywhere, remaining depots appended in numeric order.
+/// Returns the number of depots pinned.
+fn write_manifest_pins_to_lua(
+    path: &Path,
+    manifest_map: &HashMap<String, String>,
+) -> std::io::Result<usize> {
+    let pins: HashMap<String, String> = manifest_map
+        .iter()
+        .filter(|(depot, gid)| {
+            crate::update_pins::is_digits(depot) && crate::update_pins::is_digits(gid)
+        })
+        .map(|(depot, gid)| (depot.clone(), gid.clone()))
+        .collect();
+    if pins.is_empty() {
+        return Ok(0);
+    }
+    let text = crate::update_pins::read_lua_text_result(path)?;
+    let lines: Vec<&str> = text.lines().collect();
+
+    let mut existing_pin_depots: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for line in &lines {
+        if crate::update_pins::commented_pin_indent(line).is_some() {
+            continue;
+        }
+        if let Some((_indent, depot)) = active_pin_line(line) {
+            existing_pin_depots.insert(depot);
+        }
+    }
+
+    let mut rewritten: Vec<String> = Vec::new();
+    let mut written: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for line in &lines {
+        if crate::update_pins::commented_pin_indent(line).is_some() {
+            continue;
+        }
+        if let Some((indent, depot)) = active_pin_line(line) {
+            if pins.contains_key(&depot) {
+                if written.contains(&depot) {
+                    continue;
+                }
+                rewritten.push(format!(
+                    "{}setManifestid({depot}, \"{}\")",
+                    &line[..indent],
+                    pins[&depot]
+                ));
+                written.insert(depot);
+            } else {
+                rewritten.push((*line).to_string());
+            }
+            continue;
+        }
+        rewritten.push((*line).to_string());
+        if let Some(depot) = keyed_addappid_depot(line) {
+            if pins.contains_key(&depot)
+                && !existing_pin_depots.contains(&depot)
+                && !written.contains(&depot)
+            {
+                rewritten.push(format!("setManifestid({depot}, \"{}\")", pins[&depot]));
+                written.insert(depot);
+            }
+        }
+    }
+
+    let mut remaining: Vec<&String> = pins.keys().filter(|d| !written.contains(*d)).collect();
+    remaining.sort_by_key(|depot| depot.parse::<u64>().unwrap_or(u64::MAX));
+    for depot in remaining {
+        rewritten.push(format!("setManifestid({depot}, \"{}\")", pins[depot]));
+        written.insert(depot.clone());
+    }
+
+    let new_text = format!("{}\n", rewritten.join("\n").trim_end());
+    if new_text != text {
+        crate::fs_atomic::write_atomic(path, new_text.as_bytes())?;
+    }
+    Ok(written.len())
+}
+
+/// Python `_lua_paths` in order: the primary root's stplug-in Lua,
+/// the app-data `saved_lua` copy, then `<cwd>/saved_lua`.
+fn lua_pin_paths(ctx: &FixesCtx, app_id: &str) -> Vec<PathBuf> {
+    let file = format!("{app_id}.lua");
+    let mut paths = Vec::new();
+    if let Some(primary) = ctx.steam_paths.first() {
+        paths.push(primary.join("config").join("stplug-in").join(&file));
+    }
+    paths.push(ctx.data_dir.join("saved_lua").join(&file));
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_path = cwd.join("saved_lua").join(&file);
+        if !paths.contains(&cwd_path) {
+            paths.push(cwd_path);
+        }
+    }
+    paths
+}
+
+/// Python `_apply_pins`: write the pins into the first existing Lua
+/// candidate (failures logged, next candidate tried). Its
+/// `install_lua_to_steam` copy step is providers-side and deferred
+/// (see module docs).
+fn apply_pins(ctx: &FixesCtx, app_id: &str, manifest_map: &HashMap<String, String>) -> usize {
+    for path in lua_pin_paths(ctx, app_id) {
+        if !path.is_file() {
+            continue;
+        }
+        match write_manifest_pins_to_lua(&path, manifest_map) {
+            Ok(pinned) => return pinned,
+            Err(err) => {
+                tracing::warn!("fixes: pinning {} failed: {err}", path.display());
+                continue;
+            }
+        }
+    }
+    tracing::debug!("fixes: no Lua found to pin for {app_id}");
+    0
+}
+
+/// Set one AppState field to a string value, inserting the key when
+/// absent (Python `app_state[key] = value`).
+fn set_acf_field(state: &mut crate::storage::vdf::VdfValue, key: &str, value: &str) {
+    if let Some(existing) = state.get_mut(key) {
+        *existing = crate::storage::vdf::VdfValue::Str(value.to_string());
+    } else if let crate::storage::vdf::VdfValue::Table(entries) = state {
+        entries.push((
+            key.to_string(),
+            crate::storage::vdf::VdfValue::Str(value.to_string()),
+        ));
+    }
+}
+
+/// Transliteration of `_clear_acf_error_state` / `ACFWriter.
+/// _patch_acf_error_state`: zero the download-error counters and
+/// clear StateFlags bit 16, rewriting the ACF (tabbed VDF) only
+/// when something changed. Failures are logged and swallowed, as
+/// in Python.
+fn clear_acf_error_state(ctx: &FixesCtx, app_id: &str) {
+    let acf_path = ctx
+        .steam_paths
+        .iter()
+        .map(|root| {
+            root.join("steamapps")
+                .join(format!("appmanifest_{app_id}.acf"))
+        })
+        .find(|path| path.is_file());
+    let Some(acf_path) = acf_path else {
+        return;
+    };
+    let outcome = (|| -> Result<bool, String> {
+        let text = fs::read_to_string(&acf_path).map_err(|err| err.to_string())?;
+        let mut doc = crate::storage::vdf::parse(&text).map_err(|err| err.to_string())?;
+        let Some(state) = doc.get_mut("AppState") else {
+            return Ok(false);
+        };
+        if state.as_table().is_none() {
+            return Ok(false);
+        }
+        let mut patched = false;
+        for key in [
+            "UpdateResult",
+            "FullValidateAfterNextUpdate",
+            "ScheduledAutoUpdate",
+            "BytesToDownload",
+            "BytesDownloaded",
+            "BytesToStage",
+            "BytesStaged",
+            "StagingSize",
+        ] {
+            let clean = state.get(key).and_then(|v| v.as_str()) == Some("0");
+            if !clean {
+                set_acf_field(state, key, "0");
+                patched = true;
+            }
+        }
+        if let Some(flags_text) = state
+            .get("StateFlags")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+        {
+            if let Ok(flags) = flags_text.trim().parse::<i64>() {
+                if flags & 16 != 0 {
+                    set_acf_field(state, "StateFlags", &(flags & !16).to_string());
+                    patched = true;
+                }
+            }
+        }
+        if patched {
+            fs::write(&acf_path, crate::storage::vdf::render(&doc))
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(patched)
+    })();
+    match outcome {
+        Ok(true) => {
+            tracing::info!("fixes: patched ACF error state for {app_id}");
+        }
+        Ok(false) => {
+            tracing::debug!("fixes: ACF error state already clean for {app_id}");
+        }
+        Err(err) => {
+            tracing::warn!("fixes: ACF error-state clear failed for {app_id}: {err}");
         }
     }
 }
@@ -572,7 +1233,13 @@ async fn wait_manual_file(
             tracing::info!("fixes: found browser download {}", found.display());
             return Some(found);
         }
-        emit(events, FixStage::WaitingFile).await;
+        emit(
+            events,
+            FixStage::WaitingFile {
+                message: "Waiting for the fix file to finish downloading".to_string(),
+            },
+        )
+        .await;
         if supply_open {
             tokio::select! {
                 _ = cancel.cancelled() => return None,
@@ -774,7 +1441,13 @@ pub async fn apply_fix(
     };
     let entry = parse_entry(raw_entry);
 
-    emit(&events, FixStage::Start).await;
+    emit(
+        &events,
+        FixStage::Start {
+            message: "Checking game files".to_string(),
+        },
+    )
+    .await;
     if cancel.is_cancelled() {
         return Err(cancelled(&events).await);
     }
@@ -783,7 +1456,14 @@ pub async fn apply_fix(
     // downloaded game.
     let (ready, reason, _done, _total) = acf_status(&ctx.steam_paths, app_id);
     if !ready {
-        emit(&events, FixStage::DownloadRequired { reason }).await;
+        emit(
+            &events,
+            FixStage::DownloadRequired {
+                reason,
+                message: "Download the game in Steam before applying a fix".to_string(),
+            },
+        )
+        .await;
     }
     wait_ready(
         ctx,
@@ -791,49 +1471,90 @@ pub async fn apply_fix(
         &cancel,
         &events,
         "Steam never finished the download",
+        None,
     )
     .await?;
     if cancel.is_cancelled() {
         return Err(cancelled(&events).await);
     }
 
-    // Manifests handling, only when the entry ships manifests
-    // (Python: `if manifests:` at fixes_bridge.py:771). Fetch the
-    // bundles and publish their manifests, re-verify the game is
-    // still complete — a regression here aborts before anything
-    // extracts — then lock this game's updates off so Steam cannot
-    // drift the depots away from the fix afterwards (Python
-    // `_lock_manifests`, fixes_bridge.py:801; its pin-writing half
-    // `_apply_pins` is deferred with the manifest identity helpers).
+    // Manifests handling, only when the entry ships manifests that
+    // collect successfully (Python: `if manifests:` at
+    // fixes_bridge.py:771). Differing manifests follow Python's
+    // install -> pins -> clear ACF error state -> download_required
+    // -> expect-gids wait sequence; matching manifests install and
+    // lock directly. The lock (`_lock_manifests`: pins again +
+    // updates off) runs last, inside this block only.
     if !entry.manifests.is_empty() {
-        emit(&events, FixStage::Manifests).await;
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        if let Some(primary) = ctx.steam_paths.first() {
-            dirs.push(primary.join("depotcache"));
+        emit(
+            &events,
+            FixStage::Manifests {
+                message: "Downloading manifests".to_string(),
+            },
+        )
+        .await;
+        let raws = match collect_manifests(&entry.manifests, &cancel).await {
+            Ok(raws) => raws,
+            Err(CollectError::Cancelled) => return Err(cancelled(&events).await),
+            Err(CollectError::Rejected(detail)) => {
+                return Err(fail(
+                    &events,
+                    format!("Fix failed: {detail}"),
+                    FixError::Failed(detail),
+                )
+                .await);
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(cancelled(&events).await);
         }
-        dirs.push(ctx.data_dir.join("manifests"));
-        let mut processed = false;
-        for url in &entry.manifests {
-            if cancel.is_cancelled() {
-                return Err(cancelled(&events).await);
+        if !raws.is_empty() {
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            if let Some(primary) = ctx.steam_paths.first() {
+                dirs.push(primary.join("depotcache"));
             }
-            if let Some(data) = download_bytes(url, &cancel, None).await {
-                processed = true;
-                publish_manifest_members(&data, &dirs);
-            }
-            if cancel.is_cancelled() {
-                return Err(cancelled(&events).await);
-            }
-        }
-        if processed {
-            wait_ready(
-                ctx,
-                app_id,
-                &cancel,
-                &events,
-                "Steam never finished downloading the new manifests",
-            )
-            .await?;
+            dirs.push(ctx.data_dir.join("manifests"));
+            let installed = acf_installed_depots(&ctx.steam_paths, app_id);
+            let differ = raws
+                .keys()
+                .any(|(depot, gid)| installed.get(depot) != Some(gid));
+            let manifest_map = if differ {
+                emit(
+                    &events,
+                    FixStage::Manifests {
+                        message: "Installing the manifests this fix needs".to_string(),
+                    },
+                )
+                .await;
+                let manifest_map = install_manifests(&raws, &dirs);
+                apply_pins(ctx, app_id, &manifest_map);
+                clear_acf_error_state(ctx, app_id);
+                // Python's reason here is "manifests"; core Reason has
+                // no such variant, so Busy stands in and the message
+                // carries the distinction (see module docs).
+                emit(
+                    &events,
+                    FixStage::DownloadRequired {
+                        reason: Reason::Busy,
+                        message: "Download the game again in Steam so the fixed files match"
+                            .to_string(),
+                    },
+                )
+                .await;
+                wait_ready(
+                    ctx,
+                    app_id,
+                    &cancel,
+                    &events,
+                    "Steam never finished downloading the new manifests",
+                    Some(&manifest_map),
+                )
+                .await?;
+                manifest_map
+            } else {
+                install_manifests(&raws, &dirs)
+            };
+            apply_pins(ctx, app_id, &manifest_map);
             for root in &ctx.steam_paths {
                 crate::update_pins::set_game_allow_update(root, app_id, false);
             }
@@ -866,6 +1587,7 @@ pub async fn apply_fix(
             FixStage::Downloading {
                 bytes_done: 0,
                 bytes_total: 0,
+                message: "Downloading the fix".to_string(),
             },
         )
         .await;
@@ -885,6 +1607,7 @@ pub async fn apply_fix(
                 FixStage::ManualDownload {
                     url: url.clone(),
                     name: entry.name.clone(),
+                    message: "Download the fix in your browser".to_string(),
                 },
             )
             .await;
@@ -930,7 +1653,19 @@ pub async fn apply_fix(
     if cancel.is_cancelled() {
         return Err(cancelled(&events).await);
     }
-    emit(&events, FixStage::Extracting).await;
+    emit(
+        &events,
+        FixStage::Extracting {
+            message: format!(
+                "Extracting the fix into {}",
+                game_dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+        },
+    )
+    .await;
 
     let (head, suffix_name): (Vec<u8>, String) = match &archive {
         Archive::Bytes(data, url) => (data[..data.len().min(8)].to_vec(), url.clone()),
@@ -1005,7 +1740,15 @@ pub async fn apply_fix(
                 "fixes: applied fix for {app_id} into {} ({written} entries)",
                 game_dir.display()
             );
-            emit(&events, FixStage::Done).await;
+            emit(
+                &events,
+                FixStage::Done {
+                    message: format!(
+                        "Fix applied to {written} file(s). Start the game from Steam."
+                    ),
+                },
+            )
+            .await;
             Ok(())
         }
         Err(message) => Err(fail(
@@ -1055,9 +1798,29 @@ mod tests {
     }
 
     fn write_acf(root: &Path, flags: u64, downloaded: u64, total: u64) {
-        let text = format!(
-            "\"AppState\"\n{{\n\t\"appid\"\t\t\"400\"\n\t\"name\"\t\t\"Test Game\"\n\t\"installdir\"\t\t\"Game400\"\n\t\"StateFlags\"\t\t\"{flags}\"\n\t\"BytesDownloaded\"\t\t\"{downloaded}\"\n\t\"BytesToDownload\"\t\t\"{total}\"\n}}\n"
+        write_acf_depots(root, flags, downloaded, total, &[]);
+    }
+
+    fn write_acf_depots(
+        root: &Path,
+        flags: u64,
+        downloaded: u64,
+        total: u64,
+        depots: &[(&str, &str)],
+    ) {
+        let mut text = format!(
+            "\"AppState\"\n{{\n\t\"appid\"\t\t\"400\"\n\t\"name\"\t\t\"Test Game\"\n\t\"installdir\"\t\t\"Game400\"\n\t\"StateFlags\"\t\t\"{flags}\"\n\t\"BytesDownloaded\"\t\t\"{downloaded}\"\n\t\"BytesToDownload\"\t\t\"{total}\"\n"
         );
+        if !depots.is_empty() {
+            text.push_str("\t\"InstalledDepots\"\n\t{\n");
+            for (depot, gid) in depots {
+                text.push_str(&format!(
+                    "\t\t\"{depot}\"\n\t\t{{\n\t\t\t\"manifest\"\t\t\"{gid}\"\n\t\t}}\n"
+                ));
+            }
+            text.push_str("\t}\n");
+        }
+        text.push_str("}\n");
         fs::write(root.join("steamapps").join("appmanifest_400.acf"), text).unwrap();
     }
 
@@ -1102,8 +1865,47 @@ mod tests {
         zip_bytes(&[("fix.txt", b"FIXED"), ("sub/nested.txt", b"NESTED")])
     }
 
+    /// A minimal valid Steam manifest: empty payload/signature
+    /// sections, a metadata section carrying depot/gid varints, and
+    /// the terminal magic (the framing `inspect_manifest` checks).
+    fn manifest_bytes(depot: u64, gid: u64) -> Vec<u8> {
+        fn varint(mut value: u64, out: &mut Vec<u8>) {
+            loop {
+                let byte = (value & 0x7f) as u8;
+                value >>= 7;
+                if value > 0 {
+                    out.push(byte | 0x80);
+                } else {
+                    out.push(byte);
+                    break;
+                }
+            }
+        }
+        let mut metadata = vec![0x08];
+        varint(depot, &mut metadata);
+        metadata.push(0x10);
+        varint(gid, &mut metadata);
+        let mut out = Vec::new();
+        for (magic, section) in [
+            (0x71F617D0u32, &[][..]),
+            (0x1F4812BE, &metadata[..]),
+            (0x1B81B817, &[][..]),
+        ] {
+            out.extend_from_slice(&magic.to_le_bytes());
+            out.extend_from_slice(&(section.len() as u32).to_le_bytes());
+            out.extend_from_slice(section);
+        }
+        out.extend_from_slice(&0x32C415ABu32.to_le_bytes());
+        out
+    }
+
     fn manifest_zip() -> Vec<u8> {
-        zip_bytes(&[("4001_123.manifest", b"MANIFESTBYTES")])
+        zip_bytes(&[("4001_123.manifest", &manifest_bytes(4001, 123))])
+    }
+
+    fn mismatch_manifest_zip() -> Vec<u8> {
+        // Member name claims gid 999; the embedded identity is 123.
+        zip_bytes(&[("4001_999.manifest", &manifest_bytes(4001, 123))])
     }
 
     /// Minimal loopback HTTP server for the auto-download paths: serves
@@ -1210,10 +2012,6 @@ mod tests {
         stages
     }
 
-    fn stage_index(stages: &[FixStage], probe: &FixStage) -> Option<usize> {
-        stages.iter().position(|stage| stage == probe)
-    }
-
     fn lua_has_active_pin(steam: &Path) -> bool {
         let text = fs::read_to_string(steam.join("config/stplug-in/400.lua")).unwrap_or_default();
         text.lines().any(|line| {
@@ -1225,7 +2023,9 @@ mod tests {
     #[tokio::test]
     async fn apply_fix_happy_path_extracts_zip_over_game() {
         let (_dir, steam, data) = make_tree();
-        write_acf(&steam, READY_FLAGS, 100, 100);
+        // ACF already reports the fix manifests installed, so the
+        // manifests stage takes Python's no-differ branch.
+        write_acf_depots(&steam, READY_FLAGS, 100, 100, &[("4001", "123")]);
         write_game_lua(&steam);
         seed_game_files(&steam);
         let server = TestServer::start(fix_zip(), manifest_zip(), Arc::new(|| {}));
@@ -1239,7 +2039,7 @@ mod tests {
                 }
             }),
         );
-        let ctx = Arc::new(test_ctx(steam.clone(), data));
+        let ctx = Arc::new(test_ctx(steam.clone(), data.clone()));
         let (supply_tx, supply_rx) = tokio::sync::mpsc::channel(4);
         let (events_tx, events_rx) = tokio::sync::mpsc::channel(256);
         let spawned_ctx = Arc::clone(&ctx);
@@ -1258,29 +2058,60 @@ mod tests {
         drop(supply_tx);
 
         assert!(result.is_ok(), "apply_fix failed: {result:?}");
-        let start = stage_index(&stages, &FixStage::Start).expect("Start stage");
-        let manifests = stage_index(&stages, &FixStage::Manifests).expect("Manifests stage");
+        let start = stages
+            .iter()
+            .position(|stage| matches!(stage, FixStage::Start { .. }))
+            .expect("Start stage");
+        let manifests = stages
+            .iter()
+            .position(|stage| matches!(stage, FixStage::Manifests { .. }))
+            .expect("Manifests stage");
         let downloading = stages
             .iter()
             .position(|stage| matches!(stage, FixStage::Downloading { .. }))
             .expect("Downloading stage");
-        let extracting = stage_index(&stages, &FixStage::Extracting).expect("Extracting stage");
-        let done = stage_index(&stages, &FixStage::Done).expect("Done stage");
+        let extracting = stages
+            .iter()
+            .position(|stage| matches!(stage, FixStage::Extracting { .. }))
+            .expect("Extracting stage");
+        let done = stages
+            .iter()
+            .position(|stage| matches!(stage, FixStage::Done { .. }))
+            .expect("Done stage");
         assert!(start < manifests);
         assert!(manifests < downloading);
         assert!(downloading < extracting);
         assert!(extracting < done);
+        // Bridge stage messages ride the stages (Task 11b).
+        assert!(stages.contains(&FixStage::Start {
+            message: "Checking game files".to_string()
+        }));
+        assert!(stages.contains(&FixStage::Manifests {
+            message: "Downloading manifests".to_string()
+        }));
+        assert!(stages.contains(&FixStage::Extracting {
+            message: "Extracting the fix into Game400".to_string()
+        }));
+        assert!(stages.contains(&FixStage::Done {
+            message: "Fix applied to 2 file(s). Start the game from Steam.".to_string()
+        }));
 
         let game = steam.join("steamapps/common/Game400");
         assert_eq!(fs::read(game.join("fix.txt")).unwrap(), b"FIXED");
         assert_eq!(fs::read(game.join("sub/nested.txt")).unwrap(), b"NESTED");
         assert_eq!(fs::read(game.join("existing.txt")).unwrap(), b"KEEP");
-        // update_pins lock applied: the commented pin is active again.
+        // Pins written and lock applied: an active pin with the fix gid.
         assert!(lua_has_active_pin(&steam));
-        // Manifest bundle member landed in depotcache.
+        let lua = fs::read_to_string(steam.join("config/stplug-in/400.lua")).unwrap();
+        assert!(lua.contains("setManifestid(4001, \"123\")"), "lua: {lua}");
+        // Canonical valid manifest published to depotcache + staging.
         assert_eq!(
             fs::read(steam.join("depotcache/4001_123.manifest")).unwrap(),
-            b"MANIFESTBYTES"
+            manifest_bytes(4001, 123)
+        );
+        assert_eq!(
+            fs::read(data.join("manifests/4001_123.manifest")).unwrap(),
+            manifest_bytes(4001, 123)
         );
     }
 
@@ -1328,15 +2159,24 @@ mod tests {
         // mask, so the reason is Busy (never Downloading).
         assert!(
             stages.contains(&FixStage::DownloadRequired {
-                reason: Reason::Busy
+                reason: Reason::Busy,
+                message: "Download the game in Steam before applying a fix".to_string()
             }),
             "stages: {stages:?}"
         );
         assert!(
-            stages.contains(&FixStage::WaitingDownload { pct: 50.0 }),
+            stages.contains(&FixStage::WaitingDownload {
+                pct: 50.0,
+                message: "Steam is working on the game files".to_string()
+            }),
             "stages: {stages:?}"
         );
-        assert!(stages.contains(&FixStage::Done), "stages: {stages:?}");
+        assert!(
+            stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Done { .. })),
+            "stages: {stages:?}"
+        );
         let game = steam.join("steamapps/common/Game400");
         assert_eq!(fs::read(game.join("fix.txt")).unwrap(), b"FIXED");
     }
@@ -1387,8 +2227,16 @@ mod tests {
             }),
             "stages: {stages:?}"
         );
-        assert!(!stages.contains(&FixStage::Extracting));
-        assert!(!stages.contains(&FixStage::Done));
+        assert!(
+            !stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Extracting { .. }))
+        );
+        assert!(
+            !stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Done { .. }))
+        );
         let game = steam.join("steamapps/common/Game400");
         assert_eq!(fs::read(game.join("fix.txt")).unwrap(), b"OLD");
         assert!(!game.join("sub/nested.txt").exists());
@@ -1435,10 +2283,16 @@ mod tests {
             stages.contains(&FixStage::ManualDownload {
                 url: "https://example.invalid/fix.zip".to_string(),
                 name: "Test Game".to_string(),
+                message: "Download the fix in your browser".to_string()
             }),
             "stages: {stages:?}"
         );
-        assert!(stages.contains(&FixStage::Done), "stages: {stages:?}");
+        assert!(
+            stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Done { .. })),
+            "stages: {stages:?}"
+        );
         let game = steam.join("steamapps/common/Game400");
         assert_eq!(fs::read(game.join("fix.txt")).unwrap(), b"FIXED");
     }
@@ -1470,9 +2324,22 @@ mod tests {
         }
 
         assert_eq!(result, Err(FixError::Cancelled));
-        assert!(stages.contains(&FixStage::Cancelled), "stages: {stages:?}");
-        assert!(!stages.contains(&FixStage::Done));
-        assert!(!stages.contains(&FixStage::Extracting));
+        assert!(
+            stages.contains(&FixStage::Cancelled {
+                message: "Cancelled".to_string()
+            }),
+            "stages: {stages:?}"
+        );
+        assert!(
+            !stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Done { .. }))
+        );
+        assert!(
+            !stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Extracting { .. }))
+        );
         let game = steam.join("steamapps/common/Game400");
         assert_eq!(fs::read(game.join("fix.txt")).unwrap(), b"OLD");
         // The pre-set cancel stops the flow before the update lock.
@@ -1515,7 +2382,8 @@ mod tests {
         assert_eq!(result, Err(FixError::Cancelled));
         assert!(
             stages.contains(&FixStage::DownloadRequired {
-                reason: Reason::Busy
+                reason: Reason::Busy,
+                message: "Download the game in Steam before applying a fix".to_string()
             }),
             "stages: {stages:?}"
         );
@@ -1525,7 +2393,12 @@ mod tests {
                 .any(|stage| matches!(stage, FixStage::WaitingDownload { .. })),
             "stages: {stages:?}"
         );
-        assert!(!stages.contains(&FixStage::Manifests), "stages: {stages:?}");
+        assert!(
+            !stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Manifests { .. })),
+            "stages: {stages:?}"
+        );
         // Cancelled during the ACF wait: the flow never reaches the
         // manifests lock, so the Lua is untouched.
         assert_eq!(fs::read_to_string(&lua_path).unwrap(), lua_before);
@@ -1574,10 +2447,20 @@ mod tests {
         drop(supply_tx);
 
         assert!(result.is_ok(), "apply_fix failed: {result:?}");
-        assert!(stages.contains(&FixStage::Done), "stages: {stages:?}");
+        assert!(
+            stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Done { .. })),
+            "stages: {stages:?}"
+        );
         // No manifest URLs: no Manifests stage, no regression wait,
         // and no lock (Python locks only inside `if manifests:`).
-        assert!(!stages.contains(&FixStage::Manifests), "stages: {stages:?}");
+        assert!(
+            !stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Manifests { .. })),
+            "stages: {stages:?}"
+        );
         assert!(!lua_has_active_pin(&steam));
         let game = steam.join("steamapps/common/Game400");
         assert_eq!(fs::read(game.join("fix.txt")).unwrap(), b"FIXED");
@@ -1629,14 +2512,349 @@ mod tests {
                     == FixStage::Downloading {
                         bytes_done: 0,
                         bytes_total: 0,
+                        message: "Downloading the fix".to_string(),
                     }
             })
             .count();
         assert_eq!(attempts, 2, "stages: {stages:?}");
-        assert!(stages.contains(&FixStage::Done), "stages: {stages:?}");
+        assert!(
+            stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Done { .. })),
+            "stages: {stages:?}"
+        );
         assert_eq!(
             fs::read(steam.join("steamapps/common/Game400/fix.txt")).unwrap(),
             b"FIXED"
+        );
+    }
+
+    #[test]
+    fn inspect_manifest_reads_identity_and_rejects_garbage() {
+        assert_eq!(
+            inspect_manifest(&manifest_bytes(4001, 123)),
+            Ok((4001, 123))
+        );
+        assert!(inspect_manifest(&vec![0u8; 64]).is_err());
+        assert!(inspect_manifest(&manifest_bytes(4001, 0)).is_err());
+        assert!(inspect_manifest(&manifest_bytes(0, 123)).is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_fix_differing_manifests_publishes_pins_and_waits_for_gids() {
+        let (_dir, steam, data) = make_tree();
+        write_acf_depots(&steam, READY_FLAGS, 100, 100, &[("4001", "999")]);
+        fs::write(
+            steam.join("config/stplug-in/400.lua"),
+            "addappid(400)\naddappid(4001,1,\"key\")\n-- setManifestid(4001, \"111\")\n",
+        )
+        .unwrap();
+        seed_game_files(&steam);
+        let server = TestServer::start(fix_zip(), manifest_zip(), Arc::new(|| {}));
+        seed_index(
+            &data,
+            json!({
+                "400": {
+                    "name": "Test Game",
+                    "fix": [server.url("catbox.moe/fix.zip")],
+                    "manifests": [server.url("manifests.zip")],
+                }
+            }),
+        );
+        let ctx = Arc::new(test_ctx(steam.clone(), data.clone()));
+        // Steam downloads onto the fix manifests: flip only the gid
+        // in the ACF (string replace, so the cleared error counters
+        // survive for the assertion below).
+        let flip_root = steam.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let acf = flip_root.join("steamapps/appmanifest_400.acf");
+            let text = fs::read_to_string(&acf).unwrap();
+            let text = text.replace("\"manifest\"\t\t\"999\"", "\"manifest\"\t\t\"123\"");
+            fs::write(&acf, text).unwrap();
+        });
+        let (supply_tx, supply_rx) = tokio::sync::mpsc::channel(4);
+        let (events_tx, events_rx) = tokio::sync::mpsc::channel(256);
+        let spawned_ctx = Arc::clone(&ctx);
+        let handle = tokio::spawn(async move {
+            apply_fix(
+                &spawned_ctx,
+                "400",
+                CancellationToken::new(),
+                supply_rx,
+                events_tx,
+            )
+            .await
+        });
+        let stages = collect(events_rx).await;
+        let result = handle.await.unwrap();
+        drop(supply_tx);
+
+        assert!(result.is_ok(), "apply_fix failed: {result:?}");
+        assert!(stages.contains(&FixStage::Manifests {
+            message: "Installing the manifests this fix needs".to_string()
+        }));
+        assert!(
+            stages.iter().any(|stage| matches!(
+                stage,
+                FixStage::DownloadRequired { message, .. }
+                    if message == "Download the game again in Steam so the fixed files match"
+            )),
+            "stages: {stages:?}"
+        );
+        assert!(
+            stages.iter().any(|stage| matches!(
+                stage,
+                FixStage::WaitingDownload { message, .. }
+                    if message == "Steam is fetching the new manifests"
+            )),
+            "stages: {stages:?}"
+        );
+        assert!(
+            stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Done { .. })),
+            "stages: {stages:?}"
+        );
+        // Canonical publish to depotcache + staging.
+        assert_eq!(
+            fs::read(steam.join("depotcache/4001_123.manifest")).unwrap(),
+            manifest_bytes(4001, 123)
+        );
+        assert_eq!(
+            fs::read(data.join("manifests/4001_123.manifest")).unwrap(),
+            manifest_bytes(4001, 123)
+        );
+        // Pins written (old commented pin dropped, fix pin active)
+        // and the update lock applied afterwards.
+        let lua = fs::read_to_string(steam.join("config/stplug-in/400.lua")).unwrap();
+        assert!(lua.contains("setManifestid(4001, \"123\")"), "lua: {lua}");
+        assert!(lua_has_active_pin(&steam));
+        assert!(
+            steam
+                .join("config/stplug-in/00_LetUpdate_override.lua")
+                .is_file()
+        );
+        // ACF error state was cleared before the expect wait.
+        let acf = fs::read_to_string(steam.join("steamapps/appmanifest_400.acf")).unwrap();
+        assert!(acf.contains("\"BytesToDownload\"\t\t\"0\""), "acf: {acf}");
+        assert_eq!(
+            fs::read(steam.join("steamapps/common/Game400/fix.txt")).unwrap(),
+            b"FIXED"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_fix_matching_manifests_skips_install_and_expect_wait() {
+        let (_dir, steam, data) = make_tree();
+        write_acf_depots(&steam, READY_FLAGS, 100, 100, &[("4001", "123")]);
+        // Depotcache already holds the valid canonical manifest.
+        fs::write(
+            steam.join("depotcache/4001_123.manifest"),
+            manifest_bytes(4001, 123),
+        )
+        .unwrap();
+        write_game_lua(&steam);
+        seed_game_files(&steam);
+        let server = TestServer::start(fix_zip(), manifest_zip(), Arc::new(|| {}));
+        seed_index(
+            &data,
+            json!({
+                "400": {
+                    "name": "Test Game",
+                    "fix": [server.url("catbox.moe/fix.zip")],
+                    "manifests": [server.url("manifests.zip")],
+                }
+            }),
+        );
+        let ctx = Arc::new(test_ctx(steam.clone(), data.clone()));
+        let (supply_tx, supply_rx) = tokio::sync::mpsc::channel(4);
+        let (events_tx, events_rx) = tokio::sync::mpsc::channel(256);
+        let spawned_ctx = Arc::clone(&ctx);
+        let handle = tokio::spawn(async move {
+            apply_fix(
+                &spawned_ctx,
+                "400",
+                CancellationToken::new(),
+                supply_rx,
+                events_tx,
+            )
+            .await
+        });
+        let stages = collect(events_rx).await;
+        let result = handle.await.unwrap();
+        drop(supply_tx);
+
+        assert!(result.is_ok(), "apply_fix failed: {result:?}");
+        // No differ branch: no manifests download_required, no
+        // "Installing..." stage message.
+        assert!(
+            !stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::DownloadRequired { .. })),
+            "stages: {stages:?}"
+        );
+        assert!(!stages.contains(&FixStage::Manifests {
+            message: "Installing the manifests this fix needs".to_string()
+        }));
+        assert!(
+            stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Done { .. })),
+            "stages: {stages:?}"
+        );
+        // Depotcache content untouched (already valid); staging got
+        // its canonical copy; pins end active with the fix gid.
+        assert_eq!(
+            fs::read(steam.join("depotcache/4001_123.manifest")).unwrap(),
+            manifest_bytes(4001, 123)
+        );
+        assert_eq!(
+            fs::read(data.join("manifests/4001_123.manifest")).unwrap(),
+            manifest_bytes(4001, 123)
+        );
+        let lua = fs::read_to_string(steam.join("config/stplug-in/400.lua")).unwrap();
+        assert!(lua.contains("setManifestid(4001, \"123\")"), "lua: {lua}");
+        assert!(lua_has_active_pin(&steam));
+    }
+
+    #[tokio::test]
+    async fn apply_fix_identity_mismatch_bundle_errors_before_lock() {
+        let (_dir, steam, data) = make_tree();
+        write_acf(&steam, READY_FLAGS, 100, 100);
+        write_game_lua(&steam);
+        seed_game_files(&steam);
+        let lua_before = fs::read_to_string(steam.join("config/stplug-in/400.lua")).unwrap();
+        let server = TestServer::start(fix_zip(), mismatch_manifest_zip(), Arc::new(|| {}));
+        seed_index(
+            &data,
+            json!({
+                "400": {
+                    "name": "Test Game",
+                    "fix": [server.url("catbox.moe/fix.zip")],
+                    "manifests": [server.url("manifests.zip")],
+                }
+            }),
+        );
+        let ctx = Arc::new(test_ctx(steam.clone(), data));
+        let (supply_tx, supply_rx) = tokio::sync::mpsc::channel(4);
+        let (events_tx, events_rx) = tokio::sync::mpsc::channel(256);
+        let spawned_ctx = Arc::clone(&ctx);
+        let handle = tokio::spawn(async move {
+            apply_fix(
+                &spawned_ctx,
+                "400",
+                CancellationToken::new(),
+                supply_rx,
+                events_tx,
+            )
+            .await
+        });
+        let stages = collect(events_rx).await;
+        let result = handle.await.unwrap();
+        drop(supply_tx);
+
+        assert_eq!(
+            result,
+            Err(FixError::Failed(
+                "Manifest filename does not match embedded identity".to_string()
+            ))
+        );
+        assert!(
+            stages.contains(&FixStage::Error {
+                message: "Fix failed: Manifest filename does not match embedded identity"
+                    .to_string()
+            }),
+            "stages: {stages:?}"
+        );
+        assert!(
+            !stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Extracting { .. }))
+        );
+        // Nothing extracted and the lock was never applied.
+        assert_eq!(
+            fs::read(steam.join("steamapps/common/Game400/fix.txt")).unwrap(),
+            b"OLD"
+        );
+        assert_eq!(
+            fs::read_to_string(steam.join("config/stplug-in/400.lua")).unwrap(),
+            lua_before
+        );
+        assert!(
+            !steam
+                .join("config/stplug-in/00_LetUpdate_override.lua")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_fix_expect_wait_timeout_errors_without_extracting() {
+        let (_dir, steam, data) = make_tree();
+        write_acf_depots(&steam, READY_FLAGS, 100, 100, &[("4001", "999")]);
+        write_game_lua(&steam);
+        seed_game_files(&steam);
+        let server = TestServer::start(fix_zip(), manifest_zip(), Arc::new(|| {}));
+        seed_index(
+            &data,
+            json!({
+                "400": {
+                    "name": "Test Game",
+                    "fix": [server.url("catbox.moe/fix.zip")],
+                    "manifests": [server.url("manifests.zip")],
+                }
+            }),
+        );
+        let ctx = Arc::new(test_ctx(steam.clone(), data));
+        let (supply_tx, supply_rx) = tokio::sync::mpsc::channel(4);
+        let (events_tx, events_rx) = tokio::sync::mpsc::channel(256);
+        let spawned_ctx = Arc::clone(&ctx);
+        let handle = tokio::spawn(async move {
+            apply_fix(
+                &spawned_ctx,
+                "400",
+                CancellationToken::new(),
+                supply_rx,
+                events_tx,
+            )
+            .await
+        });
+        let stages = collect(events_rx).await;
+        let result = handle.await.unwrap();
+        drop(supply_tx);
+
+        assert_eq!(result, Err(FixError::Timeout));
+        assert!(
+            stages.contains(&FixStage::Error {
+                message: "Steam never finished downloading the new manifests".to_string()
+            }),
+            "stages: {stages:?}"
+        );
+        assert!(
+            stages.iter().any(|stage| matches!(
+                stage,
+                FixStage::WaitingDownload { message, .. }
+                    if message == "Steam is fetching the new manifests"
+            )),
+            "stages: {stages:?}"
+        );
+        assert!(
+            !stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Extracting { .. }))
+        );
+        assert_eq!(
+            fs::read(steam.join("steamapps/common/Game400/fix.txt")).unwrap(),
+            b"OLD"
+        );
+        // Differ-branch pins were written before the wait (Python
+        // `_apply_pins` placement), but the lock after the wait was
+        // never reached.
+        assert!(lua_has_active_pin(&steam));
+        assert!(
+            !steam
+                .join("config/stplug-in/00_LetUpdate_override.lua")
+                .exists()
         );
     }
 
