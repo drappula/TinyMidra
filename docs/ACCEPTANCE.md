@@ -227,19 +227,38 @@ The probe runs ~3 s after launch against the real provider APIs.
 - [ ] (Optional) With networking down, the probe must **not** set
       a dead flag — an unknown verdict leaves the flag untouched.
 
-### 10. Pattern prewarm on a stale cache
+### 10. Pattern prewarm: ready vs missing cache
 
-Prewarm runs ~8 s after launch when the Steam path is known.
+Prewarm runs ~8 s after launch when the Steam path is known (and
+LumaCore is installed — without `LumaCore.dll`/`xinput1_4.dll` in
+the Steam folder it is a complete no-op). A cache entry counts as
+**ready** purely by existing and being non-empty: the file is named
+`<sha256 of the current Steam DLL>.toml` under
+`<Steam>\lumacore\pattern` (e.g. SHA-256 of `steamclient64.dll`;
+compute it with `(Get-FileHash <Steam>\steamclient64.dll -Algorithm
+SHA256).Hash.ToLower()`), and its age/content are NOT validated.
 
-- [ ] Back up `<Steam>\lumacore\pattern`. Seed a **stale** cache:
-      age or alter one cached pattern file (note its timestamp/hash
-      first). Launch the app and wait past the prewarm delay.
-- [ ] `debug.log` shows the prewarm outcome; the seeded file has
-      been rewritten (timestamp/content refreshed) and the UI
-      stayed responsive throughout.
+- [ ] **Control case (ready = no rewrite):** back up
+      `<Steam>\lumacore\pattern`, then age/alter one existing
+      non-empty SHA-named `.toml` (note its timestamp/hash first).
+      Launch the app and wait past the prewarm delay. Expected:
+      the file is **not** rewritten (content/timestamp unchanged)
+      and `debug.log` shows the prewarm finishing with no write
+      for it (`pattern prewarm done (… wrote=0 …)` if the other
+      entries are also ready) — the internal "Pattern cache
+      ready" verdict. A tester who expects aging alone to trigger
+      a refresh will see a false Fail; that is not how "ready" is
+      defined.
+- [ ] **Rewrite case (missing/empty = fetch + write):** delete
+      that SHA-named `.toml` (or truncate it to zero length).
+      Launch again and wait past the delay. Expected: the file is
+      recreated non-empty from the remote pattern source and
+      `debug.log` shows `pattern prewarm done (… wrote>=1 …)`,
+      with the UI responsive throughout. Repeat once with the
+      zero-length variant if you only tested deletion.
 - [ ] Delete the pattern cache entirely and repeat: prewarm
-      recreates it. Restore your backup afterwards if you need the
-      old state.
+      recreates what it needs. Restore your backup afterwards if
+      you need the old state.
 
 ### 11. Real DPAPI credential sync, end to end
 

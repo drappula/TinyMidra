@@ -7,3 +7,4 @@ debug.log
 *.pdb
 /.vs/
 /.vscode/
+crates/app/packaging/NeoMidra-*-Setup.exe

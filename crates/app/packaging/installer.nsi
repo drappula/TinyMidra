@@ -43,6 +43,7 @@ BrandingText "${APPNAME} ${VERSION}"
 !include "Sections.nsh"
 !include "FileFunc.nsh"
 
+!define MUI_ABORTWARNING
 !define MUI_ICON    "${__FILEDIR__}\..\..\..\assets\NeoMidra.ico"
 !define MUI_UNICON  "${__FILEDIR__}\..\..\..\assets\NeoMidra.ico"
 
