@@ -473,11 +473,12 @@ pub(crate) fn steam_ready_jobs(app: &mut App) -> Task<Message> {
 
     let enabled = app.settings.get_bool(keys::MANIFEST_PRESERVE, true);
     tracing::debug!("startup: starting manifest preserver (enabled={enabled})");
-    app.preserver = preserver::start(
-        vec![root.clone()],
-        preserver::staging_dir(&data_dir()),
-        enabled,
-    );
+    // Backfill staging from any manifests already sitting in
+    // depotcache (installed before staging existed, e.g. by older
+    // builds or Steam itself) so the watcher below can restore them.
+    let staging = preserver::staging_dir(&data_dir());
+    preserver::backup_manifests(std::slice::from_ref(&root), &staging);
+    app.preserver = preserver::start(vec![root.clone()], staging, enabled);
 
     let prewarm = Task::perform(
         async move {

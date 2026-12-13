@@ -33,6 +33,13 @@
 //! copied to `config/config.vdf.backup` first, exactly as Python.
 //!
 //! Deviations, deliberate:
+//! - Every validated manifest is also staged under its canonical
+//!   `{depot}_{gid}.manifest` identity name in the caller's staging
+//!   dir (`<data_dir>/manifests`, the preserver's canonical store),
+//!   mirroring the fixes publish path — without this the preserver
+//!   watcher has nothing to restore add-game manifests from. The
+//!   staging write is best-effort (warn-logged, install continues),
+//!   like the preserver's own failure handling.
 //! - Validation before any write: a non-digit `app_id`, a manifest
 //!   name that is not a plain file name, and manifest bytes
 //!   failing `has_manifest_magic` all abort the install before
@@ -132,16 +139,36 @@ fn cmp_depot_id(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+/// Canonical `{depot}_{gid}.manifest` identity name for a bundle
+/// manifest file name (leading zeros normalized away, mirroring
+/// the fixes publish path); names that do not parse as
+/// `{digits}_{digits}.manifest` keep their literal name.
+fn canonical_manifest_name(name: &str) -> String {
+    if let Some(stem) = name.to_ascii_lowercase().strip_suffix(".manifest") {
+        if let Some((depot, gid)) = stem.split_once('_') {
+            if is_digit_str(depot) && is_digit_str(gid) {
+                if let (Ok(depot), Ok(gid)) = (depot.parse::<u64>(), gid.parse::<u64>()) {
+                    return format!("{depot}_{gid}.manifest");
+                }
+            }
+        }
+    }
+    name.to_string()
+}
+
 /// Write `bundle` into the Steam tree at `steam_path` for
 /// `app_id`: the Lua to `config/stplug-in/{app_id}.lua`, each
 /// manifest to `depotcache/` and mirrored to
-/// `config/depotcache/`, and each depot key registered in
-/// `config/config.vdf`. All writes overwrite in place, so a
-/// retry replaces a partial install. `progress` is called with
-/// [`InstallStep::Lua`], [`InstallStep::Manifests`], then
-/// [`InstallStep::Registering`] as each phase completes.
+/// `config/depotcache/`, each manifest also staged under its
+/// canonical identity name in `staging_dir` for the preserver,
+/// and each depot key registered in `config/config.vdf`. All
+/// writes overwrite in place, so a retry replaces a partial
+/// install. `progress` is called with [`InstallStep::Lua`],
+/// [`InstallStep::Manifests`], then [`InstallStep::Registering`]
+/// as each phase completes.
 pub fn install_lua_to_steam(
     steam_path: &Path,
+    staging_dir: &Path,
     app_id: &str,
     bundle: &LuaBundle,
     progress: &(dyn Fn(InstallStep) + Sync),
@@ -194,11 +221,30 @@ pub fn install_lua_to_steam(
         let config_depotcache = steam_path.join("config").join("depotcache");
         fs::create_dir_all(&depotcache).map_err(|e| io_error(&depotcache, e))?;
         fs::create_dir_all(&config_depotcache).map_err(|e| io_error(&config_depotcache, e))?;
+        if let Err(err) = fs::create_dir_all(staging_dir) {
+            tracing::warn!(
+                "install: could not create staging dir {}: {err}",
+                staging_dir.display()
+            );
+        }
         for manifest in &bundle.manifests {
             let dest = depotcache.join(&manifest.name);
             fs::write(&dest, &manifest.bytes).map_err(|e| io_error(&dest, e))?;
             let mirror = config_depotcache.join(&manifest.name);
             fs::write(&mirror, &manifest.bytes).map_err(|e| io_error(&mirror, e))?;
+            // Stage the preserver's canonical copy under the
+            // canonical identity name (best-effort, like the
+            // preserver's own failure handling: a failed stage
+            // must not fail an otherwise complete install).
+            let staged = staging_dir.join(canonical_manifest_name(&manifest.name));
+            if let Err(err) =
+                neomidra_core::fs_atomic::write_atomic(&staged, &manifest.bytes)
+            {
+                tracing::warn!(
+                    "install: could not stage manifest {} for the preserver: {err}",
+                    staged.display()
+                );
+            }
         }
         tracing::debug!(
             "install: wrote {} manifest(s) to depotcache + config mirror",
@@ -448,7 +494,7 @@ mod tests {
         let bundle = bundle(valid_manifest_bytes());
         let steps = Mutex::new(Vec::new());
         let progress = progress_recorder(&steps);
-        install_lua_to_steam(&root, "400", &bundle, &progress).unwrap();
+        install_lua_to_steam(&root, &dir.path().join("staging"), "400", &bundle, &progress).unwrap();
 
         // Lua landed byte-for-byte in the stplug-in dir.
         assert_eq!(
@@ -460,6 +506,9 @@ mod tests {
         let mirror = fs::read(root.join("config/depotcache").join(MANIFEST_NAME)).unwrap();
         assert_eq!(primary, valid_manifest_bytes());
         assert_eq!(mirror, primary);
+        // The preserver's canonical staged copy landed alongside.
+        let staged = fs::read(dir.path().join("staging").join(MANIFEST_NAME)).unwrap();
+        assert_eq!(staged, valid_manifest_bytes());
         // Depot key registered in config.vdf (the file
         // `ConfigVDFWriter` manages), hex-encoded; the unrelated
         // pre-existing depot entry survived, and the original file
@@ -500,7 +549,7 @@ mod tests {
         let bundle = bundle(valid_manifest_bytes());
         let steps = Mutex::new(Vec::new());
         let progress = progress_recorder(&steps);
-        install_lua_to_steam(&root, "400", &bundle, &progress).unwrap();
+        install_lua_to_steam(&root, &dir.path().join("staging"), "400", &bundle, &progress).unwrap();
 
         assert_eq!(
             fs::read(root.join("config/stplug-in/400.lua")).unwrap(),
@@ -526,7 +575,7 @@ mod tests {
         let bundle = bundle(b"<html>404</html>".to_vec());
         let steps = Mutex::new(Vec::new());
         let progress = progress_recorder(&steps);
-        let err = install_lua_to_steam(&root, "400", &bundle, &progress)
+        let err = install_lua_to_steam(&root, &dir.path().join("staging"), "400", &bundle, &progress)
             .expect_err("HTML manifest bytes must abort the install");
         assert!(
             matches!(err, InstallError::InvalidManifest { .. }),
@@ -558,7 +607,7 @@ mod tests {
         let bundle = bundle(valid_manifest_bytes());
         let steps = Mutex::new(Vec::new());
         let progress = progress_recorder(&steps);
-        install_lua_to_steam(&root, "400", &bundle, &progress).unwrap();
+        install_lua_to_steam(&root, &dir.path().join("staging"), "400", &bundle, &progress).unwrap();
 
         assert_eq!(
             depot_key_at(&root, "401").as_deref(),

@@ -938,9 +938,11 @@ fn spawn_add_game_thread(
         runtime.block_on(async move {
             let settings = Settings::load(&data_dir());
             let http = cover::shared_client();
+            let staging_dir = neomidra_core::preserver::staging_dir(&data_dir());
             let ctx = AddGameCtx {
                 steam_path: &steam_path,
                 settings: &settings,
+                staging_dir: &staging_dir,
             };
             let progress_sender = sender.clone();
             let progress = move |step: InstallStep| {

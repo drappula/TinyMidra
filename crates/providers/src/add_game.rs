@@ -77,11 +77,14 @@ use neomidra_core::update_pins;
 use std::path::{Path, PathBuf};
 
 /// Inputs `add_game` cannot source from its arguments: the Steam
-/// tree to install into and the settings holding provider keys and
-/// the auto-enable flag.
+/// tree to install into, the settings holding provider keys and
+/// the auto-enable flag, and the preserver staging dir
+/// (`<data_dir>/manifests`) each installed manifest is staged
+/// into under its canonical identity name.
 pub struct AddGameCtx<'a> {
     pub steam_path: &'a Path,
     pub settings: &'a Settings,
+    pub staging_dir: &'a Path,
 }
 
 /// Fetch the bundle for `source`, validate it, install it into the
@@ -192,7 +195,7 @@ pub(crate) async fn add_game_at(
     // overwrites the on-disk Lua (the bridges' ordering).
     let was_registered = steam_game_has_pins(ctx.steam_path, app_id);
 
-    install_lua_to_steam(ctx.steam_path, app_id, &bundle, progress).map_err(|err| {
+    install_lua_to_steam(ctx.steam_path, ctx.staging_dir, app_id, &bundle, progress).map_err(|err| {
         tracing::debug!("add_game: install failed for app {app_id}: {err}");
         ProviderError::Transport(err.to_string())
     })?;
@@ -748,7 +751,7 @@ mod tests {
 
             let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
             let ctx = AddGameCtx {
-                steam_path: &root,
+                steam_path: &root, staging_dir: &dir.path().join("manifests"),
                 settings: &settings,
             };
             let steps = Mutex::new(Vec::new());
@@ -833,6 +836,7 @@ mod tests {
         let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
         let ctx = AddGameCtx {
             steam_path: &root,
+            staging_dir: &dir.path().join("manifests"),
             settings: &settings,
         };
         let steps = Mutex::new(Vec::new());
@@ -892,6 +896,7 @@ mod tests {
         let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
         let ctx = AddGameCtx {
             steam_path: &root,
+            staging_dir: &dir.path().join("manifests"),
             settings: &settings,
         };
         let steps = Mutex::new(Vec::new());
@@ -952,6 +957,7 @@ mod tests {
         let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
         let ctx = AddGameCtx {
             steam_path: &root,
+            staging_dir: &dir.path().join("manifests"),
             settings: &settings,
         };
         let steps = Mutex::new(Vec::new());
@@ -1008,7 +1014,7 @@ mod tests {
 
             let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
             let ctx = AddGameCtx {
-                steam_path: &root,
+                steam_path: &root, staging_dir: &dir.path().join("manifests"),
                 settings: &settings,
             };
             let steps = Mutex::new(Vec::new());
@@ -1065,6 +1071,7 @@ mod tests {
         let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
         let ctx = AddGameCtx {
             steam_path: &root,
+            staging_dir: &dir.path().join("manifests"),
             settings: &settings,
         };
         let steps = Mutex::new(Vec::new());
@@ -1121,6 +1128,7 @@ mod tests {
         let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
         let ctx = AddGameCtx {
             steam_path: &root,
+            staging_dir: &dir.path().join("manifests"),
             settings: &settings,
         };
         let steps = Mutex::new(Vec::new());
@@ -1179,7 +1187,7 @@ mod tests {
 
             let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
             let ctx = AddGameCtx {
-                steam_path: &root,
+                steam_path: &root, staging_dir: &dir.path().join("manifests"),
                 settings: &settings,
             };
             let steps = Mutex::new(Vec::new());
@@ -1236,6 +1244,7 @@ mod tests {
         let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
         let ctx = AddGameCtx {
             steam_path: &root,
+            staging_dir: &dir.path().join("manifests"),
             settings: &settings,
         };
         let steps = Mutex::new(Vec::new());
@@ -1297,6 +1306,7 @@ mod tests {
         let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
         let ctx = AddGameCtx {
             steam_path: &root,
+            staging_dir: &dir.path().join("manifests"),
             settings: &settings,
         };
         let steps = Mutex::new(Vec::new());
@@ -1323,6 +1333,87 @@ mod tests {
             std::fs::read(root.join("depotcache/441_111.manifest")).unwrap(),
             seeded
         );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn add_game_stages_manifest_preserver_restores() {
+        // Composition seam: add_game stages each manifest under its
+        // canonical identity name, so the preserver watcher can
+        // restore a depotcache copy Steam wipes (uninstall) from
+        // staging, byte-identical.
+        let dir = tempfile::tempdir().unwrap();
+        let root = steam_root(dir.path());
+        let mut settings = test_settings(dir.path());
+        settings.set_secret(keys::MORRENUS_KEY, HUBCAP_KEY);
+        let metadata = crate::datasets::Metadata::default();
+
+        let server = MockServer::start().await;
+        let manifest = build_manifest(441, GID);
+        let zip = zip_bytes(&[
+            ("440.lua", LUA.as_bytes()),
+            ("441_123456789.manifest", &manifest),
+        ]);
+        mount_hubcap_ok(&server, zip).await;
+
+        let staging = dir.path().join("manifests");
+        let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
+        let ctx = AddGameCtx {
+            steam_path: &root,
+            settings: &settings,
+            staging_dir: &staging,
+        };
+        let steps = Mutex::new(Vec::new());
+        let progress = progress_recorder(&steps);
+        let http = reqwest::Client::new();
+        add_game_at(
+            &ctx,
+            &http,
+            &metadata,
+            APP_ID,
+            ProviderKind::Hubcap,
+            &progress,
+            &hubcap_base,
+            &ryuu_base,
+            &depotbox_base,
+            &endpoints,
+        )
+        .await
+        .expect("hubcap add-game installs");
+
+        let staged_path = staging.join("441_123456789.manifest");
+        assert_eq!(
+            std::fs::read(&staged_path).unwrap(),
+            manifest,
+            "staged canonical copy exists byte-equal"
+        );
+
+        let handle = neomidra_core::preserver::start(
+            vec![root.clone()],
+            staging.clone(),
+            true,
+        )
+        .expect("preserver starts for the restore check");
+        // Give the OS watch a moment to arm before deleting.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let depotcache_path = root.join("depotcache/441_123456789.manifest");
+        std::fs::remove_file(&depotcache_path).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let restored = loop {
+            if std::fs::read(&depotcache_path).is_ok_and(|bytes| bytes == manifest) {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(
+            restored,
+            "preserver restored the deleted depotcache manifest from staging"
+        );
+        drop(handle);
         server.verify().await;
     }
 }
