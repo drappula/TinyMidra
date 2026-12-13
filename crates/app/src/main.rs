@@ -21,11 +21,14 @@
 //! debug.log and crash hook first, then the single-instance guard,
 //! settings and Steam discovery, the window, and finally the tray. The
 //! Steam-path gate itself lives in the first-run screen (`state.rs`);
-//! heavier startup jobs land there on `WindowOpened`.
+//! the boot-time background jobs (LumaCore check/gate, key probe,
+//! self-update check, dataset refresh, prewarm, preserver) run from
+//! `WindowOpened` via `startup.rs`.
 
 mod cover;
 mod screens;
 mod single_instance;
+mod startup;
 mod state;
 mod theme;
 mod tray;

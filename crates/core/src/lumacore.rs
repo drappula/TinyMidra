@@ -104,6 +104,7 @@ impl CheckSource {
 /// Result of [`check_update`] / [`check_update_forced`]; mirrors the dict
 /// returned by Python's `check_for_lumacore_update` (empty versions
 /// become `None`).
+#[derive(Debug, Clone)]
 pub struct LcStatus {
     pub installed: Option<String>,
     pub latest: Option<String>,

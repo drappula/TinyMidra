@@ -20,8 +20,10 @@ use crate::screens::fixes::{self as fixes_screen, FixesState};
 use crate::screens::home;
 use crate::screens::key_guide::{self, GuideState};
 use crate::screens::library::{self as library_screen, LibraryState};
+use crate::screens::lumacore_gate::{self as lumacore_gate_screen, LumacoreGateState};
 use crate::screens::provider_flow::{self, ProviderFlowState};
 use crate::screens::settings_screen::{self, PendingKeyCheck, SettingsPanelState};
+use crate::startup::{self, PendingClose, UpdateNotice};
 use crate::theme;
 use crate::tray::{Tray, TrayCommand};
 use iced::widget::image::Handle;
@@ -29,12 +31,14 @@ use iced::widget::{button, column, container, text};
 use iced::{Element, Length, Subscription, Task, window};
 use neomidra_core::fixes::{FixGameRow, FixStage};
 use neomidra_core::library::InstalledInfo;
+use neomidra_core::lumacore::LcStatus;
 use neomidra_core::preserver::PreserverHandle;
 use neomidra_core::remove::RemoveMode;
 use neomidra_core::settings::{Settings, data_dir, keys};
 use neomidra_core::steam_path;
 use neomidra_providers::datasets::Metadata;
 use neomidra_providers::install::InstallStep;
+use neomidra_providers::probe::ProbeOutcome;
 use neomidra_providers::steam_search::SearchResult;
 use neomidra_providers::{Availability, KeyVerdict, ProviderError, ProviderKind};
 use std::collections::{HashMap, HashSet};
@@ -56,8 +60,7 @@ const TRAY_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Overlay panels, mirroring the Simple UI panels in `index.html`.
 // `KeyGuide` carries its provider kind from every entry point
-// (settings rows, provider-flow choices) so the right guide renders;
-// the Lumacore body lands in Task 27.
+// (settings rows, provider-flow choices) so the right guide renders.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
@@ -311,6 +314,40 @@ pub enum Message {
     /// Error/Cancelled stage's Back to games button (`bindBack` /
     /// `fixes-back` / `fixes-close` in `fixes.js`).
     FixBackToGames,
+    // Task 27 additions (LumaCore gate + startup jobs). The brief's
+    // `LcInstallFinished(Result<(), LumacoreError>)` carries the
+    // error as its display string instead: `LumacoreError::Io` wraps
+    // a non-Clone `io::Error`, and `Message` derives `Clone`. The
+    // brief's `UpdateNoticeChecked(Option<String>)` carries the
+    // parsed `(tag, url)` pair for the same reason (one string
+    // cannot name both). `DatasetsTick`, `BackgroundTaskDone`, and
+    // `WindowPositionFetched` are beyond the brief: the 10 min
+    // subscription tick, the fire-and-forget jobs' sink, and the
+    // close-time geometry save's position reply.
+    /// A LumaCore version check landed (`lc_version_checked`).
+    LcStatusChecked(LcStatus),
+    /// The gate panel's Install button.
+    LcInstallClicked,
+    /// One install progress line (`lc_progress`).
+    LcProgress(String),
+    /// The install task finished (`task_finished{auto_lc_setup}`).
+    LcInstallFinished(Result<(), String>),
+    /// A FAQ question was clicked (index into `lumacore_gate::FAQ`).
+    LcFaqToggled(usize),
+    /// The startup provider key probe finished.
+    ProbeFinished(Vec<ProbeOutcome>),
+    /// The self-update check landed (`Some` = a newer release).
+    UpdateNoticeChecked(Option<UpdateNotice>),
+    /// The update notice's Dismiss button.
+    NoticeDismissed,
+    /// The 10 min subscription tick: one dataset refresh pass.
+    DatasetsTick,
+    /// Sink for fire-and-forget startup jobs (warmup, prewarm,
+    /// dataset refreshes) whose completion changes nothing.
+    BackgroundTaskDone,
+    /// The close-time `window::position` fetch landed; the geometry
+    /// save and the pending hide/quit run from here.
+    WindowPositionFetched(Option<iced::Point>),
 }
 
 /// A keyboard-focusable element for the custom focus-visible ring.
@@ -373,6 +410,13 @@ pub enum FocusTarget {
     FixesCancel,
     FixesStartGame,
     FixesBackToGames,
+    // Task 27 additions (LumaCore gate + update notice):
+    LumacoreSetup,
+    LumacoreFaq(usize),
+    LumacoreInstall,
+    LumacoreCancel,
+    UpdateNoticeOpen,
+    UpdateNoticeDismiss,
 }
 
 /// Which network path a search takes first, mirroring the bridge's
@@ -555,6 +599,20 @@ pub struct App {
     /// captured under an older value drops its stale stage events
     /// instead of landing on a freshly opened panel or list.
     pub fixes_generation: Arc<AtomicU64>,
+    /// LumaCore gate + panel state (Task 27).
+    pub lumacore: LumacoreGateState,
+    /// The path-independent startup jobs have been spawned (once).
+    pub startup_started: bool,
+    /// The Steam-dependent startup jobs have run (once the path is
+    /// known; deferred past first-run otherwise).
+    pub steam_startup_done: bool,
+    /// Bounded tray-creation retries spent after the initial attempt
+    /// (Task 27; Python retries 3 s × 5 min).
+    pub tray_retry_attempts: u32,
+    /// `TrayPoll` ticks since the last tray-creation retry.
+    pub tray_polls_since_attempt: u32,
+    /// A close (hide/quit) waiting on its geometry position fetch.
+    pub pending_close: Option<PendingClose>,
 }
 
 impl App {
@@ -621,6 +679,12 @@ impl App {
             library_generation: Arc::new(AtomicU64::new(0)),
             fixes: FixesState::default(),
             fixes_generation: Arc::new(AtomicU64::new(0)),
+            lumacore: LumacoreGateState::default(),
+            startup_started: false,
+            steam_startup_done: false,
+            tray_retry_attempts: 0,
+            tray_polls_since_attempt: 0,
+            pending_close: None,
         }
     }
 
@@ -635,21 +699,7 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::WindowOpened(id) => {
-                self.window_id = Some(id);
-                self.window_visible = true;
-                if self.tray.is_none() {
-                    match Tray::new() {
-                        Ok(tray) => self.tray = Some(tray),
-                        Err(err) => {
-                            tracing::warn!("system tray unavailable: {err}");
-                        }
-                    }
-                }
-                // Startup jobs (preserver start, updates, probes…) hook
-                // in here in a later task.
-                Task::none()
-            }
+            Message::WindowOpened(id) => startup::window_opened(self, id),
             Message::ChooseSteamFolderRequested => {
                 if self.picker_open {
                     Task::none()
@@ -678,6 +728,10 @@ impl App {
                     self.steam_path = Some(resolved);
                     self.first_run_error = None;
                     self.screen = Screen::Home;
+                    // The Steam-dependent startup jobs (migration,
+                    // preserver, LumaCore check, prewarm) that could
+                    // not run at WindowOpened (no path yet) run now.
+                    return startup::steam_ready_jobs(self);
                 } else {
                     // Python loops back to the picker with this warning;
                     // the first-run screen already offers the picker.
@@ -716,32 +770,8 @@ impl App {
                 Task::none()
             }
             Message::TrayCommand(command) => self.handle_tray_command(command),
-            Message::WindowCloseRequested(id) => {
-                self.window_id = Some(id);
-                let hide = close_hides_to_tray(
-                    self.settings.get_bool(keys::CLOSE_TO_TRAY, true),
-                    self.tray.is_some(),
-                    self.quit_requested,
-                );
-                if hide {
-                    self.hide_window(id)
-                } else {
-                    self.request_quit()
-                }
-            }
-            Message::TrayPoll => {
-                let commands = self
-                    .tray
-                    .as_ref()
-                    .map(|tray| tray.poll())
-                    .unwrap_or_default();
-                let mut task = Task::none();
-                for command in commands {
-                    let step = self.handle_tray_command(command);
-                    task = task.chain(step);
-                }
-                task
-            }
+            Message::WindowCloseRequested(id) => startup::close_requested(self, id),
+            Message::TrayPoll => startup::tray_poll(self),
             // Task 22 additions: home/search handling lives in
             // `screens::home`; these arms only route.
             Message::SearchQueryChanged(value) => home::query_changed(self, value),
@@ -866,29 +896,51 @@ impl App {
             Message::FixCancelClicked => fixes_screen::cancel_clicked(self),
             Message::FixStartGameClicked => fixes_screen::start_game_clicked(self),
             Message::FixBackToGames => fixes_screen::back_pressed(self),
+            // Task 27 additions: LumaCore gate + startup jobs; these
+            // arms only route (handling lives in
+            // `screens::lumacore_gate` / `startup`).
+            Message::LcStatusChecked(status) => lumacore_gate_screen::status_checked(self, status),
+            Message::LcInstallClicked => lumacore_gate_screen::install_clicked(self),
+            Message::LcProgress(msg) => lumacore_gate_screen::progress(self, msg),
+            Message::LcInstallFinished(result) => {
+                lumacore_gate_screen::install_finished(self, result)
+            }
+            Message::LcFaqToggled(index) => lumacore_gate_screen::faq_toggled(self, index),
+            Message::ProbeFinished(outcomes) => {
+                lumacore_gate_screen::probe_finished(self, outcomes)
+            }
+            Message::UpdateNoticeChecked(notice) => {
+                lumacore_gate_screen::update_notice_checked(self, notice)
+            }
+            Message::NoticeDismissed => lumacore_gate_screen::notice_dismissed(self),
+            Message::DatasetsTick => startup::datasets_tick(self),
+            Message::BackgroundTaskDone => Task::none(),
+            Message::WindowPositionFetched(position) => startup::position_fetched(self, position),
         }
     }
 
-    fn handle_tray_command(&mut self, command: TrayCommand) -> Task<Message> {
+    pub(crate) fn handle_tray_command(&mut self, command: TrayCommand) -> Task<Message> {
         match command {
             TrayCommand::Show => self.show_window(),
             TrayCommand::Hide => match self.window_id {
                 Some(id) => self.hide_window(id),
                 None => Task::none(),
             },
-            TrayCommand::Quit => self.request_quit(),
+            // Always a real quit (Python's tray `force_quit` +
+            // `app.quit()`), routed through the geometry save first.
+            TrayCommand::Quit => startup::tray_quit(self),
         }
     }
 
     /// Quit the app: release the preserver watcher (dropping the handle
     /// joins its thread) and exit, mirroring Python's quit paths.
-    fn request_quit(&mut self) -> Task<Message> {
+    pub(crate) fn request_quit(&mut self) -> Task<Message> {
         self.quit_requested = true;
         self.preserver = None;
         iced::exit()
     }
 
-    fn hide_window(&mut self, id: window::Id) -> Task<Message> {
+    pub(crate) fn hide_window(&mut self, id: window::Id) -> Task<Message> {
         self.window_visible = false;
         window::set_mode(id, window::Mode::Hidden)
     }
@@ -909,9 +961,16 @@ impl App {
             window::open_events().map(Message::WindowOpened),
             window::close_requests().map(Message::WindowCloseRequested),
         ];
-        if self.tray.is_some() {
+        // The poll drains tray events while a tray exists, and drives
+        // the bounded tray-creation retry while it does not (Task 27).
+        if self.tray.is_some() || self.tray_retry_attempts < startup::TRAY_RETRY_MAX_ATTEMPTS {
             subscriptions.push(iced::time::every(TRAY_POLL_INTERVAL).map(|_| Message::TrayPoll));
         }
+        // Provider dataset refresh tick (10 min; due-checked inside
+        // `maybe_refresh`, like the bridge's cache timer).
+        subscriptions.push(
+            iced::time::every(startup::DATASET_REFRESH_INTERVAL).map(|_| Message::DatasetsTick),
+        );
         // Window size drives the title clamp and dropdown cap.
         subscriptions.push(window::resize_events().map(|(_id, size)| Message::WindowResized(size)));
         // Esc acts as the visible Back button (`simple.js` keydown
@@ -955,6 +1014,7 @@ impl App {
             Panel::Settings => settings_screen::view(self),
             Panel::Library => library_screen::view(self),
             Panel::Fixes => fixes_screen::view(self),
+            Panel::Lumacore => lumacore_gate_screen::view(self),
             _ => match self.screen {
                 Screen::FirstRun => {
                     let mut column = column![
@@ -1001,6 +1061,11 @@ impl App {
         };
 
         let mut main_column = column![body].width(Length::Fill).height(Length::Fill);
+        // The self-update notice (Task 27) sits above the toasts,
+        // below the body, on every screen.
+        if let Some(notice) = lumacore_gate_screen::update_notice_view(self) {
+            main_column = main_column.push(notice);
+        }
         if !self.toasts.is_empty() {
             let mut toasts = column![].spacing(8).align_x(iced::Alignment::Center);
             for (index, toast) in self.toasts.iter().enumerate() {
@@ -1029,7 +1094,11 @@ impl App {
         if self.panel != Panel::None
             && !matches!(
                 self.panel,
-                Panel::Settings | Panel::KeyGuide(_) | Panel::Library | Panel::Fixes
+                Panel::Settings
+                    | Panel::KeyGuide(_)
+                    | Panel::Library
+                    | Panel::Fixes
+                    | Panel::Lumacore
             )
         {
             // Scaffold placeholder; panel bodies land in later tasks.
@@ -1319,7 +1388,18 @@ mod tests {
         let mut app = App::with_settings_for_test(settings, Some(valid_path));
 
         let _task = app.update(Message::WindowCloseRequested(iced::window::Id::unique()));
+        // The quit waits for the close-time position fetch that
+        // precedes the geometry save (Task 27, Python closeEvent).
+        assert!(!app.quit_requested);
+        let _task = app.update(Message::WindowPositionFetched(Some(iced::Point::new(
+            10.0, 20.0,
+        ))));
         assert!(app.quit_requested);
+        // Geometry saved on close (size defaults until a resize lands).
+        assert_eq!(
+            app.settings.get_string(keys::WINDOW_GEOMETRY).as_deref(),
+            Some("10,20,1020,780")
+        );
     }
 
     #[test]

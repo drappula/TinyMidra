@@ -23,5 +23,6 @@ pub mod fixes;
 pub mod home;
 pub mod key_guide;
 pub mod library;
+pub mod lumacore_gate;
 pub mod provider_flow;
 pub mod settings_screen;

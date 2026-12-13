@@ -1,0 +1,592 @@
+// NeoMidra - Steam game setup and manifest tool
+// Copyright (c) 2025-2026 drappula (https://github.com/drappula)
+//
+// This file is part of NeoMidra.
+//
+// NeoMidra is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License at published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// NeoMidra is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with NeoMidra.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Boot-time background work, mirroring the startup wiring in
+//! `Main_gui.py` + `sff/gui/web_bridge.py`:
+//!
+//! * the tray icon (created on `WindowOpened`, retried every 3 s for
+//!   up to 5 min when creation fails, like `sff/ui/tray_icon.py`);
+//! * the old-format LetUpdate override migration (gated on
+//!   `let_update_helper_disabled`, failures swallowed like Python's
+//!   try/except-pass around `migrate_old_format`);
+//! * the manifest preserver watcher (`manifest_preserve`, default ON);
+//! * the LumaCore version check (drives the home gate), the 3 s-delayed
+//!   provider key probe, the 8 s-delayed pattern-cache prewarm, the
+//!   Steam search warmup, the self-update check (gated on
+//!   `auto_update_check`, default ON), and the provider dataset
+//!   refresh (now, then every 10 min from the subscription tick);
+//! * window geometry restore at open and save on close (the Rust
+//!   `window_geometry` value is this app's own `x,y,w,h` encoding —
+//!   Python's Qt QByteArray hex cannot be replayed by iced, so a
+//!   foreign value simply fails to parse and the defaults stand).
+//!
+//! Every settings-touching job loads a fresh `Settings` from the data
+//! dir inside its task (the bridge pattern: Python reads the global
+//! store per call), never borrowing `App`'s instance across an await.
+//! The resolved Steam path is written into that fresh instance first,
+//! because `lumacore::check_update_forced` reads it from settings.
+
+use crate::cover;
+use crate::state::{App, Message};
+use crate::tray::Tray;
+use iced::{Point, Size, Task, window};
+use neomidra_core::lumacore::{check_update_forced, prewarm_pattern_cache};
+use neomidra_core::preserver;
+use neomidra_core::settings::{Settings, data_dir, keys};
+use neomidra_core::update_pins::migrate_override_format;
+use neomidra_providers::datasets;
+use neomidra_providers::depotbox::DepotBoxClient;
+use neomidra_providers::hubcap::HubcapClient;
+use neomidra_providers::probe::probe_keys;
+use neomidra_providers::ryuu::RyuuClient;
+use neomidra_providers::steam_search;
+use std::time::Duration;
+
+/// Tray creation retry cadence in `TrayPoll` ticks: the poll runs
+/// every 200 ms (`state::TRAY_POLL_INTERVAL`), so 15 ticks = Python's
+/// 3 s retry interval (`tray_icon.py` `_RETRY_INTERVAL_MS`).
+pub(crate) const TRAY_RETRY_POLLS: u32 = 15;
+/// Tray creation attempts after the initial one: 100 × 3 s = Python's
+/// 5 min retry budget (`_RETRY_TIMEOUT_MS`).
+pub(crate) const TRAY_RETRY_MAX_ATTEMPTS: u32 = 100;
+/// Provider dataset refresh cadence (the bridge's 10 min
+/// `_provider_cache_timer`).
+pub(crate) const DATASET_REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// Provider key probe delay after launch (`QTimer.singleShot(3000,
+/// ...)` in the bridge).
+const PROBE_DELAY: Duration = Duration::from_secs(3);
+/// Pattern prewarm delay after launch (`QTimer.singleShot(8000, ...)`
+/// in `Main_gui.py`).
+const PREWARM_DELAY: Duration = Duration::from_secs(8);
+/// Self-update check endpoint. Python's `Updater._LATEST_URL` points
+/// at the Python repo; the Rust port checks its own releases (brief).
+const SELF_UPDATE_URL: &str = "https://api.github.com/repos/drappula/NeoMidra-rs/releases/latest";
+
+/// A newer NeoMidra release found by the startup self-update check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateNotice {
+    pub tag: String,
+    pub url: String,
+}
+
+/// A close (hide-to-tray or quit) waiting for the window position
+/// fetch that precedes the geometry save — see [`close_requested`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingClose {
+    Hide(window::Id),
+    Quit,
+}
+
+// ── Version comparison ──────────────────────────────────────────────
+
+/// `sff/updater.py` `_parse_version`: strip whitespace, strip leading
+/// v/V characters, split on `.`/`-`, and take the leading run of
+/// integer parts (the first non-numeric part ends the version).
+fn parse_version(tag: &str) -> Vec<i64> {
+    let stripped = tag.trim().trim_start_matches(['v', 'V']);
+    let mut parts = Vec::new();
+    for part in stripped.split(['.', '-']) {
+        match part.parse::<i64>() {
+            Ok(value) => parts.push(value),
+            Err(_) => break,
+        }
+    }
+    parts
+}
+
+/// `sff/updater.py` `is_newer_version`: zero-padded tuple comparison.
+pub(crate) fn is_newer_tag(remote_tag: &str, current: &str) -> bool {
+    let mut remote = parse_version(remote_tag);
+    let mut ours = parse_version(current);
+    let width = remote.len().max(ours.len());
+    remote.resize(width, 0);
+    ours.resize(width, 0);
+    remote > ours
+}
+
+// ── Window geometry ─────────────────────────────────────────────────
+
+/// Parse a saved `window_geometry` value: `x,y,w,h` with x/y allowed
+/// empty (position unknown at save time). Anything else — including a
+/// Python-era Qt geometry hex string — is `None`, and the window
+/// defaults (1020×780, centred) stand, like Python's resize fallback.
+fn parse_geometry(raw: &str) -> Option<(Option<Point>, Size)> {
+    let mut fields = raw.split(',').map(str::trim);
+    let x_raw = fields.next()?;
+    let y_raw = fields.next()?;
+    let w_raw = fields.next()?;
+    let h_raw = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    let parse = |raw: &str| raw.parse::<f32>().ok().filter(|v| v.is_finite());
+    let (width, height) = (parse(w_raw)?, parse(h_raw)?);
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let position = match (parse(x_raw), parse(y_raw)) {
+        (Some(x), Some(y)) => Some(Point::new(x, y)),
+        (None, None) if x_raw.is_empty() && y_raw.is_empty() => None,
+        _ => return None,
+    };
+    Some((position, Size::new(width, height)))
+}
+
+fn format_geometry(position: Option<Point>, size: Size) -> String {
+    let rounded = |v: f32| v.round() as i64;
+    match position {
+        Some(point) => format!(
+            "{},{},{},{}",
+            rounded(point.x),
+            rounded(point.y),
+            rounded(size.width),
+            rounded(size.height)
+        ),
+        None => format!(",,{},{}", rounded(size.width), rounded(size.height)),
+    }
+}
+
+/// Save the current geometry under `window_geometry`, swallowing
+/// failures like Python's closeEvent try/except.
+fn save_geometry(app: &mut App, position: Option<Point>) {
+    let size = app.window_size.unwrap_or(Size::new(1020.0, 780.0));
+    let rendered = format_geometry(position, size);
+    app.settings.set_string(keys::WINDOW_GEOMETRY, &rendered);
+    if let Err(err) = app.settings.save() {
+        tracing::debug!("window geometry save failed: {err}");
+    }
+}
+
+// ── Tray ────────────────────────────────────────────────────────────
+
+fn try_create_tray(app: &mut App) {
+    match Tray::new() {
+        Ok(tray) => app.tray = Some(tray),
+        Err(err) => tracing::warn!("system tray unavailable: {err}"),
+    }
+}
+
+/// One `TrayPoll` tick: drain tray commands when a tray exists;
+/// otherwise count toward the next bounded creation retry (Python
+/// retries every 3 s for up to 5 min instead of giving up). Retries
+/// only run once a window exists, like Python's post-show setup.
+pub(crate) fn tray_poll(app: &mut App) -> Task<Message> {
+    if app.tray.is_some() {
+        let commands = app
+            .tray
+            .as_ref()
+            .map(|tray| tray.poll())
+            .unwrap_or_default();
+        let mut task = Task::none();
+        for command in commands {
+            let step = app.handle_tray_command(command);
+            task = task.chain(step);
+        }
+        return task;
+    }
+    if app.window_id.is_some() && app.tray_retry_attempts < TRAY_RETRY_MAX_ATTEMPTS {
+        app.tray_polls_since_attempt += 1;
+        if app.tray_polls_since_attempt >= TRAY_RETRY_POLLS {
+            app.tray_polls_since_attempt = 0;
+            app.tray_retry_attempts += 1;
+            tracing::debug!(
+                "retrying tray creation (attempt {}/{})",
+                app.tray_retry_attempts,
+                TRAY_RETRY_MAX_ATTEMPTS
+            );
+            try_create_tray(app);
+            if app.tray.is_some() {
+                tracing::debug!("tray creation retry succeeded");
+            }
+        }
+    }
+    Task::none()
+}
+
+// ── Close flow (geometry save, then hide/quit) ─────────────────────
+
+/// Begin a close: fetch the window position first so the geometry
+/// save (Python's closeEvent writes it before the hide/quit decision
+/// lands) captures where the window actually is; the action itself
+/// runs in [`position_fetched`]. A second close request while one is
+/// pending is ignored.
+fn begin_close(app: &mut App, action: PendingClose) -> Task<Message> {
+    if app.pending_close.is_some() {
+        tracing::debug!("close requested while another close is pending; ignoring");
+        // A tray Quit landing while a hide is pending wins: the
+        // position fetch already in flight will run the quit when
+        // it lands. Any other repeated close is ignored.
+        if action == PendingClose::Quit {
+            app.pending_close = Some(action);
+        }
+        return Task::none();
+    }
+    app.pending_close = Some(action);
+    let id = match action {
+        PendingClose::Hide(id) => id,
+        PendingClose::Quit => match app.window_id {
+            Some(id) => id,
+            None => {
+                // No window to measure (or to hide): quit directly.
+                app.pending_close = None;
+                return app.request_quit();
+            }
+        },
+    };
+    window::position(id).map(Message::WindowPositionFetched)
+}
+
+/// The X button (with `exit_on_close_request` off, iced reports the
+/// request and the app decides): hide to tray when the settings say
+/// so and a tray exists, quit otherwise — the geometry save rides on
+/// the position fetch either way, like Python's closeEvent.
+pub(crate) fn close_requested(app: &mut App, id: window::Id) -> Task<Message> {
+    app.window_id = Some(id);
+    let hide = crate::state::close_hides_to_tray(
+        app.settings.get_bool(keys::CLOSE_TO_TRAY, true),
+        app.tray.is_some(),
+        app.quit_requested,
+    );
+    begin_close(
+        app,
+        if hide {
+            PendingClose::Hide(id)
+        } else {
+            PendingClose::Quit
+        },
+    )
+}
+
+/// Tray-menu Quit: always a real quit regardless of close-to-tray
+/// (Python's `force_quit` + `app.quit()`), still saving geometry via
+/// the same position fetch its closeEvent performs.
+pub(crate) fn tray_quit(app: &mut App) -> Task<Message> {
+    begin_close(app, PendingClose::Quit)
+}
+
+/// The position fetch landed: save geometry, then run the pending
+/// close action.
+pub(crate) fn position_fetched(app: &mut App, position: Option<Point>) -> Task<Message> {
+    save_geometry(app, position);
+    match app.pending_close.take() {
+        Some(PendingClose::Hide(id)) => app.hide_window(id),
+        Some(PendingClose::Quit) => app.request_quit(),
+        None => Task::none(),
+    }
+}
+
+// ── Startup jobs ────────────────────────────────────────────────────
+
+/// `WindowOpened`: record the id, try the tray once, restore saved
+/// geometry, and kick the once-only startup jobs (plus the
+/// Steam-dependent subset when the path is already known).
+pub(crate) fn window_opened(app: &mut App, id: window::Id) -> Task<Message> {
+    app.window_id = Some(id);
+    app.window_visible = true;
+    if app.tray.is_none() {
+        try_create_tray(app);
+    }
+    // Batch, never chain: the job groups must run concurrently (a
+    // slow dataset fetch must not serialize the LumaCore check
+    // behind it — observed in the GUI smoke).
+    let mut tasks = vec![background_jobs(app), steam_ready_jobs(app)];
+    if let Some(raw) = app.settings.get_string(keys::WINDOW_GEOMETRY) {
+        match parse_geometry(&raw) {
+            Some((position, size)) => {
+                tracing::debug!("restoring saved window geometry: {raw}");
+                tasks.push(window::resize::<Message>(id, size));
+                if let Some(point) = position {
+                    tasks.push(window::move_to::<Message>(id, point));
+                }
+            }
+            None => {
+                // Includes Python-era Qt geometry values: the
+                // defaults stand, like Python's resize fallback.
+                tracing::debug!("saved window_geometry not understood ({raw:?}); using defaults");
+            }
+        }
+    }
+    Task::batch(tasks)
+}
+
+/// The path-independent jobs, spawned once: search warmup, the key
+/// probe (3 s), the self-update check (when enabled), the dataset
+/// refresh (now; the 10 min subscription tick re-arms it), and the
+/// pattern prewarm (8 s, blocking).
+fn background_jobs(app: &mut App) -> Task<Message> {
+    if app.startup_started {
+        return Task::none();
+    }
+    app.startup_started = true;
+    tracing::debug!("startup: spawning background jobs (warmup, probe, self-update, datasets)");
+    let client = cover::shared_client();
+    let warmup = {
+        let client = client.clone();
+        Task::perform(
+            async move {
+                tracing::debug!("startup: steam search warmup starting");
+                steam_search::warmup(&client).await;
+                tracing::debug!("startup: steam search warmup done");
+            },
+            |()| Message::BackgroundTaskDone,
+        )
+    };
+    let probe = Task::perform(
+        async move {
+            tokio::time::sleep(PROBE_DELAY).await;
+            tracing::debug!("startup: provider key probe starting (delay elapsed)");
+            probe_keys_once().await
+        },
+        Message::ProbeFinished,
+    );
+    let self_update = if app.settings.get_bool(keys::AUTO_UPDATE_CHECK, true) {
+        Task::perform(fetch_update_notice(), Message::UpdateNoticeChecked)
+    } else {
+        tracing::debug!("startup: self-update check skipped (auto_update_check off)");
+        Task::none()
+    };
+    let datasets = datasets_task();
+    Task::batch([warmup, probe, self_update, datasets])
+}
+
+/// The Steam-dependent jobs, spawned once the path is known (at
+/// `WindowOpened` in the normal boot, or when the first-run pick
+/// lands): override migration, preserver, LumaCore check, and the
+/// pattern prewarm (8 s in, blocking so its pattern fetches never
+/// stall the UI runtime).
+pub(crate) fn steam_ready_jobs(app: &mut App) -> Task<Message> {
+    if app.steam_startup_done {
+        return Task::none();
+    }
+    let Some(root) = app.steam_path.clone() else {
+        return Task::none();
+    };
+    app.steam_startup_done = true;
+    tracing::debug!(
+        "startup: running Steam-dependent jobs (migrate, preserver, lc check, prewarm)"
+    );
+
+    // Main_gui.py migrates unconditionally pre-window; the bridge's
+    // startup ensure honours `let_update_helper_disabled` ("do not
+    // re-add at startup"). The gate follows the bridge: a deliberate
+    // helper removal must not be rewritten back at boot.
+    if !app
+        .settings
+        .get_bool(keys::LET_UPDATE_HELPER_DISABLED, false)
+    {
+        if migrate_override_format(&root) {
+            tracing::info!("migrated old-format LetUpdate override at startup");
+        } else {
+            tracing::debug!("startup: LetUpdate override migration ran, nothing to migrate");
+        }
+    } else {
+        tracing::debug!("startup: LetUpdate override migration skipped (helper disabled by user)");
+    }
+
+    let enabled = app.settings.get_bool(keys::MANIFEST_PRESERVE, true);
+    tracing::debug!("startup: starting manifest preserver (enabled={enabled})");
+    app.preserver = preserver::start(
+        vec![root.clone()],
+        preserver::staging_dir(&data_dir()),
+        enabled,
+    );
+
+    let prewarm = Task::perform(
+        async move {
+            tokio::time::sleep(PREWARM_DELAY).await;
+            tracing::debug!("startup: LumaCore pattern prewarm starting (delay elapsed)");
+            match tokio::task::spawn_blocking(move || prewarm_pattern_cache(&root)).await {
+                Ok(outcome) => {
+                    tracing::debug!(
+                        "startup: pattern prewarm done (complete={}, wrote={}, absent={:?})",
+                        outcome.complete,
+                        outcome.wrote,
+                        outcome.absent
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!("startup: pattern prewarm task failed: {err}");
+                }
+            }
+        },
+        |()| Message::BackgroundTaskDone,
+    );
+    Task::batch([lc_check_task(app, false), prewarm])
+}
+
+/// A fresh-settings LumaCore check. The resolved Steam path is
+/// written into the fresh instance because `check_update_forced`
+/// reads it from settings (the registry-discovered path is never
+/// persisted by `steam_path::find` itself).
+pub(crate) fn lc_check_task(app: &App, force: bool) -> Task<Message> {
+    let steam_root = app.steam_path.clone();
+    Task::perform(
+        async move {
+            tracing::debug!("lumacore check starting (force={force})");
+            let mut settings = Settings::load(&data_dir());
+            if let Some(root) = &steam_root {
+                settings.set_string(keys::STEAM_PATH, &root.to_string_lossy());
+            } else {
+                tracing::debug!("lumacore check: no Steam path known; installed reads as absent");
+            }
+            let status = check_update_forced(&mut settings, force).await;
+            tracing::debug!(
+                "lumacore check done: installed={:?} latest={:?} update_available={} source={}",
+                status.installed,
+                status.latest,
+                status.update_available,
+                status.source.as_str()
+            );
+            status
+        },
+        Message::LcStatusChecked,
+    )
+}
+
+/// The 3 s-delayed startup key probe (`_check_provider_keys_startup`):
+/// a fresh settings instance inside the task, since `probe_keys`
+/// writes the `*_key_dead` flags on the instance it is given.
+async fn probe_keys_once() -> Vec<neomidra_providers::probe::ProbeOutcome> {
+    tracing::debug!("startup probe: loading fresh settings and probing configured keys");
+    let mut settings = Settings::load(&data_dir());
+    let http = cover::shared_client();
+    let hubcap = HubcapClient { http: &http };
+    let ryuu = RyuuClient { http: &http };
+    let depotbox = DepotBoxClient { http: &http };
+    let outcomes = probe_keys(&mut settings, &hubcap, &ryuu, &depotbox).await;
+    // Per-verdict detail is logged inside `probe_keys`; this summary
+    // keeps the startup flow traceable end to end.
+    tracing::debug!(
+        "startup probe done: {} definite verdict(s), {} dead",
+        outcomes.len(),
+        outcomes.iter().filter(|o| o.dead).count()
+    );
+    outcomes
+}
+
+/// One dataset refresh pass on a fresh settings instance (the
+/// attempt stamps are saved by `maybe_refresh` itself).
+fn datasets_task() -> Task<Message> {
+    Task::perform(
+        async move {
+            tracing::debug!("startup: dataset refresh pass starting (due-checked inside)");
+            let mut settings = Settings::load(&data_dir());
+            let dir = data_dir();
+            let http = cover::shared_client();
+            datasets::maybe_refresh(&http, &dir, &mut settings).await;
+            tracing::debug!("startup: dataset refresh pass done");
+        },
+        |()| Message::BackgroundTaskDone,
+    )
+}
+
+/// The subscription tick (every [`DATASET_REFRESH_INTERVAL`]): one
+/// more refresh pass, due-checked inside `maybe_refresh`.
+pub(crate) fn datasets_tick(_app: &mut App) -> Task<Message> {
+    datasets_task()
+}
+
+/// Fetch the latest Rust-port release and, when its tag is newer,
+/// hand back the notice payload. Every failure is a logged `None`
+/// (Python's `_self_update_check_thread` logs and returns): network
+/// and payload problems are internal fallbacks (debug), never fatal.
+async fn fetch_update_notice() -> Option<UpdateNotice> {
+    tracing::debug!("startup: self-update check starting ({SELF_UPDATE_URL})");
+    let http = cover::shared_client();
+    let response = match http
+        .get(SELF_UPDATE_URL)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "NeoMidra-Updater")
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(err) => {
+            tracing::debug!("startup: self-update request failed: {err}");
+            return None;
+        }
+    };
+    let response = match response.error_for_status() {
+        Ok(response) => response,
+        Err(err) => {
+            tracing::debug!("startup: self-update response not successful: {err}");
+            return None;
+        }
+    };
+    let payload: serde_json::Value = match response.json().await {
+        Ok(payload) => payload,
+        Err(err) => {
+            tracing::debug!("startup: self-update payload not JSON: {err}");
+            return None;
+        }
+    };
+    let Some(tag) = payload.get("tag_name").and_then(|v| v.as_str()) else {
+        tracing::debug!("startup: self-update payload has no tag_name");
+        return None;
+    };
+    if tag.is_empty() || !is_newer_tag(tag, env!("CARGO_PKG_VERSION")) {
+        tracing::debug!(
+            "startup: self-update check done, no newer release (tag={tag:?}, ours={})",
+            env!("CARGO_PKG_VERSION")
+        );
+        return None;
+    }
+    let url = payload
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| {
+            tracing::debug!("startup: self-update payload has no html_url; using releases page");
+            SELF_UPDATE_URL
+        })
+        .to_string();
+    tracing::debug!("startup: self-update found newer release {tag}");
+    Some(UpdateNotice {
+        tag: tag.to_string(),
+        url,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_round_trip_and_foreign_values() {
+        let (pos, size) = parse_geometry("120,80,1020,780").unwrap();
+        assert_eq!(pos, Some(Point::new(120.0, 80.0)));
+        assert_eq!(size, Size::new(1020.0, 780.0));
+        assert_eq!(
+            format_geometry(Some(Point::new(120.4, 79.6)), Size::new(1020.0, 780.0)),
+            "120,80,1020,780"
+        );
+
+        let (pos, size) = parse_geometry(",,800,600").unwrap();
+        assert_eq!(pos, None);
+        assert_eq!(size, Size::new(800.0, 600.0));
+        assert_eq!(format_geometry(None, Size::new(800.0, 600.0)), ",,800,600");
+
+        // A Python-era Qt geometry hex string does not parse: the
+        // window defaults stand, like Python's resize fallback.
+        assert!(parse_geometry("01000000ff000000000000000000000400").is_none());
+        assert!(parse_geometry("").is_none());
+        assert!(parse_geometry("1,2,0,600").is_none());
+        assert!(parse_geometry("1,2,800").is_none());
+        assert!(parse_geometry("1,2,800,600,9").is_none());
+        assert!(parse_geometry("x,2,800,600").is_none());
+    }
+}

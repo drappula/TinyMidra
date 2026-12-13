@@ -34,6 +34,7 @@ use crate::cover;
 use crate::screens::fixes as fixes_screen;
 use crate::screens::key_guide;
 use crate::screens::library as library_screen;
+use crate::screens::lumacore_gate as lumacore_gate_screen;
 use crate::screens::provider_flow;
 use crate::screens::settings_screen;
 use crate::state::{App, FocusTarget, Message, Panel, RemoveFlow, RemoveStage, Screen, SearchKind};
@@ -502,13 +503,26 @@ fn focus_targets(app: &App) -> Vec<FocusTarget> {
         Panel::KeyGuide(_) => return key_guide::focus_targets(app),
         Panel::Library => return library_screen::focus_targets(app),
         Panel::Fixes => return fixes_screen::focus_targets(app),
+        Panel::Lumacore => return lumacore_gate_screen::focus_targets(app),
         Panel::None => {}
-        _ => return vec![FocusTarget::PanelClose],
     }
     match app.screen {
         Screen::Home => {
-            let mut targets = vec![FocusTarget::SearchInput];
-            if app.home.dropdown_open {
+            // The update notice bar sits above the body; its buttons
+            // lead the tab order while it is showing.
+            let mut targets = Vec::new();
+            if app.lumacore.update_notice.is_some() {
+                targets.push(FocusTarget::UpdateNoticeOpen);
+                targets.push(FocusTarget::UpdateNoticeDismiss);
+            }
+            // The LumaCore gate swaps the search field for the setup
+            // action until a check confirms LumaCore is installed.
+            if app.lumacore.setup_visible() {
+                targets.push(FocusTarget::LumacoreSetup);
+            } else if app.lumacore.search_visible() {
+                targets.push(FocusTarget::SearchInput);
+            }
+            if app.lumacore.search_visible() && app.home.dropdown_open {
                 for result in &app.home.results {
                     targets.push(FocusTarget::ResultRow(result.app_id.clone()));
                     let removable = app
@@ -751,6 +765,18 @@ pub(crate) fn activate_focused(app: &mut App) -> Task<Message> {
         FocusTarget::FixesCancel => fixes_screen::cancel_clicked(app),
         FocusTarget::FixesStartGame => fixes_screen::start_game_clicked(app),
         FocusTarget::FixesBackToGames => fixes_screen::back_pressed(app),
+        FocusTarget::LumacoreSetup => {
+            app.panel = Panel::Lumacore;
+            Task::none()
+        }
+        FocusTarget::LumacoreFaq(index) => lumacore_gate_screen::faq_toggled(app, index),
+        FocusTarget::LumacoreInstall => lumacore_gate_screen::install_clicked(app),
+        FocusTarget::LumacoreCancel => Task::done(Message::ClosePanel),
+        FocusTarget::UpdateNoticeOpen => match app.lumacore.update_notice.clone() {
+            Some(notice) => open_url(&notice.url),
+            None => Task::none(),
+        },
+        FocusTarget::UpdateNoticeDismiss => lumacore_gate_screen::notice_dismissed(app),
         FocusTarget::PanelClose => {
             if app.panel == Panel::Fixes {
                 // The fixes head Back is `bindBack`, not a plain close:
@@ -796,6 +822,10 @@ const TRASH_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24
 const LINK_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'><path d='M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71'/><path d='M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71'/></svg>";
 const CHEVRON_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='M9 6l6 6-6 6'/></svg>";
 const BACK_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M15 18l-6-6 6-6'/></svg>";
+/// The setup action's shield (`#simple-setup` icon): accent-tinted
+/// here (the CSS `currentColor` + accent-soft tile), since iced's
+/// svg widget cannot tint per instance.
+const SHIELD_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#d7b46a' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'><path d='M12 2l8 4v6c0 5-3.4 8.4-8 10-4.6-1.6-8-5-8-10V6l8-4z'/><path d='M9 12l2 2 4-4'/></svg>";
 
 pub(crate) fn svg_handle(
     source: &'static str,
@@ -839,6 +869,11 @@ fn fixes_icon(size: f32) -> svg::Svg<'static> {
 fn settings_icon(size: f32) -> svg::Svg<'static> {
     static HANDLE: OnceLock<svg::Handle> = OnceLock::new();
     icon(SETTINGS_SVG, &HANDLE, size)
+}
+
+fn shield_icon(size: f32) -> svg::Svg<'static> {
+    static HANDLE: OnceLock<svg::Handle> = OnceLock::new();
+    icon(SHIELD_SVG, &HANDLE, size)
 }
 
 fn trash_icon(size: f32) -> svg::Svg<'static> {
@@ -906,7 +941,7 @@ fn dropdown_cap(app: &App) -> f32 {
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let p = theme::palette();
-    let shell = column![
+    let mut shell = column![
         container(
             text("NeoMidra")
                 .size(title_size(app))
@@ -914,12 +949,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .color(p.accent),
         )
         .width(Length::Fill)
-        .align_x(Alignment::Center),
-        search_field(app),
+        .align_x(Alignment::Center)
     ]
     .spacing(28)
     .width(SHELL_WIDTH)
     .align_x(Alignment::Center);
+    // The LumaCore gate (`refreshLumacoreStatus`): until a version
+    // check confirms LumaCore is installed, the setup action stands
+    // where the search field would be (both hidden before the first
+    // check lands, like the JS initial state).
+    if app.lumacore.search_visible() {
+        shell = shell.push(search_field(app));
+    } else if app.lumacore.setup_visible() {
+        shell = shell.push(setup_action_row(app));
+    }
     let body = container(shell)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -989,6 +1032,76 @@ fn search_field(app: &App) -> Element<'_, Message> {
         .spacing(0)
         .width(Length::Fill)
         .into()
+}
+
+/// The "Install LumaCore" setup action (`#simple-setup`): stands in
+/// for the search field while the gate is closed. Its click opens
+/// the gate panel.
+fn setup_action_row(app: &App) -> Element<'_, Message> {
+    let p = theme::palette();
+    let focused = app.focus_target == Some(FocusTarget::LumacoreSetup);
+    let tile = container(shield_icon(22.0))
+        .width(42.0)
+        .height(42.0)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_theme: &iced::Theme| container::Style {
+            background: Some(iced::Background::Color(p.accent_soft)),
+            border: iced::Border {
+                color: p.border,
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..container::Style::default()
+        });
+    let body = column![
+        text("Install LumaCore")
+            .size(16)
+            .font(semibold())
+            .color(p.fg),
+        text("Set up Steam so games can be added to your library.")
+            .size(13)
+            .color(p.muted),
+    ]
+    .spacing(3)
+    .width(Length::Fill);
+    container(
+        button(
+            row![tile, body, chevron_icon(16.0)]
+                .spacing(18)
+                .align_y(Alignment::Center),
+        )
+        .on_press(Message::OpenPanel(Panel::Lumacore))
+        .width(Length::Fill)
+        .padding(Padding {
+            top: 16.0,
+            right: 20.0,
+            bottom: 16.0,
+            left: 20.0,
+        })
+        .style(
+            move |_theme: &iced::Theme, status: button::Status| button::Style {
+                background: Some(iced::Background::Color(if is_hovered(status) {
+                    p.surface_hover
+                } else {
+                    p.surface
+                })),
+                border: focus_ring(
+                    focused,
+                    iced::Border {
+                        color: p.border,
+                        width: 1.0,
+                        radius: 12.0.into(),
+                    },
+                ),
+                shadow: iced::Shadow::default(),
+                text_color: p.fg,
+                ..button::Style::default()
+            },
+        ),
+    )
+    .width(Length::Fill)
+    .into()
 }
 
 /// Dropdown contents: the loading row while searching, the result
@@ -1754,7 +1867,19 @@ mod tests {
         // process: `Settings` holds only the path, and each test dir is
         // unique, so no cleanup is needed for correctness.
         std::mem::forget(data_dir);
-        App::with_settings_for_test(settings, Some(steam_path))
+        let mut app = App::with_settings_for_test(settings, Some(steam_path));
+        // Mirror the real boot sequence: the LumaCore check lands
+        // (installed) before any search interaction, opening the gate.
+        let _task = app.update(Message::LcStatusChecked(
+            neomidra_core::lumacore::LcStatus {
+                installed: Some("V37".to_string()),
+                latest: Some("V37".to_string()),
+                update_available: false,
+                checked_at: 0.0,
+                source: neomidra_core::lumacore::CheckSource::Cache,
+            },
+        ));
+        app
     }
 
     fn result(app_id: &str, name: &str, drm: bool) -> SearchResult {

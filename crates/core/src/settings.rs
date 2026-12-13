@@ -57,6 +57,7 @@ pub mod keys {
     pub const PROVIDER_ENRICH_STEAM_METADATA: &str = "provider_enrich_steam_metadata";
     pub const AUTO_ENABLE_UPDATES_NEW_GAMES: &str = "auto_enable_updates_new_games";
     pub const LET_UPDATE_HELPER_DISABLED: &str = "let_update_helper_disabled";
+    pub const WINDOW_GEOMETRY: &str = "window_geometry";
     pub const PROVIDER_LAST_UPDATE_HUBCAP: &str = "provider_last_update_hubcap";
     pub const PROVIDER_LAST_UPDATE_RYUU: &str = "provider_last_update_ryuu";
     pub const PROVIDER_LAST_UPDATE_DEPOTBOX: &str = "provider_last_update_depotbox";

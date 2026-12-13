@@ -2845,6 +2845,7 @@ dependencies = [
  "neomidra-providers",
  "reqwest",
  "rfd",
+ "serde_json",
  "sysinfo",
  "tempfile",
  "tokio",
