@@ -377,8 +377,15 @@ fn watch_loop(
             Ok(Ok(event)) => {
                 collect_manifest_paths(&event, &mut pending);
                 // Debounce: drain events arriving within DEBOUNCE of
-                // each other, then flush one restore pass.
+                // each other, then flush one restore pass. The stop
+                // flag is checked every iteration: under continuous
+                // event churn this drain would otherwise never time
+                // out, and dropping the handle (which joins this
+                // thread) would hang.
                 loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     match rx.recv_timeout(DEBOUNCE) {
                         Ok(Ok(event)) => collect_manifest_paths(&event, &mut pending),
                         Ok(Err(err)) => {

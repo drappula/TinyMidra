@@ -183,28 +183,18 @@ fn ensure_table<'a>(
     Ok(&mut entries[last].1)
 }
 
-/// Write `contents` over `path` via a sibling temp file renamed over
-/// the destination, so an interrupted write cannot leave a truncated
-/// localconfig behind.
+/// Write `contents` over `path` atomically, so an interrupted write
+/// cannot leave a truncated localconfig behind. Delegates to the
+/// shared [`crate::fs_atomic::write_atomic`] (unique temp sibling +
+/// fsync + rename) instead of a private deterministic-`.tmp` sibling
+/// two writers could collide on.
 fn write_atomic(path: &Path, contents: &str) -> Result<(), OnlineFixError> {
-    let mut tmp_os = path.as_os_str().to_owned();
-    tmp_os.push(".tmp");
-    let tmp_path = PathBuf::from(tmp_os);
-    if let Err(source) = std::fs::write(&tmp_path, contents) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(OnlineFixError::Write {
+    crate::fs_atomic::write_atomic(path, contents.as_bytes()).map_err(|source| {
+        OnlineFixError::Write {
             path: path.to_path_buf(),
             source,
-        });
-    }
-    if let Err(source) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(OnlineFixError::Write {
-            path: path.to_path_buf(),
-            source,
-        });
-    }
-    Ok(())
+        }
+    })
 }
 
 /// Add (`enabled`) or remove (`!enabled`) the `-onlinefix` token in

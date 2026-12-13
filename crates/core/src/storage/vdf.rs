@@ -47,23 +47,30 @@ pub enum VdfValue {
 }
 
 impl VdfValue {
-    /// Look up `key` (ASCII case-insensitive), returning the first match.
-    /// Returns `None` on a `Str` value or when the key is absent.
+    /// Look up `key` (ASCII case-insensitive), returning the LAST
+    /// match. Duplicate keys are preserved in the tree (and in
+    /// [`render`] output), but Python reads VDF into a dict, where a
+    /// repeated key keeps its first position with its last value —
+    /// lookups here mirror that value resolution. Returns `None` on a
+    /// `Str` value or when the key is absent.
     pub fn get(&self, key: &str) -> Option<&VdfValue> {
         match self {
             VdfValue::Table(entries) => entries
                 .iter()
+                .rev()
                 .find(|(k, _)| k.eq_ignore_ascii_case(key))
                 .map(|(_, v)| v),
             VdfValue::Str(_) => None,
         }
     }
 
-    /// Mutable counterpart of [`VdfValue::get`].
+    /// Mutable counterpart of [`VdfValue::get`]: mutates the LAST
+    /// matching duplicate, the same entry `get` returns.
     pub fn get_mut(&mut self, key: &str) -> Option<&mut VdfValue> {
         match self {
             VdfValue::Table(entries) => entries
                 .iter_mut()
+                .rev()
                 .find(|(k, _)| k.eq_ignore_ascii_case(key))
                 .map(|(_, v)| v),
             VdfValue::Str(_) => None,
@@ -509,8 +516,10 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].1.as_str(), Some("1"));
         assert_eq!(entries[1].1.as_str(), Some("2"));
-        // get returns the first match.
-        assert_eq!(v.get("a").unwrap().get("K").unwrap().as_str(), Some("1"));
+        // get returns the LAST match (Python dict semantics); the
+        // tree and render output still preserve both duplicates.
+        assert_eq!(v.get("a").unwrap().get("K").unwrap().as_str(), Some("2"));
+        assert_eq!(render(&v), "\"a\"\n{\n\t\"k\"\t\t\"1\"\n\t\"k\"\t\t\"2\"\n}\n");
     }
 
     #[test]

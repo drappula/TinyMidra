@@ -348,7 +348,11 @@ fn register_depot_keys(
         }
     }
     fs::create_dir_all(&config_dir).map_err(|e| io_error(&config_dir, e))?;
-    fs::write(&vdf_file, vdf::render(&doc)).map_err(|e| io_error(&vdf_file, e))?;
+    // Atomic temp+rename write (the backup above already holds the
+    // previous contents), so an interrupted rewrite cannot leave a
+    // truncated config.vdf behind.
+    neomidra_core::fs_atomic::write_atomic(&vdf_file, vdf::render(&doc).as_bytes())
+        .map_err(|e| io_error(&vdf_file, e))?;
     tracing::debug!("install: config.vdf rewritten with new depot keys");
     Ok(())
 }

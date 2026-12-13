@@ -35,7 +35,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Temporary sibling path for atomic writes, unique per call
 /// (`{name}.{pid}.{nanos}.{counter}.tmp`).
-pub(crate) fn temp_path_for(path: &Path) -> PathBuf {
+pub fn temp_path_for(path: &Path) -> PathBuf {
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -61,7 +61,7 @@ pub(crate) fn temp_path_for(path: &Path) -> PathBuf {
 /// Python's `mkstemp` O_EXCL): a collision with a leftover temp from
 /// a crashed writer retries with a fresh unique suffix instead of
 /// truncating that file, and only temps created here are ever removed.
-pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }

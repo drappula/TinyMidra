@@ -42,10 +42,10 @@
 //!   magic) are read and magic-checked, as in
 //!   `native_downloader.decode_manifest`; `crypto.py`'s save path
 //!   stops after metadata and drops the signature unchecked.
-//! - Re-serialized payloads drop unknown protobuf fields (prost
-//!   structs carry only the proto fields); Python's pb2 preserves
-//!   them. The written `crc_clear` is always recomputed over the
-//!   payload bytes actually written, so the pair stays consistent.
+//! - There is no re-serializing decrypt-and-save path: the port
+//!   only ever reads manifests (identity inspect + filename
+//!   decrypt-validation), so no written `crc_clear` consistency
+//!   question arises.
 
 use aes::Aes256;
 use base64::Engine;
@@ -218,29 +218,6 @@ pub fn inspect_manifest(bytes: &[u8]) -> Result<ManifestInfo, ManifestError> {
     Ok(manifest_info(&parsed.metadata))
 }
 
-/// In-memory equivalent of `crypto.py::decrypt_and_save_manifest`:
-/// parse, decrypt every filename (and linktarget), recompute
-/// `crc_clear`, clear `filenames_encrypted`, and serialize a new
-/// manifest (payload, metadata, empty signature, bare end magic).
-pub fn decrypt_manifest_bytes(
-    bytes: &[u8],
-    depot_key: &[u8; 32],
-) -> Result<Vec<u8>, ManifestError> {
-    let mut parsed = parse_manifest(bytes)?;
-    decrypt_mappings(&mut parsed.payload, &parsed.metadata, depot_key)?;
-    let payload_bytes = parsed.payload.encode_to_vec();
-    parsed.metadata.crc_clear = payload_crc(&payload_bytes);
-    parsed.metadata.filenames_encrypted = false;
-    let metadata_bytes = parsed.metadata.encode_to_vec();
-
-    let mut out = Vec::new();
-    write_section(&mut out, PROTOBUF_PAYLOAD_MAGIC, &payload_bytes);
-    write_section(&mut out, PROTOBUF_METADATA_MAGIC, &metadata_bytes);
-    write_section(&mut out, PROTOBUF_SIGNATURE_MAGIC, &[]);
-    out.extend_from_slice(&PROTOBUF_ENDOFMANIFEST_MAGIC.to_le_bytes());
-    Ok(out)
-}
-
 fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest, ManifestError> {
     let data = unwrap_zip_entry0(bytes)?;
     let mut pos = 0usize;
@@ -328,21 +305,6 @@ fn read_section<'a>(
     let body = &data[*pos..*pos + size];
     *pos += size;
     Ok(body)
-}
-
-fn write_section(out: &mut Vec<u8>, magic: u32, body: &[u8]) {
-    out.extend_from_slice(&magic.to_le_bytes());
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(body);
-}
-
-/// `_payload_crc` in `crypto.py`:
-/// `crc32(struct.pack("<I", len(payload)) + payload)`.
-fn payload_crc(payload_bytes: &[u8]) -> u32 {
-    let mut crc = flate2::Crc::new();
-    crc.update(&(payload_bytes.len() as u32).to_le_bytes());
-    crc.update(payload_bytes);
-    crc.sum()
 }
 
 /// Decrypt every mapping filename/linktarget in place when the
@@ -624,46 +586,6 @@ mod tests {
     }
 
     #[test]
-    fn decrypt_manifest_bytes_produces_decrypted_manifest() {
-        let out = decrypt_manifest_bytes(&build_manifest(&KEY, true), &KEY)
-            .expect("decrypted manifest bytes produced");
-
-        // Walk the output sections the way crypto.py writes them:
-        // payload, metadata, signature (empty), bare end magic.
-        let read_u32 =
-            |slice: &[u8], pos: usize| u32::from_le_bytes(slice[pos..pos + 4].try_into().unwrap());
-        let mut pos = 0usize;
-        assert_eq!(read_u32(&out, pos), 0x71F6_17D0);
-        let payload_len = read_u32(&out, pos + 4) as usize;
-        pos += 8;
-        let payload_bytes = &out[pos..pos + payload_len];
-        pos += payload_len;
-        assert_eq!(read_u32(&out, pos), 0x1F48_12BE);
-        let metadata_len = read_u32(&out, pos + 4) as usize;
-        pos += 8;
-        let metadata_bytes = &out[pos..pos + metadata_len];
-        pos += metadata_len;
-        assert_eq!(read_u32(&out, pos), 0x1B81_B817);
-        assert_eq!(read_u32(&out, pos + 4), 0); // signature dropped, as in crypto.py
-        pos += 8;
-        assert_eq!(read_u32(&out, pos), 0x32C4_15AB);
-        pos += 4;
-        assert_eq!(pos, out.len());
-
-        let payload = ContentManifestPayload::decode(payload_bytes).unwrap();
-        assert_eq!(payload.mappings.len(), 1);
-        assert_eq!(payload.mappings[0].filename, "folder/hello.txt");
-        assert_eq!(payload.mappings[0].chunks.len(), 1);
-        assert_eq!(payload.mappings[0].chunks[0].cb_compressed, 3000);
-
-        let metadata = ContentManifestMetadata::decode(metadata_bytes).unwrap();
-        assert_eq!(metadata.depot_id, 400);
-        assert_eq!(metadata.gid_manifest, GID);
-        assert!(!metadata.filenames_encrypted);
-        assert_eq!(metadata.crc_clear, payload_crc(payload_bytes));
-    }
-
-    #[test]
     fn fixture_encryption_matches_python_crypto() {
         // Cross-checked against PyCryptodome in the Python venv:
         // ECB-encrypt IV [0xA5;16] prefix + CBC/PKCS7 under key
@@ -674,10 +596,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn payload_crc_matches_zlib_check_value() {
-        // zlib.crc32(struct.pack("<I", 9) + b"123456789") — the
-        // `_payload_crc` construction in crypto.py.
-        assert_eq!(payload_crc(b"123456789"), 0xA51C_61E2);
-    }
 }

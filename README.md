@@ -71,7 +71,7 @@ find:
   your existing settings and keys.
 - `.sff_encryption_key` — the fallback key for encrypted settings
   entries when the OS keyring is unavailable.
-- `debug.log` — the rolling application log.
+- `debug.log` — the append-forever application log.
 
 Provider credentials for LumaCore are published into the Steam
 folder itself (`lumacore\provider_credentials.dat`, referenced from
