@@ -31,6 +31,7 @@
 //! expose no focused style status; see `focus_ring`).
 
 use crate::cover;
+use crate::screens::fixes as fixes_screen;
 use crate::screens::key_guide;
 use crate::screens::library as library_screen;
 use crate::screens::provider_flow;
@@ -461,6 +462,12 @@ pub(crate) fn escape_pressed(app: &mut App) -> Task<Message> {
         library_screen::panel_closed(app);
         return Task::none();
     }
+    if app.panel == Panel::Fixes {
+        // Esc clicks the visible Back button: mid-flow it cancels and
+        // returns to the list, on the list it closes the panel
+        // (Python's `bindBack` in `fixes.js`).
+        return fixes_screen::back_pressed(app);
+    }
     if app.provider.is_some() {
         return provider_flow::provider_back(app);
     }
@@ -494,6 +501,7 @@ fn focus_targets(app: &App) -> Vec<FocusTarget> {
         Panel::Settings => return settings_screen::focus_targets(app),
         Panel::KeyGuide(_) => return key_guide::focus_targets(app),
         Panel::Library => return library_screen::focus_targets(app),
+        Panel::Fixes => return fixes_screen::focus_targets(app),
         Panel::None => {}
         _ => return vec![FocusTarget::PanelClose],
     }
@@ -670,10 +678,7 @@ pub(crate) fn activate_focused(app: &mut App) -> Task<Message> {
         FocusTarget::SearchRemove(app_id) => remove_from_search(app, app_id),
         FocusTarget::CornerDiscord => open_url(DISCORD_URL),
         FocusTarget::CornerLibrary => library_screen::opened(app),
-        FocusTarget::CornerFixes => {
-            app.panel = Panel::Fixes;
-            Task::none()
-        }
+        FocusTarget::CornerFixes => fixes_screen::opened(app),
         FocusTarget::CornerSettings => {
             app.panel = Panel::Settings;
             Task::none()
@@ -738,13 +743,27 @@ pub(crate) fn activate_focused(app: &mut App) -> Task<Message> {
             library_screen::online_fix_steam_close_confirmed(app, app_id)
         }
         FocusTarget::LibraryCancel => library_screen::cancel_pressed(app),
+        FocusTarget::FixesRow(app_id) => fixes_screen::game_clicked(app, app_id),
+        FocusTarget::FixesDiscord => open_url(fixes_screen::DISCORD_URL),
+        FocusTarget::FixesOpenSteam => fixes_screen::open_steam_clicked(app),
+        FocusTarget::FixesOpenPage => fixes_screen::open_page_clicked(app),
+        FocusTarget::FixesPickFile => fixes_screen::pick_file_clicked(app),
+        FocusTarget::FixesCancel => fixes_screen::cancel_clicked(app),
+        FocusTarget::FixesStartGame => fixes_screen::start_game_clicked(app),
+        FocusTarget::FixesBackToGames => fixes_screen::back_pressed(app),
         FocusTarget::PanelClose => {
+            if app.panel == Panel::Fixes {
+                // The fixes head Back is `bindBack`, not a plain close:
+                // mid-flow it cancels and returns to the list.
+                return fixes_screen::back_pressed(app);
+            }
             app.panel = Panel::None;
             app.key_guide_state = None;
             app.guide_key_focused = false;
             app.settings_key_focused = None;
             settings_screen::clear_pending_check(app);
             library_screen::panel_closed(app);
+            fixes_screen::panel_closed(app);
             Task::none()
         }
     }

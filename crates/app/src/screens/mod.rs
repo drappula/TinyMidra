@@ -19,6 +19,7 @@
 //! Screen views, one module per screen. `state.rs` owns the `App`
 //! update loop and delegates each screen's rendering and message
 //! handling to its module here.
+pub mod fixes;
 pub mod home;
 pub mod key_guide;
 pub mod library;

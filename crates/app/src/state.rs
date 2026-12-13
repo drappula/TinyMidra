@@ -16,6 +16,7 @@
 // You should have received a copy of the GNU General Public License
 // along with NeoMidra.  If not, see <https://www.gnu.org/licenses/>.
 
+use crate::screens::fixes::{self as fixes_screen, FixesState};
 use crate::screens::home;
 use crate::screens::key_guide::{self, GuideState};
 use crate::screens::library::{self as library_screen, LibraryState};
@@ -26,6 +27,7 @@ use crate::tray::{Tray, TrayCommand};
 use iced::widget::image::Handle;
 use iced::widget::{button, column, container, text};
 use iced::{Element, Length, Subscription, Task, window};
+use neomidra_core::fixes::{FixGameRow, FixStage};
 use neomidra_core::library::InstalledInfo;
 use neomidra_core::preserver::PreserverHandle;
 use neomidra_core::remove::RemoveMode;
@@ -55,7 +57,7 @@ const TRAY_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Overlay panels, mirroring the Simple UI panels in `index.html`.
 // `KeyGuide` carries its provider kind from every entry point
 // (settings rows, provider-flow choices) so the right guide renders;
-// Fixes/Lumacore bodies land in Tasks 26-27.
+// the Lumacore body lands in Task 27.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
@@ -274,6 +276,36 @@ pub enum Message {
     /// The library delete task finished (reloads when the pending game
     /// matches, like `onTask`'s delete_game branch).
     LibraryRemoveFinished(String, Result<String, String>),
+    // Task 26 additions (fixes panel). An empty `FixFileSupplied`
+    // path is the picker-cancelled case (the brief's variant carries
+    // no Option); the handler treats it as a no-op.
+    /// The Fixes corner button: open the panel and (re)load the list
+    /// (`FixesUI.open` in `fixes.js`).
+    FixesOpened,
+    /// A `fixes::list_games` scan finished; replaces the loading rows.
+    FixesListLoaded(Vec<FixGameRow>),
+    /// A list row was clicked; starts that game's apply flow.
+    FixGameClicked(String),
+    /// One stage of the running apply flow (`fixes_progress`).
+    FixStageReceived(FixStage),
+    /// The flow's "Download in Steam" button.
+    FixOpenSteamClicked,
+    /// The ManualDownload stage's "Open download page" button.
+    FixOpenPageClicked,
+    /// The ManualDownload stage's "I have the file" button: opens
+    /// the archive picker.
+    FixPickFileClicked,
+    /// The archive picker returned a path (empty = cancelled); the
+    /// path is forwarded into the core flow's supply channel.
+    FixFileSupplied(PathBuf),
+    /// The flow's Cancel button: fires the cancellation token.
+    FixCancelClicked,
+    /// The Done stage's "Start game" button.
+    FixStartGameClicked,
+    /// Head Back mid-flow, the Done stage's Back button, and the
+    /// Error/Cancelled stage's Back to games button (`bindBack` /
+    /// `fixes-back` / `fixes-close` in `fixes.js`).
+    FixBackToGames,
 }
 
 /// A keyboard-focusable element for the custom focus-visible ring.
@@ -327,6 +359,15 @@ pub enum FocusTarget {
     LibraryRemoveYes,
     LibraryOnlineFixConfirm,
     LibraryCancel,
+    // Task 26 additions (fixes panel controls):
+    FixesRow(String),
+    FixesDiscord,
+    FixesOpenSteam,
+    FixesOpenPage,
+    FixesPickFile,
+    FixesCancel,
+    FixesStartGame,
+    FixesBackToGames,
 }
 
 /// Which network path a search takes first, mirroring the bridge's
@@ -501,6 +542,14 @@ pub struct App {
     /// older value drops its late flip/toast instead of landing on a
     /// freshly opened panel (whose reload already re-read the file).
     pub library_generation: Arc<AtomicU64>,
+    /// Fixes panel state (Task 26): loaded rows, the active apply
+    /// flow and its download bookkeeping.
+    pub fixes: FixesState,
+    /// Fixes generation token (Task 23 pattern): bumped on panel
+    /// open/close and on leaving a flow via Back, so a spawn stream
+    /// captured under an older value drops its stale stage events
+    /// instead of landing on a freshly opened panel or list.
+    pub fixes_generation: Arc<AtomicU64>,
 }
 
 impl App {
@@ -565,6 +614,8 @@ impl App {
             steam_running_override: None,
             steam_killer: Arc::new(library_screen::kill_steam_processes),
             library_generation: Arc::new(AtomicU64::new(0)),
+            fixes: FixesState::default(),
+            fixes_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -633,6 +684,7 @@ impl App {
             }
             Message::OpenPanel(Panel::KeyGuide(kind)) => key_guide::open_guide(self, kind),
             Message::OpenPanel(Panel::Library) => library_screen::opened(self),
+            Message::OpenPanel(Panel::Fixes) => fixes_screen::opened(self),
             Message::OpenPanel(panel) => {
                 self.panel = panel;
                 Task::none()
@@ -645,6 +697,7 @@ impl App {
                 // Closing a panel abandons its in-flight key check.
                 settings_screen::clear_pending_check(self);
                 library_screen::panel_closed(self);
+                fixes_screen::panel_closed(self);
                 Task::none()
             }
             Message::ToastShown(text) => {
@@ -793,6 +846,19 @@ impl App {
             Message::LibraryRemoveFinished(app_id, result) => {
                 library_screen::remove_finished(self, app_id, result)
             }
+            // Task 26 additions: fixes handling lives in
+            // `screens::fixes`; these arms only route.
+            Message::FixesOpened => fixes_screen::opened(self),
+            Message::FixesListLoaded(games) => fixes_screen::loaded(self, games),
+            Message::FixGameClicked(app_id) => fixes_screen::game_clicked(self, app_id),
+            Message::FixStageReceived(stage) => fixes_screen::stage_received(self, stage),
+            Message::FixOpenSteamClicked => fixes_screen::open_steam_clicked(self),
+            Message::FixOpenPageClicked => fixes_screen::open_page_clicked(self),
+            Message::FixPickFileClicked => fixes_screen::pick_file_clicked(self),
+            Message::FixFileSupplied(path) => fixes_screen::file_supplied(self, path),
+            Message::FixCancelClicked => fixes_screen::cancel_clicked(self),
+            Message::FixStartGameClicked => fixes_screen::start_game_clicked(self),
+            Message::FixBackToGames => fixes_screen::back_pressed(self),
         }
     }
 
@@ -881,6 +947,7 @@ impl App {
             Panel::KeyGuide(kind) => key_guide::view(self, kind),
             Panel::Settings => settings_screen::view(self),
             Panel::Library => library_screen::view(self),
+            Panel::Fixes => fixes_screen::view(self),
             _ => match self.screen {
                 Screen::FirstRun => {
                     let mut column = column![
@@ -955,7 +1022,7 @@ impl App {
         if self.panel != Panel::None
             && !matches!(
                 self.panel,
-                Panel::Settings | Panel::KeyGuide(_) | Panel::Library
+                Panel::Settings | Panel::KeyGuide(_) | Panel::Library | Panel::Fixes
             )
         {
             // Scaffold placeholder; panel bodies land in later tasks.

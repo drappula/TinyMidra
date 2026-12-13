@@ -1,0 +1,1893 @@
+// NeoMidra - Steam game setup and manifest tool
+// Copyright (c) 2025-2026 drappula (https://github.com/drappula)
+//
+// This file is part of NeoMidra.
+//
+// NeoMidra is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// NeoMidra is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with NeoMidra.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Fixes panel: the community-fix list and the staged apply flow.
+//! Transliteration of `webui/js/fixes.js` over the Task 11 core
+//! engine (`core::fixes`): list rendering, `stageStep`, `flowButtons`,
+//! `_messageForStage` and the downloading speed smoothing are the
+//! JS functions with Rust names; the flow body, chips and buttons
+//! follow `css/simple.css` metrics via the shared home/library
+//! widgets.
+//!
+//! Deviations from the JS/Python, deliberate:
+//! - The Python bridge's `_fixes_list_games_data` returns only
+//!   indexed games with `has_fix` always true (the Rust core mirrors
+//!   this exactly), so the JS `statusLine` "No fix yet" case is
+//!   unreachable through either data source. The branch is kept for
+//!   parity; no merge is invented to feed it.
+//! - Steam/browser links open through the app-wide `url_opener`
+//!   seam (the Task 23/25 ready-screen and library paths) instead of
+//!   the `open` crate; the observable handler call is the same.
+//! - "Download in Steam" always opens `steam_install_uri`
+//!   (`steam://install/{id}`), per this task's brief. Python's
+//!   `_bridge_fixes_open_download` opens `steam://validate/{id}`
+//!   when an ACF already exists; that branch is not mirrored.
+//! - The file picker filters to zip only (the brief's zip-only
+//!   decision, matching the core engine's unsupported-format error
+//!   for `.rar`/`.7z`); Python's archive dialog also allowed those.
+//! - The core stages carry no message strings except `Error`, so
+//!   the status line uses the JS `_messageForStage` fallbacks
+//!   ("Waiting for Steam", "Extracting the fix", …) where Python's
+//!   bridge supplied richer text ("Extracting the fix into …").
+//! - The step-2 `manual_reason_manifests` flag is armed by the
+//!   `Manifests` stage itself: the simplified core engine emits no
+//!   `download_required` with a manifests reason, and its
+//!   post-manifest re-download wait is `WaitingDownload`, which in
+//!   Python sits at step 2 for the same reason.
+//! - The muted (not-ready) row CSS filter (grayscale + dim) has no
+//!   iced analogue; those rows dim their name text instead, like
+//!   the library rows (Task 25).
+
+use crate::cover;
+use crate::screens::home::{self, SHELL_WIDTH};
+use crate::screens::library::reason_label;
+use crate::screens::provider_flow::{self, success_color};
+use crate::screens::settings_screen::panel_head;
+use crate::state::{App, FocusTarget, Message, Panel};
+use crate::theme;
+use iced::futures::StreamExt;
+use iced::widget::{Space, button, column, container, image, row, scrollable, svg, text};
+use iced::{Alignment, Color, Element, Length, Padding, Task};
+use neomidra_core::fixes::{
+    FixGameRow, FixStage, FixesCtx, apply_fix, list_games, steam_install_uri,
+};
+use neomidra_core::settings::data_dir;
+use neomidra_core::steam_path;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+/// Discord invite on the empty list (`DISCORD_URL` in `fixes.js`).
+pub(crate) const DISCORD_URL: &str = "https://discord.gg/steamidra";
+
+/// The list footer's explanatory line (`renderList` in `fixes.js`).
+const LIST_INTRO: &str = "Fixes replace files inside a game you already downloaded. \
+    Games that still need downloading come last.";
+
+/// The empty list's copy (`renderList`'s no-games branch).
+const EMPTY_MESSAGE: &str = "There are no fixes for the games you have installed. \
+    If you're having trouble running a game, join the Discord server to have it resolved.";
+
+/// `statusLine` in `fixes.js`: not ready games read their reason
+/// label, ready games read "Available" (or "No fix yet" — see the
+/// module docs on why that case cannot occur today).
+pub fn status_line(game: &FixGameRow) -> &'static str {
+    if !game.ready {
+        return reason_label(game.reason);
+    }
+    if !game.has_fix {
+        "No fix yet"
+    } else {
+        "Available"
+    }
+}
+
+/// `stageStep` in `fixes.js`: the 1-based active step for a stage.
+/// `manual_reason_manifests` is the JS `_manual.reason === 'manifests'`
+/// check (see the module docs for how the panel arms it).
+pub fn stage_step(stage: &FixStage, manual_reason_manifests: bool) -> u8 {
+    match stage {
+        FixStage::Manifests => 2,
+        FixStage::DownloadRequired { .. } | FixStage::WaitingDownload { .. } => {
+            if manual_reason_manifests {
+                2
+            } else {
+                1
+            }
+        }
+        FixStage::Downloading { .. } | FixStage::ManualDownload { .. } | FixStage::WaitingFile => 3,
+        FixStage::Extracting | FixStage::Done => 4,
+        _ => 1,
+    }
+}
+
+/// The downloading speed blend from `fixes.js`'s `_downloadingText`
+/// path: `_dlSpeed ? (_dlSpeed * 0.7 + instant * 0.3) : instant` —
+/// a zero previous speed (including "no sample yet") takes the
+/// instant sample wholesale.
+pub fn smooth_speed(prev: f64, instant: f64) -> f64 {
+    if prev == 0.0 {
+        instant
+    } else {
+        prev * 0.7 + instant * 0.3
+    }
+}
+
+/// `_fmtMB` in `fixes.js`: mebibytes with one decimal (`toFixed(1)`).
+pub fn format_mb(bytes: f64) -> String {
+    format!("{:.1}", bytes.max(0.0) / 1_048_576.0)
+}
+
+/// One button in the flow screen's action row (`flowButtons`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixButton {
+    OpenSteam,
+    OpenDownloadPage,
+    PickFile,
+    Cancel,
+    StartGame,
+    Back,
+    BackToGames,
+}
+
+impl FixButton {
+    /// The JS button label.
+    pub fn label(self) -> &'static str {
+        match self {
+            FixButton::OpenSteam => "Download in Steam",
+            FixButton::OpenDownloadPage => "Open download page",
+            FixButton::PickFile => "I have the file",
+            FixButton::Cancel => "Cancel",
+            FixButton::StartGame => "Start game",
+            FixButton::Back => "Back",
+            FixButton::BackToGames => "Back to games",
+        }
+    }
+
+    /// Whether the JS renders it `.simple-primary`.
+    fn primary(self) -> bool {
+        matches!(
+            self,
+            FixButton::OpenSteam
+                | FixButton::OpenDownloadPage
+                | FixButton::StartGame
+                | FixButton::BackToGames
+        )
+    }
+}
+
+/// `flowButtons` in `fixes.js`, in render order.
+pub fn flow_buttons(stage: &FixStage) -> Vec<FixButton> {
+    match stage {
+        FixStage::DownloadRequired { .. } | FixStage::WaitingDownload { .. } => {
+            vec![FixButton::OpenSteam, FixButton::Cancel]
+        }
+        FixStage::ManualDownload { .. } | FixStage::WaitingFile => {
+            vec![
+                FixButton::OpenDownloadPage,
+                FixButton::PickFile,
+                FixButton::Cancel,
+            ]
+        }
+        FixStage::Done => vec![FixButton::StartGame, FixButton::Back],
+        FixStage::Error { .. } | FixStage::Cancelled => vec![FixButton::BackToGames],
+        _ => vec![FixButton::Cancel],
+    }
+}
+
+/// The manual-download target (`_manual` in `fixes.js`): the page to
+/// open and the file name the browser download is saved under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManualFix {
+    pub url: String,
+    pub name: String,
+}
+
+/// Fixes panel state: the loaded rows (`None` while loading, like
+/// the JS `_games = null`), the active game and stage (`_active` /
+/// `_stage`), the progress percentage (`_progress`), the manual
+/// target, and the downloading byte/speed counters (`_dlBytes`,
+/// `_dlTotal`, `_dlSpeed` and their sampling inputs).
+#[derive(Clone, Debug, Default)]
+pub struct FixesState {
+    pub games: Option<Vec<FixGameRow>>,
+    pub active: Option<FixGameRow>,
+    pub stage: Option<FixStage>,
+    pub progress: f32,
+    pub manual: Option<ManualFix>,
+    /// `_manual.reason === 'manifests'` (see `stage_step`).
+    pub manual_reason_manifests: bool,
+    /// "Download in Steam" was clicked; the button then reads
+    /// "Steam is open" and is disabled (the JS DOM mutation, kept
+    /// as state here).
+    pub steam_opened: bool,
+    pub dl_bytes: u64,
+    pub dl_total: u64,
+    /// Smoothed bytes/second (`_dlSpeed`).
+    pub dl_speed: f64,
+    pub dl_last_bytes: u64,
+    pub dl_last_at: Option<Instant>,
+    /// Cancellation token for the running flow (the bridge's
+    /// per-app cancel event).
+    pub cancel: Option<CancellationToken>,
+    /// Sender into the core flow's manual-file supply channel
+    /// (`fixes_supply_file` in the bridge).
+    pub supply: Option<tokio::sync::mpsc::Sender<PathBuf>>,
+    /// The archive picker is open; a second click is ignored.
+    pub picker_open: bool,
+}
+
+/// `_messageForStage` in `fixes.js`, over the panel state. The core
+/// stages carry no message except `Error`, so the JS fallbacks are
+/// the operative text (see the module docs).
+fn stage_message(state: &FixesState) -> String {
+    let Some(stage) = &state.stage else {
+        return "Working…".to_string();
+    };
+    match stage {
+        FixStage::DownloadRequired { .. } => "Waiting for the game download".to_string(),
+        FixStage::WaitingDownload { .. } => "Waiting for Steam".to_string(),
+        FixStage::Manifests => "Preparing manifests".to_string(),
+        FixStage::ManualDownload { .. } | FixStage::WaitingFile => {
+            "Waiting for the fix file".to_string()
+        }
+        FixStage::Downloading { .. } => {
+            let mut text = "Downloading the fix".to_string();
+            if state.dl_total > 0 {
+                text += &format!(
+                    " — {} MB / {} MB",
+                    format_mb(state.dl_bytes as f64),
+                    format_mb(state.dl_total as f64)
+                );
+            }
+            if state.dl_speed > 0.0 {
+                text += &format!(" - {} MB/s", format_mb(state.dl_speed));
+            }
+            text
+        }
+        FixStage::Extracting => "Extracting the fix".to_string(),
+        FixStage::Done => "Fix applied".to_string(),
+        FixStage::Error { message } => {
+            if message.is_empty() {
+                "Something went wrong".to_string()
+            } else {
+                message.clone()
+            }
+        }
+        FixStage::Cancelled => "Cancelled".to_string(),
+        FixStage::Start => "Working…".to_string(),
+    }
+}
+
+/// A stage's discriminant, for the "stage changed" comparisons the
+/// JS makes against its `_stage` string.
+fn stage_kind(stage: &FixStage) -> u8 {
+    match stage {
+        FixStage::Start => 0,
+        FixStage::Manifests => 1,
+        FixStage::DownloadRequired { .. } => 2,
+        FixStage::WaitingDownload { .. } => 3,
+        FixStage::ManualDownload { .. } => 4,
+        FixStage::WaitingFile => 5,
+        FixStage::Downloading { .. } => 6,
+        FixStage::Extracting => 7,
+        FixStage::Done => 8,
+        FixStage::Error { .. } => 9,
+        FixStage::Cancelled => 10,
+    }
+}
+
+fn reset_focus(app: &mut App) {
+    app.focus_target = None;
+    app.search_input_focused = false;
+    app.provider_key_focused = false;
+    app.settings_key_focused = None;
+    app.guide_key_focused = false;
+}
+
+/// Clear every per-flow field (the JS `startGame` resets, minus the
+/// freshly spawned flow plumbing the caller installs itself).
+fn reset_flow(state: &mut FixesState) {
+    state.active = None;
+    state.stage = None;
+    state.progress = 0.0;
+    state.manual = None;
+    state.manual_reason_manifests = false;
+    state.steam_opened = false;
+    state.dl_bytes = 0;
+    state.dl_total = 0;
+    state.dl_speed = 0.0;
+    state.dl_last_bytes = 0;
+    state.dl_last_at = None;
+    state.cancel = None;
+    state.supply = None;
+    state.picker_open = false;
+}
+
+fn finished(state: &FixesState) -> bool {
+    matches!(
+        state.stage,
+        Some(FixStage::Done | FixStage::Error { .. } | FixStage::Cancelled)
+    )
+}
+
+// ── Message handling ────────────────────────────────────────────────
+
+/// `FixesUI.open`: panel open, cached scan dropped, loading rows,
+/// then the list task. Reopening always rescans; a still-running
+/// flow from a previous visit is cancelled first so its writes do
+/// not continue behind the new panel.
+pub(crate) fn opened(app: &mut App) -> Task<Message> {
+    if let Some(token) = app.fixes.cancel.take() {
+        token.cancel();
+    }
+    app.fixes_generation.fetch_add(1, Ordering::SeqCst);
+    app.fixes = FixesState::default();
+    app.panel = Panel::Fixes;
+    reset_focus(app);
+    if app.steam_path.is_none() {
+        // Unreachable from the Home screen (which requires a path),
+        // but the empty state beats a forever-loading panel.
+        tracing::warn!("fixes opened with no Steam path resolved");
+        app.fixes.games = Some(Vec::new());
+        return Task::none();
+    }
+    load_task(app)
+}
+
+/// Spawn the `fixes::list_games` scan (the bridge's
+/// `fixes_list_games`).
+fn load_task(app: &App) -> Task<Message> {
+    let Some(root) = app.steam_path.clone() else {
+        return Task::none();
+    };
+    Task::perform(
+        async move {
+            let ctx = FixesCtx::new(steam_path::libraries(&root), data_dir());
+            list_games(&ctx).await
+        },
+        Message::FixesListLoaded,
+    )
+}
+
+/// The scan landed: store the rows and kick off their covers (the
+/// JS `bindRows` `setCover` walk), deduped against the cache.
+pub(crate) fn loaded(app: &mut App, games: Vec<FixGameRow>) -> Task<Message> {
+    let ids: Vec<String> = games.iter().map(|game| game.app_id.clone()).collect();
+    app.fixes.games = Some(games);
+    let mut tasks = Vec::new();
+    for app_id in ids {
+        if app.covers.contains_key(&app_id) || app.covers_pending.contains(&app_id) {
+            continue;
+        }
+        app.covers_pending.insert(app_id.clone());
+        tasks.push(Task::perform(
+            async move {
+                let bytes = cover::fetch_cover(&app_id).await;
+                (app_id, bytes)
+            },
+            |(app_id, bytes)| Message::CoverLoaded(app_id, bytes),
+        ));
+    }
+    Task::batch(tasks)
+}
+
+/// A list row clicked (`startGame`): capture the game at the
+/// `start` stage and spawn the core apply flow feeding stage
+/// messages back. The spawn is lazy (first stream poll), so tests
+/// dropping the returned task never run the flow.
+pub(crate) fn game_clicked(app: &mut App, app_id: String) -> Task<Message> {
+    if app.fixes.active.is_some() {
+        return Task::none();
+    }
+    let game = app
+        .fixes
+        .games
+        .as_ref()
+        .and_then(|games| games.iter().find(|game| game.app_id == app_id).cloned());
+    let Some(game) = game else {
+        return Task::none();
+    };
+    let Some(root) = app.steam_path.clone() else {
+        tracing::warn!("fixes flow for {app_id} aborted: no Steam path resolved");
+        return Task::none();
+    };
+    let cancel = CancellationToken::new();
+    let (supply_tx, supply_rx) = tokio::sync::mpsc::channel::<PathBuf>(16);
+    reset_flow(&mut app.fixes);
+    app.fixes.active = Some(game.clone());
+    app.fixes.stage = Some(FixStage::Start);
+    app.fixes.cancel = Some(cancel.clone());
+    app.fixes.supply = Some(supply_tx);
+    reset_focus(app);
+    spawn_apply_task(app, root, game.app_id, cancel, supply_rx)
+}
+
+/// Spawn the core `apply_fix` run on a worker thread (it can wait
+/// hours on Steam), forwarding every stage as `FixStageReceived`.
+/// The generation guard drops the stream's messages once the panel
+/// was closed/reopened or the flow was left via Back, so stale
+/// stage events can never land on the list or a new flow.
+fn spawn_apply_task(
+    app: &App,
+    root: PathBuf,
+    app_id: String,
+    cancel: CancellationToken,
+    supply_rx: tokio::sync::mpsc::Receiver<PathBuf>,
+) -> Task<Message> {
+    use iced::futures::channel::mpsc;
+    let (sender, receiver) = mpsc::channel::<Message>(16);
+    let mut receiver = Some(receiver);
+    let mut supply_rx = Some(supply_rx);
+    let stream =
+        iced::futures::stream::once(iced::futures::future::ready(())).flat_map(move |()| {
+            let receiver = receiver.take().expect("spawn stream polled once");
+            let supply_rx = supply_rx.take().expect("spawn stream polled once");
+            spawn_apply_thread(
+                sender.clone(),
+                root.clone(),
+                app_id.clone(),
+                cancel.clone(),
+                supply_rx,
+            );
+            receiver
+        });
+    let generation = app.fixes_generation.clone();
+    let captured = generation.load(Ordering::SeqCst);
+    Task::stream(provider_flow::generation_guard(
+        stream, generation, captured,
+    ))
+}
+
+fn spawn_apply_thread(
+    sender: iced::futures::channel::mpsc::Sender<Message>,
+    root: PathBuf,
+    app_id: String,
+    cancel: CancellationToken,
+    supply_rx: tokio::sync::mpsc::Receiver<PathBuf>,
+) {
+    std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                let mut tx = sender;
+                let _ = tx.try_send(Message::FixStageReceived(FixStage::Error {
+                    message: format!("Fix failed: task runtime: {err}"),
+                }));
+                return;
+            }
+        };
+        runtime.block_on(async move {
+            use iced::futures::SinkExt;
+            let ctx = FixesCtx::new(steam_path::libraries(&root), data_dir());
+            let (events_tx, mut events_rx) = tokio::sync::mpsc::channel::<FixStage>(256);
+            let forward_sender = sender.clone();
+            let forward = tokio::spawn(async move {
+                let mut tx = forward_sender;
+                while let Some(stage) = events_rx.recv().await {
+                    if tx.send(Message::FixStageReceived(stage)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let _result = apply_fix(&ctx, &app_id, cancel, supply_rx, events_tx).await;
+            let _ = forward.await;
+        });
+    });
+}
+
+/// `onProgress` in `fixes.js`. In-place label/bar updates without a
+/// page rebuild per chunk map to plain state mutation here: each
+/// `FixStageReceived` updates the counters the status line and bar
+/// render from, and iced only repaints the dirty regions.
+// The JS drops events whose app id is not the active game's; the
+// core stages carry no app id, so the active check plus the spawn
+// generation guard carry that role.
+pub(crate) fn stage_received(app: &mut App, stage: FixStage) -> Task<Message> {
+    if app.fixes.active.is_none() {
+        return Task::none();
+    }
+    let prev_kind = app.fixes.stage.as_ref().map(stage_kind);
+    let new_kind = stage_kind(&stage);
+    if prev_kind != Some(new_kind) {
+        // A stage change re-renders the button row in the JS, which
+        // resets the "Steam is open" disabled state with it.
+        app.fixes.steam_opened = false;
+    }
+    match &stage {
+        FixStage::ManualDownload { url, name } => {
+            app.fixes.manual = Some(ManualFix {
+                url: url.clone(),
+                name: name.clone(),
+            });
+        }
+        FixStage::Manifests => {
+            app.fixes.manual_reason_manifests = true;
+        }
+        FixStage::Downloading {
+            bytes_done,
+            bytes_total,
+        } => {
+            if prev_kind
+                != Some(stage_kind(&FixStage::Downloading {
+                    bytes_done: 0,
+                    bytes_total: 0,
+                }))
+            {
+                // First chunk of a download: the JS resets its
+                // counters before sampling (`_stage !== 'downloading'`).
+                app.fixes.dl_bytes = 0;
+                app.fixes.dl_total = 0;
+                app.fixes.dl_speed = 0.0;
+                app.fixes.dl_last_bytes = 0;
+                app.fixes.dl_last_at = None;
+            }
+            let now = Instant::now();
+            if let Some(last_at) = app.fixes.dl_last_at
+                && *bytes_done >= app.fixes.dl_last_bytes
+                && now > last_at
+            {
+                let instant =
+                    (*bytes_done - app.fixes.dl_last_bytes) as f64 / (now - last_at).as_secs_f64();
+                app.fixes.dl_speed = smooth_speed(app.fixes.dl_speed, instant);
+            } else if *bytes_done < app.fixes.dl_last_bytes {
+                app.fixes.dl_speed = 0.0;
+            }
+            app.fixes.dl_last_at = Some(now);
+            app.fixes.dl_last_bytes = *bytes_done;
+            app.fixes.dl_bytes = *bytes_done;
+            app.fixes.dl_total = *bytes_total;
+            app.fixes.progress = download_pct(*bytes_done, *bytes_total);
+        }
+        FixStage::WaitingDownload { pct } => {
+            app.fixes.progress = pct.clamp(0.0, 100.0);
+        }
+        _ => {}
+    }
+    if matches!(
+        stage,
+        FixStage::Done | FixStage::Error { .. } | FixStage::Cancelled
+    ) {
+        // `_games = null` on terminal stages: the list reloads when
+        // the flow screen is left.
+        app.fixes.games = None;
+    }
+    app.fixes.stage = Some(stage);
+    Task::none()
+}
+
+/// `done * 100 / total` clamped to `0..=100` (Python's `_percent`).
+fn download_pct(done: u64, total: u64) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        (done as f32 * 100.0 / total as f32).clamp(0.0, 100.0)
+    }
+}
+
+/// "Download in Steam" (`fixes_open_download`): open the install
+/// URI, then the button disables itself as "Steam is open".
+pub(crate) fn open_steam_clicked(app: &mut App) -> Task<Message> {
+    let Some(active) = app.fixes.active.clone() else {
+        return Task::none();
+    };
+    if app.fixes.steam_opened {
+        return Task::none();
+    }
+    let opener = app.url_opener.clone();
+    opener(&steam_install_uri(&active.app_id));
+    app.fixes.steam_opened = true;
+    Task::none()
+}
+
+/// "Open download page" (`open_url` on the manual target).
+pub(crate) fn open_page_clicked(app: &mut App) -> Task<Message> {
+    if let Some(manual) = &app.fixes.manual
+        && !manual.url.is_empty()
+    {
+        let opener = app.url_opener.clone();
+        let url = manual.url.clone();
+        opener(&url);
+    }
+    Task::none()
+}
+
+/// "I have the file" (`open_archive_dialog`): spawn the zip picker;
+/// its choice returns as `FixFileSupplied`.
+pub(crate) fn pick_file_clicked(app: &mut App) -> Task<Message> {
+    if app.fixes.picker_open || app.fixes.active.is_none() {
+        return Task::none();
+    }
+    app.fixes.picker_open = true;
+    Task::perform(pick_fix_file(), Message::FixFileSupplied)
+}
+
+/// The archive picker (blocking dialog on the task worker, like the
+/// Steam-folder picker in `state.rs`); cancelled yields an empty
+/// path. Zip only — see the module docs.
+async fn pick_fix_file() -> PathBuf {
+    rfd::FileDialog::new()
+        .set_title("Select Archive")
+        .add_filter("Archives", &["zip"])
+        .pick_file()
+        .unwrap_or_default()
+}
+
+/// The picker's choice (`fixes_supply_file`): forward the path into
+/// the running flow's supply channel. An empty path is the
+/// cancelled-picker case and is ignored (the core wait also drops
+/// non-file paths and keeps waiting, like the bridge).
+pub(crate) fn file_supplied(app: &mut App, path: PathBuf) -> Task<Message> {
+    app.fixes.picker_open = false;
+    if path.as_os_str().is_empty() {
+        return Task::none();
+    }
+    if let Some(supply) = &app.fixes.supply {
+        match supply.try_send(path) {
+            Ok(()) => {}
+            Err(err) => {
+                tracing::warn!("fixes: could not supply picked file to the flow: {err}");
+            }
+        }
+    }
+    Task::none()
+}
+
+/// The flow's Cancel button (`fixes_cancel`): fire the token and
+/// stay on the flow screen; the core flow emits `Cancelled`.
+pub(crate) fn cancel_clicked(app: &mut App) -> Task<Message> {
+    if let Some(token) = &app.fixes.cancel {
+        token.cancel();
+    }
+    Task::none()
+}
+
+/// The Done stage's "Start game" button
+/// (`steam://rungameid/{id}`).
+pub(crate) fn start_game_clicked(app: &mut App) -> Task<Message> {
+    let Some(active) = app.fixes.active.clone() else {
+        return Task::none();
+    };
+    let opener = app.url_opener.clone();
+    opener(&format!("steam://rungameid/{}", active.app_id));
+    Task::none()
+}
+
+/// The head Back button and the flow's Back / Back to games buttons
+/// (`bindBack`, `fixes-back`, `fixes-close`): mid-flow, cancel the
+/// unfinished flow first, then clear it and reload the list; on the
+/// plain list, close the panel.
+pub(crate) fn back_pressed(app: &mut App) -> Task<Message> {
+    if app.fixes.active.is_none() {
+        app.panel = Panel::None;
+        panel_closed(app);
+        return Task::none();
+    }
+    if !finished(&app.fixes)
+        && let Some(token) = &app.fixes.cancel
+    {
+        token.cancel();
+    }
+    // Orphan the spawn stream: its late stages drop at the guard.
+    app.fixes_generation.fetch_add(1, Ordering::SeqCst);
+    reset_flow(&mut app.fixes);
+    app.fixes.games = None;
+    reset_focus(app);
+    load_task(app)
+}
+
+/// The panel closed by other means (generic ClosePanel): suspend
+/// the generation and cancel any running flow so its late stages
+/// cannot resurrect the flow screen on the next visit.
+pub(crate) fn panel_closed(app: &mut App) {
+    app.fixes_generation.fetch_add(1, Ordering::SeqCst);
+    if let Some(token) = &app.fixes.cancel {
+        token.cancel();
+    }
+}
+
+/// Tab order on the fixes panel (DOM order): head Back first, then
+/// the list rows / Discord button, or the flow stage's buttons.
+pub(crate) fn focus_targets(app: &App) -> Vec<FocusTarget> {
+    let mut targets = vec![FocusTarget::PanelClose];
+    if app.fixes.active.is_none() {
+        match &app.fixes.games {
+            None => {}
+            Some(games) if games.is_empty() => targets.push(FocusTarget::FixesDiscord),
+            Some(games) => {
+                for game in games {
+                    targets.push(FocusTarget::FixesRow(game.app_id.clone()));
+                }
+            }
+        }
+        return targets;
+    }
+    let start = FixStage::Start;
+    let stage = app.fixes.stage.as_ref().unwrap_or(&start);
+    for button in flow_buttons(stage) {
+        match button {
+            FixButton::OpenSteam => {
+                if !app.fixes.steam_opened {
+                    targets.push(FocusTarget::FixesOpenSteam);
+                }
+            }
+            FixButton::OpenDownloadPage => targets.push(FocusTarget::FixesOpenPage),
+            FixButton::PickFile => targets.push(FocusTarget::FixesPickFile),
+            FixButton::Cancel => targets.push(FocusTarget::FixesCancel),
+            FixButton::StartGame => targets.push(FocusTarget::FixesStartGame),
+            FixButton::Back | FixButton::BackToGames => targets.push(FocusTarget::FixesBackToGames),
+        }
+    }
+    targets
+}
+
+// ── Views ───────────────────────────────────────────────────────────
+
+pub fn view(app: &App) -> Element<'_, Message> {
+    let title = match &app.fixes.active {
+        Some(game) if !game.name.is_empty() => game.name.clone(),
+        Some(_) => "Fix".to_string(),
+        None => "Fixes".to_string(),
+    };
+    let head = panel_head(
+        &title,
+        Message::FixBackToGames,
+        false,
+        app.focus_target == Some(FocusTarget::PanelClose),
+    );
+    let body = if app.fixes.active.is_some() {
+        flow_body(app)
+    } else {
+        list_body(app)
+    };
+    let shell = column![head, body]
+        .spacing(0)
+        .width(SHELL_WIDTH)
+        .align_x(Alignment::Start);
+    let centered = container(shell)
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .padding(Padding {
+            top: 140.0,
+            right: 24.0,
+            bottom: 88.0,
+            left: 24.0,
+        });
+    scrollable(centered)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// The list page: loading copy, empty copy, or the row card.
+fn list_body(app: &App) -> Element<'_, Message> {
+    let p = theme::palette();
+    let Some(games) = &app.fixes.games else {
+        return row![
+            // Static "…": the CSS spinner's motion has no iced analogue.
+            text("…").color(p.accent).size(16),
+            text("Reading your library…").color(p.fg).size(14),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into();
+    };
+    if games.is_empty() {
+        return column![
+            text(EMPTY_MESSAGE)
+                .size(14)
+                .color(p.muted)
+                .width(Length::Fill),
+            home::remove_actions(vec![primary_button(
+                "Join the Discord server",
+                Message::OpenUrl(DISCORD_URL.to_string()),
+                app.focus_target == Some(FocusTarget::FixesDiscord),
+            )]),
+        ]
+        .width(Length::Fill)
+        .into();
+    }
+    let mut rows = column![].spacing(0);
+    for (index, game) in games.iter().enumerate() {
+        if index > 0 {
+            rows = rows.push(home::separator());
+        }
+        rows = rows.push(fixes_row(app, game));
+    }
+    let card = container(rows)
+        .width(Length::Fill)
+        .clip(true)
+        .style(move |_theme: &iced::Theme| container::Style {
+            background: Some(iced::Background::Color(p.surface)),
+            border: iced::Border {
+                color: p.border,
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            ..container::Style::default()
+        });
+    column![
+        text(LIST_INTRO).size(14).color(p.muted).width(Length::Fill),
+        // `.fixes-list { margin-top: 12px }`.
+        container(card).padding(Padding {
+            top: 12.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }),
+    ]
+    .width(Length::Fill)
+    .into()
+}
+
+/// One fixes list row: the whole row is the click target (the JS
+/// `role="button"` div), cover tile, name + status chip, chevron.
+/// Muted rows (not ready) dim their name (see the module docs).
+fn fixes_row<'a>(app: &'a App, game: &'a FixGameRow) -> Element<'a, Message> {
+    let p = theme::palette();
+    let tile: Element<'_, Message> = if let Some(handle) = app.covers.get(&game.app_id) {
+        image(handle.clone())
+            .width(48.0)
+            .height(32.0)
+            .content_fit(iced::ContentFit::Cover)
+            .into()
+    } else {
+        container(Space::new()).width(48.0).height(32.0).into()
+    };
+    let cover_box =
+        container(tile)
+            .width(48.0)
+            .height(32.0)
+            .clip(true)
+            .style(move |_theme: &iced::Theme| container::Style {
+                background: Some(iced::Background::Color(Color::from_rgba(
+                    1.0, 1.0, 1.0, 0.05,
+                ))),
+                border: iced::Border {
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..container::Style::default()
+            });
+    let name_color = if game.ready { p.fg } else { p.muted };
+    let text_column = column![
+        text(game.name.clone())
+            .size(13)
+            .font(home::semibold())
+            .color(name_color),
+        status_chip(game),
+    ]
+    .spacing(3)
+    .width(Length::Fill);
+    let focused = app.focus_target == Some(FocusTarget::FixesRow(game.app_id.clone()));
+    button(
+        row![cover_box, text_column, home::chevron_icon(16.0)]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .padding(Padding {
+                top: 7.0,
+                right: 12.0,
+                bottom: 7.0,
+                left: 12.0,
+            })
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .on_press(Message::FixGameClicked(game.app_id.clone()))
+    .style(move |_theme: &iced::Theme, status: button::Status| {
+        let hovered = home::is_hovered(status);
+        button::Style {
+            background: hovered.then_some(iced::Background::Color(p.surface_hover)),
+            border: home::focus_ring(
+                focused,
+                if hovered {
+                    iced::Border {
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+                        width: 1.0,
+                        radius: 0.0.into(),
+                    }
+                } else {
+                    iced::Border::default()
+                },
+            ),
+            shadow: iced::Shadow::default(),
+            text_color: p.fg,
+            ..button::Style::default()
+        }
+    })
+    .into()
+}
+
+/// The `.fixes-chip`: ready games get a check, not-downloaded an ×,
+/// everything else the CSS dot (`currentColor`).
+fn status_chip(game: &FixGameRow) -> Element<'static, Message> {
+    let p = theme::palette();
+    let (fg, bg, border) = if game.ready {
+        (
+            success_color(),
+            iced::Background::Color(Color::from_rgba(
+                95.0 / 255.0,
+                208.0 / 255.0,
+                138.0 / 255.0,
+                0.12,
+            )),
+            Color::from_rgba(95.0 / 255.0, 208.0 / 255.0, 138.0 / 255.0, 0.35),
+        )
+    } else {
+        (
+            p.muted,
+            iced::Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.045)),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+        )
+    };
+    let marker: Element<'static, Message> = if game.ready {
+        check_icon(10.0).into()
+    } else if game.reason == neomidra_core::library::Reason::NotDownloaded {
+        x_icon(10.0).into()
+    } else {
+        container(Space::new())
+            .width(5.0)
+            .height(5.0)
+            .style(move |_theme: &iced::Theme| container::Style {
+                background: Some(iced::Background::Color(fg)),
+                border: iced::Border {
+                    radius: 3.0.into(),
+                    ..iced::Border::default()
+                },
+                ..container::Style::default()
+            })
+            .into()
+    };
+    container(
+        row![
+            marker,
+            text(status_line(game))
+                .size(11)
+                .font(home::semibold())
+                .color(fg)
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding(Padding {
+        top: 2.0,
+        right: 9.0,
+        bottom: 2.0,
+        left: 9.0,
+    })
+    .style(move |_theme: &iced::Theme| container::Style {
+        background: Some(bg),
+        border: iced::Border {
+            color: border,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// The flow page (`renderFlow`): steps, status line, optional
+/// progress bar and detail paragraph, then the stage's buttons.
+fn flow_body(app: &App) -> Element<'_, Message> {
+    let p = theme::palette();
+    let state = &app.fixes;
+    let stage = state.stage.clone().unwrap_or(FixStage::Start);
+    let mut body = column![
+        steps_card(stage_step(&stage, state.manual_reason_manifests)),
+        // `.fixes-status { margin-top: 18px }`.
+        container(
+            text(stage_message(state))
+                .size(14)
+                .color(p.fg)
+                .width(Length::Fill),
+        )
+        .padding(Padding {
+            top: 18.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .width(Length::Fill),
+    ]
+    .width(Length::Fill);
+    // The bar exists only for the download waits, above zero
+    // (`renderFlow`'s `percent > 0` gate).
+    if state.progress > 0.0
+        && matches!(
+            stage,
+            FixStage::WaitingDownload { .. } | FixStage::Downloading { .. }
+        )
+    {
+        body = body.push(container(progress_bar(state.progress)).padding(Padding {
+            top: 10.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }));
+    }
+    if let Some(detail) = flow_detail(state, &stage) {
+        body = body.push(container(detail).padding(Padding {
+            top: 18.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }));
+    }
+    body = body.push(home::remove_actions(flow_button_widgets(app, &stage)));
+    body.into()
+}
+
+/// The flow detail paragraph (`renderFlow`'s `detail`), when the
+/// stage carries one.
+fn flow_detail(state: &FixesState, stage: &FixStage) -> Option<Element<'static, Message>> {
+    let p = theme::palette();
+    match stage {
+        FixStage::DownloadRequired { .. } => {
+            let detail = if state.manual_reason_manifests {
+                "Steam has to download the game again so its files match this fix."
+            } else {
+                "This game is not fully downloaded yet. Steam has to finish it before a fix can be applied."
+            };
+            Some(
+                text(detail.to_string())
+                    .size(14)
+                    .color(p.muted)
+                    .width(Length::Fill)
+                    .into(),
+            )
+        }
+        FixStage::ManualDownload { .. } | FixStage::WaitingFile => {
+            // Inline `<strong>{name}</strong>` runs, like the
+            // provider flow's name runs.
+            let mut runs = row![
+                text("The fix file has to be downloaded in your browser. Save it to your Downloads folder")
+                    .size(14)
+                    .color(p.muted),
+            ]
+            .align_y(Alignment::Center);
+            if let Some(manual) = &state.manual
+                && !manual.name.is_empty()
+            {
+                runs = runs.push(text(" as ").size(14).color(p.muted)).push(
+                    text(manual.name.clone())
+                        .size(14)
+                        .font(home::semibold())
+                        .color(p.fg),
+                );
+            }
+            runs = runs.push(
+                text(", or pick it yourself once it is ready.")
+                    .size(14)
+                    .color(p.muted),
+            );
+            Some(container(runs).width(Length::Fill).into())
+        }
+        FixStage::Done => Some(
+            text("Start the game from Steam to check that it runs.")
+                .size(14)
+                .color(p.muted)
+                .width(Length::Fill)
+                .into(),
+        ),
+        _ => None,
+    }
+}
+
+/// `.fixes-progress`: 4 px track, accent fill at the percentage.
+fn progress_bar(pct: f32) -> Element<'static, Message> {
+    let p = theme::palette();
+    let fill_width = SHELL_WIDTH * pct.clamp(0.0, 100.0) / 100.0;
+    let fill = container(Space::new())
+        .width(Length::Fixed(fill_width))
+        .height(4.0)
+        .style(move |_theme: &iced::Theme| container::Style {
+            background: Some(iced::Background::Color(p.accent)),
+            ..container::Style::default()
+        });
+    container(fill)
+        .width(Length::Fill)
+        .height(4.0)
+        .clip(true)
+        .style(move |_theme: &iced::Theme| container::Style {
+            background: Some(iced::Background::Color(p.border)),
+            border: iced::Border {
+                radius: 999.0.into(),
+                ..iced::Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// The stage's action-row widgets (`flowButtons` + `bindFlowButtons`).
+fn flow_button_widgets(app: &App, stage: &FixStage) -> Vec<Element<'static, Message>> {
+    let mut widgets = Vec::new();
+    for button_kind in flow_buttons(stage) {
+        let widget = match button_kind {
+            FixButton::OpenSteam if app.fixes.steam_opened => disabled_primary("Steam is open"),
+            FixButton::OpenSteam => primary_button(
+                button_kind.label(),
+                Message::FixOpenSteamClicked,
+                app.focus_target == Some(FocusTarget::FixesOpenSteam),
+            ),
+            FixButton::OpenDownloadPage => primary_button(
+                button_kind.label(),
+                Message::FixOpenPageClicked,
+                app.focus_target == Some(FocusTarget::FixesOpenPage),
+            ),
+            FixButton::PickFile => home::secondary_button(
+                button_kind.label(),
+                Message::FixPickFileClicked,
+                app.focus_target == Some(FocusTarget::FixesPickFile),
+            ),
+            FixButton::Cancel => home::secondary_button(
+                button_kind.label(),
+                Message::FixCancelClicked,
+                app.focus_target == Some(FocusTarget::FixesCancel),
+            ),
+            FixButton::StartGame => primary_button(
+                button_kind.label(),
+                Message::FixStartGameClicked,
+                app.focus_target == Some(FocusTarget::FixesStartGame),
+            ),
+            FixButton::Back | FixButton::BackToGames => {
+                if button_kind.primary() {
+                    primary_button(
+                        button_kind.label(),
+                        Message::FixBackToGames,
+                        app.focus_target == Some(FocusTarget::FixesBackToGames),
+                    )
+                } else {
+                    home::secondary_button(
+                        button_kind.label(),
+                        Message::FixBackToGames,
+                        app.focus_target == Some(FocusTarget::FixesBackToGames),
+                    )
+                }
+            }
+        };
+        widgets.push(widget);
+    }
+    widgets
+}
+
+/// `--simple-on-accent` (`#1b1608`): text on the accent fill.
+fn on_accent() -> Color {
+    Color::from_rgb8(0x1b, 0x16, 0x08)
+}
+
+/// A `.simple-primary` button (accent fill).
+fn primary_button(label: &str, message: Message, focused: bool) -> Element<'static, Message> {
+    let p = theme::palette();
+    button(text(label.to_string()).size(14))
+        .on_press(message)
+        .padding(Padding {
+            top: 6.0,
+            right: 20.0,
+            bottom: 6.0,
+            left: 20.0,
+        })
+        .height(44.0)
+        .style(
+            move |_theme: &iced::Theme, status: button::Status| button::Style {
+                background: Some(iced::Background::Color(if home::is_hovered(status) {
+                    Color::from_rgb8(0xe8, 0xc2, 0x72)
+                } else {
+                    p.accent
+                })),
+                border: home::focus_ring(
+                    focused,
+                    iced::Border {
+                        color: p.accent,
+                        width: 1.0,
+                        radius: 10.0.into(),
+                    },
+                ),
+                shadow: iced::Shadow::default(),
+                text_color: on_accent(),
+                ..button::Style::default()
+            },
+        )
+        .into()
+}
+
+/// The disabled "Steam is open" primary button: no press target.
+fn disabled_primary(label: &str) -> Element<'static, Message> {
+    let p = theme::palette();
+    button(text(label.to_string()).size(14))
+        .padding(Padding {
+            top: 6.0,
+            right: 20.0,
+            bottom: 6.0,
+            left: 20.0,
+        })
+        .height(44.0)
+        .style(
+            move |_theme: &iced::Theme, _status: button::Status| button::Style {
+                background: Some(iced::Background::Color(p.accent_soft)),
+                border: iced::Border {
+                    color: p.border,
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                shadow: iced::Shadow::default(),
+                text_color: p.muted,
+                ..button::Style::default()
+            },
+        )
+        .into()
+}
+
+/// `stepsMarkup` + the card chrome: Full download / Manifests /
+/// Apply fix rows, `active` past the last step marks all done.
+fn steps_card(active: u8) -> Element<'static, Message> {
+    let p = theme::palette();
+    let mut rows = column![].spacing(0);
+    for (number, label) in [(1u8, "Full download"), (2, "Manifests"), (3, "Apply fix")] {
+        if number > 1 {
+            rows = rows.push(home::separator());
+        }
+        rows = rows.push(step_row(number, label, active));
+    }
+    container(rows)
+        .width(Length::Fill)
+        .clip(true)
+        .style(move |_theme: &iced::Theme| container::Style {
+            background: Some(iced::Background::Color(p.surface)),
+            border: iced::Border {
+                color: p.border,
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn step_row(number: u8, label: &str, active: u8) -> Element<'static, Message> {
+    let p = theme::palette();
+    let is_active = active == number;
+    let is_done = active > number;
+    let state_text = if is_done {
+        "Done"
+    } else if is_active {
+        "In progress"
+    } else {
+        ""
+    };
+    let num_color = if is_active || is_done {
+        p.accent
+    } else {
+        p.muted
+    };
+    let circle = container(
+        text(number.to_string())
+            .size(12)
+            .font(home::semibold())
+            .color(num_color),
+    )
+    .width(22.0)
+    .height(22.0)
+    .center_x(Length::Fixed(22.0))
+    .center_y(Length::Fixed(22.0))
+    .style(move |_theme: &iced::Theme| container::Style {
+        background: is_done.then_some(iced::Background::Color(p.accent_soft)),
+        border: iced::Border {
+            color: if is_active || is_done {
+                p.accent
+            } else {
+                p.border
+            },
+            width: 1.0,
+            radius: 11.0.into(),
+        },
+        ..container::Style::default()
+    });
+    container(
+        row![
+            circle,
+            text(label.to_string())
+                .size(14)
+                .width(Length::Fill)
+                .color(if is_active { p.fg } else { p.muted }),
+            text(state_text.to_string()).size(12).color(p.muted),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding(Padding {
+        top: 13.0,
+        right: 14.0,
+        bottom: 13.0,
+        left: 14.0,
+    })
+    .style(move |_theme: &iced::Theme| container::Style {
+        background: is_active.then_some(iced::Background::Color(p.accent_soft)),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+// ── Icons ───────────────────────────────────────────────────────────
+// Stroke colours are baked in (the iced svg widget has no per-instance
+// tint in this build), like the library chip icons.
+
+const CHECK_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#5fd08a' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'><path d='M4.5 12.5L9.5 17.5L19.5 7.5'/></svg>";
+const X_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='3' stroke-linecap='round'><path d='M6 6l12 12M18 6L6 18'/></svg>";
+
+fn check_icon(size: f32) -> svg::Svg<'static> {
+    static HANDLE: OnceLock<svg::Handle> = OnceLock::new();
+    home::icon(CHECK_SVG, &HANDLE, size)
+}
+
+fn x_icon(size: f32) -> svg::Svg<'static> {
+    static HANDLE: OnceLock<svg::Handle> = OnceLock::new();
+    home::icon(X_SVG, &HANDLE, size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{App, FocusTarget, Message, Panel};
+    use neomidra_core::fixes::FixGameRow;
+    use neomidra_core::library::Reason;
+    use neomidra_core::settings::Settings;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, Once};
+
+    static MOCK_KEYRING: Once = Once::new();
+
+    fn force_mock_keyring() {
+        MOCK_KEYRING.call_once(|| {
+            keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+        });
+    }
+
+    fn test_settings(dir: &Path) -> Settings {
+        force_mock_keyring();
+        Settings::load(dir)
+    }
+
+    fn make_app() -> App {
+        let data_dir = tempfile::tempdir().unwrap();
+        let settings = test_settings(data_dir.path());
+        std::mem::forget(data_dir);
+        let steam_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(steam_dir.path().join("steamapps")).unwrap();
+        let root = steam_dir.path().to_path_buf();
+        std::mem::forget(steam_dir);
+        App::with_settings_for_test(settings, Some(root))
+    }
+
+    /// An app whose URL opener records instead of launching a browser.
+    fn recorder_app() -> (App, Arc<Mutex<Vec<String>>>) {
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let recorded = opened.clone();
+        let mut app = make_app();
+        app.url_opener = Arc::new(move |url: &str| recorded.lock().unwrap().push(url.to_string()));
+        (app, opened)
+    }
+
+    fn row(app_id: &str, name: &str, ready: bool, reason: Reason, has_fix: bool) -> FixGameRow {
+        FixGameRow {
+            app_id: app_id.to_string(),
+            name: name.to_string(),
+            ready,
+            reason,
+            has_fix,
+        }
+    }
+
+    fn loaded_app(rows: Vec<FixGameRow>) -> App {
+        let mut app = make_app();
+        let _task = app.update(Message::FixesOpened);
+        let _task = app.update(Message::FixesListLoaded(rows));
+        app
+    }
+
+    fn button_labels(stage: &FixStage) -> Vec<&'static str> {
+        flow_buttons(stage).iter().map(|b| b.label()).collect()
+    }
+
+    #[test]
+    fn stage_step_mapping() {
+        assert_eq!(stage_step(&FixStage::Manifests, false), 2);
+        assert_eq!(
+            stage_step(
+                &FixStage::Downloading {
+                    bytes_done: 0,
+                    bytes_total: 1
+                },
+                false
+            ),
+            3
+        );
+        assert_eq!(stage_step(&FixStage::Extracting, false), 4);
+        assert_eq!(
+            stage_step(
+                &FixStage::DownloadRequired {
+                    reason: Reason::NotDownloaded
+                },
+                true
+            ),
+            2
+        );
+        // The rest of the `stageStep()` table (`fixes.js`).
+        assert_eq!(stage_step(&FixStage::Start, false), 1);
+        assert_eq!(
+            stage_step(
+                &FixStage::DownloadRequired {
+                    reason: Reason::Busy
+                },
+                false
+            ),
+            1
+        );
+        assert_eq!(
+            stage_step(&FixStage::WaitingDownload { pct: 10.0 }, false),
+            1
+        );
+        assert_eq!(
+            stage_step(&FixStage::WaitingDownload { pct: 10.0 }, true),
+            2
+        );
+        assert_eq!(
+            stage_step(
+                &FixStage::ManualDownload {
+                    url: "https://example.invalid/f.zip".to_string(),
+                    name: "x".to_string()
+                },
+                false
+            ),
+            3
+        );
+        assert_eq!(stage_step(&FixStage::WaitingFile, false), 3);
+        assert_eq!(stage_step(&FixStage::Done, false), 4);
+        assert_eq!(
+            stage_step(
+                &FixStage::Error {
+                    message: "boom".to_string()
+                },
+                false
+            ),
+            1
+        );
+        assert_eq!(stage_step(&FixStage::Cancelled, false), 1);
+    }
+
+    #[test]
+    fn speed_smoothing_and_format() {
+        // `_dlSpeed = _dlSpeed ? (_dlSpeed * 0.7 + instant * 0.3) : instant`.
+        assert!((smooth_speed(0.0, 10.0) - 10.0).abs() < f64::EPSILON);
+        assert!((smooth_speed(10.0, 20.0) - 13.0).abs() < 1e-9);
+        assert!((smooth_speed(10.0, 0.0) - 7.0).abs() < 1e-9);
+
+        // `_fmtMB`: one decimal place, mebibytes.
+        assert_eq!(format_mb(0.0), "0.0");
+        assert_eq!(format_mb(1_048_576.0), "1.0");
+        assert_eq!(format_mb(1_572_864.0), "1.5");
+
+        // `_downloadingText` assembly (base text plus MB/MB/s suffixes).
+        let mut state = FixesState {
+            stage: Some(FixStage::Downloading {
+                bytes_done: 1_048_576,
+                bytes_total: 2_097_152,
+            }),
+            dl_bytes: 1_048_576,
+            dl_total: 2_097_152,
+            ..Default::default()
+        };
+        assert_eq!(
+            stage_message(&state),
+            "Downloading the fix — 1.0 MB / 2.0 MB"
+        );
+        state.dl_speed = 1_572_864.0;
+        assert_eq!(
+            stage_message(&state),
+            "Downloading the fix — 1.0 MB / 2.0 MB - 1.5 MB/s"
+        );
+    }
+
+    #[test]
+    fn fix_buttons_per_stage() {
+        assert_eq!(
+            button_labels(&FixStage::DownloadRequired {
+                reason: Reason::NotDownloaded
+            }),
+            vec!["Download in Steam", "Cancel"]
+        );
+        assert_eq!(
+            button_labels(&FixStage::WaitingDownload { pct: 0.0 }),
+            vec!["Download in Steam", "Cancel"]
+        );
+        assert_eq!(
+            button_labels(&FixStage::ManualDownload {
+                url: "https://example.invalid/f.zip".to_string(),
+                name: "x".to_string()
+            }),
+            vec!["Open download page", "I have the file", "Cancel"]
+        );
+        assert_eq!(
+            button_labels(&FixStage::WaitingFile),
+            vec!["Open download page", "I have the file", "Cancel"]
+        );
+        assert_eq!(button_labels(&FixStage::Done), vec!["Start game", "Back"]);
+        assert_eq!(
+            button_labels(&FixStage::Error {
+                message: "boom".to_string()
+            }),
+            vec!["Back to games"]
+        );
+        assert_eq!(button_labels(&FixStage::Cancelled), vec!["Back to games"]);
+        // Every other stage falls through to the lone Cancel button.
+        assert_eq!(button_labels(&FixStage::Start), vec!["Cancel"]);
+        assert_eq!(button_labels(&FixStage::Manifests), vec!["Cancel"]);
+        assert_eq!(
+            button_labels(&FixStage::Downloading {
+                bytes_done: 0,
+                bytes_total: 0
+            }),
+            vec!["Cancel"]
+        );
+        assert_eq!(button_labels(&FixStage::Extracting), vec!["Cancel"]);
+    }
+
+    #[test]
+    fn status_lines_match_js() {
+        // `statusLine` in `fixes.js`: not ready -> reason label; ready
+        // with no fix -> "No fix yet"; ready with a fix -> "Available".
+        // (The middle case is unreachable through the Python/core
+        // bridge, which filters to indexed games — kept for parity.)
+        assert_eq!(
+            status_line(&row("400", "Portal", true, Reason::Ready, true)),
+            "Available"
+        );
+        assert_eq!(
+            status_line(&row("400", "Portal", true, Reason::Ready, false)),
+            "No fix yet"
+        );
+        assert_eq!(
+            status_line(&row("401", "Half-Life", false, Reason::NotDownloaded, true)),
+            "Not downloaded"
+        );
+        assert_eq!(
+            status_line(&row("402", "Busy Game", false, Reason::Busy, true)),
+            "Steam busy"
+        );
+        assert_eq!(
+            status_line(&row("403", "Updating", false, Reason::UpdateRequired, true)),
+            "Update needed"
+        );
+    }
+
+    #[test]
+    fn list_open_and_click_starts_flow() {
+        let mut app = make_app();
+        app.fixes.games = Some(vec![row("999", "Stale", true, Reason::Ready, true)]);
+
+        // Opening drops the cached rows back to loading (`open()`).
+        let _task = app.update(Message::FixesOpened);
+        assert_eq!(app.panel, Panel::Fixes);
+        assert!(app.fixes.games.is_none(), "loading until the scan lands");
+        assert!(app.fixes.active.is_none());
+        drop(app.view());
+
+        let ready = row("400", "Portal", true, Reason::Ready, true);
+        let busy = row("401", "Half-Life", false, Reason::Busy, true);
+        let _task = app.update(Message::FixesListLoaded(vec![ready, busy]));
+        assert_eq!(app.fixes.games.as_ref().unwrap().len(), 2);
+        drop(app.view());
+
+        // Clicking a row starts its flow at the `start` stage with a
+        // fresh cancellation token (the spawn stream is lazy, so the
+        // returned task dropped here never runs the core flow).
+        let _task = app.update(Message::FixGameClicked("400".to_string()));
+        let active = app.fixes.active.as_ref().expect("active game");
+        assert_eq!(active.app_id, "400");
+        assert_eq!(active.name, "Portal");
+        assert_eq!(app.fixes.stage, Some(FixStage::Start));
+        assert_eq!(app.fixes.progress, 0.0);
+        let token = app.fixes.cancel.clone().expect("cancel token");
+        assert!(!token.is_cancelled());
+        drop(app.view());
+
+        // A click for a game not in the list is ignored (after Back).
+        let _task = app.update(Message::FixBackToGames);
+        assert!(app.fixes.active.is_none());
+        let _task = app.update(Message::FixGameClicked("999".to_string()));
+        assert!(app.fixes.active.is_none());
+    }
+
+    #[test]
+    fn stage_updates_progress_speed_and_terminal() {
+        let mut app = loaded_app(vec![row("400", "Portal", true, Reason::Ready, true)]);
+        let _task = app.update(Message::FixGameClicked("400".to_string()));
+
+        // First download chunk: counters reset, progress from bytes.
+        let _task = app.update(Message::FixStageReceived(FixStage::Downloading {
+            bytes_done: 1_048_576,
+            bytes_total: 2_097_152,
+        }));
+        assert_eq!(app.fixes.progress, 50.0);
+        assert_eq!(app.fixes.dl_bytes, 1_048_576);
+        assert_eq!(app.fixes.dl_total, 2_097_152);
+        assert_eq!(
+            app.fixes.dl_speed, 0.0,
+            "no speed sample on the first chunk"
+        );
+        assert_eq!(
+            stage_message(&app.fixes),
+            "Downloading the fix — 1.0 MB / 2.0 MB"
+        );
+
+        // Same byte count again: the instant sample is zero, so the
+        // smoothed speed decays to 70% of the preset value.
+        app.fixes.dl_speed = 10_485_760.0;
+        app.fixes.dl_last_bytes = 1_048_576;
+        app.fixes.dl_last_at = Some(Instant::now());
+        let _task = app.update(Message::FixStageReceived(FixStage::Downloading {
+            bytes_done: 1_048_576,
+            bytes_total: 2_097_152,
+        }));
+        assert!((app.fixes.dl_speed - 7_340_032.0).abs() < 1.0);
+        assert_eq!(
+            stage_message(&app.fixes),
+            "Downloading the fix — 1.0 MB / 2.0 MB - 7.0 MB/s"
+        );
+
+        // Waiting polls carry their own percentage (bar source).
+        let _task = app.update(Message::FixStageReceived(FixStage::WaitingDownload {
+            pct: 25.0,
+        }));
+        assert_eq!(app.fixes.progress, 25.0);
+
+        // The manifests stage arms the step-2 flag for the re-download
+        // wait that follows it in the simplified core engine.
+        let _task = app.update(Message::FixStageReceived(FixStage::Manifests));
+        assert!(app.fixes.manual_reason_manifests);
+        assert_eq!(
+            stage_step(
+                &FixStage::WaitingDownload { pct: 0.0 },
+                app.fixes.manual_reason_manifests
+            ),
+            2
+        );
+
+        // Terminal stages drop the cached list (`_games = null` in the
+        // JS) so returning to the list reloads it.
+        let _task = app.update(Message::FixStageReceived(FixStage::Done));
+        assert!(app.fixes.games.is_none());
+        assert_eq!(stage_message(&app.fixes), "Fix applied");
+        drop(app.view());
+
+        // Back from a finished flow does not cancel its token (the JS
+        // `fixes-back` handler never calls `fixes_cancel`).
+        let token = app.fixes.cancel.clone().expect("cancel token");
+        let _task = app.update(Message::FixBackToGames);
+        assert!(!token.is_cancelled());
+        assert!(app.fixes.active.is_none());
+        assert_eq!(app.panel, Panel::Fixes, "back returns to the list, not out");
+        assert!(app.fixes.games.is_none(), "list reloads on return");
+    }
+
+    #[test]
+    fn back_cancels_unfinished_flow_and_drops_stale_stages() {
+        let mut app = loaded_app(vec![row("400", "Portal", true, Reason::Ready, true)]);
+        let _task = app.update(Message::FixGameClicked("400".to_string()));
+        let token = app.fixes.cancel.clone().expect("cancel token");
+
+        // Head Back mid-flow cancels (`bindBack`'s `fixes_cancel`).
+        let _task = app.update(Message::FixBackToGames);
+        assert!(token.is_cancelled(), "unfinished flow is cancelled on Back");
+        assert!(app.fixes.active.is_none());
+        assert!(app.fixes.stage.is_none());
+
+        // A late stage from the orphaned stream is dropped.
+        let _task = app.update(Message::FixStageReceived(FixStage::Done));
+        assert!(app.fixes.stage.is_none());
+        assert!(app.fixes.active.is_none());
+
+        // Closing the panel outright also cancels a running flow.
+        let _task = app.update(Message::FixesListLoaded(vec![row(
+            "400",
+            "Portal",
+            true,
+            Reason::Ready,
+            true,
+        )]));
+        let _task = app.update(Message::FixGameClicked("400".to_string()));
+        let token = app.fixes.cancel.clone().expect("cancel token");
+        let _task = app.update(Message::ClosePanel);
+        assert_eq!(app.panel, Panel::None);
+        assert!(token.is_cancelled(), "panel close cancels the flow token");
+
+        // Back on the plain list closes the panel (`bindBack` else arm).
+        let mut app = loaded_app(vec![row("400", "Portal", true, Reason::Ready, true)]);
+        let _task = app.update(Message::FixBackToGames);
+        assert_eq!(app.panel, Panel::None);
+    }
+
+    #[test]
+    fn flow_button_clicks_are_wired() {
+        let (mut app, opened) = recorder_app();
+        let _task = app.update(Message::FixesOpened);
+        let _task = app.update(Message::FixesListLoaded(vec![row(
+            "400",
+            "Portal",
+            true,
+            Reason::Ready,
+            true,
+        )]));
+        let _task = app.update(Message::FixGameClicked("400".to_string()));
+
+        // Download in Steam opens the install URI once, then the
+        // button disables itself as "Steam is open".
+        let _task = app.update(Message::FixStageReceived(FixStage::DownloadRequired {
+            reason: Reason::NotDownloaded,
+        }));
+        let _task = app.update(Message::FixOpenSteamClicked);
+        assert_eq!(opened.lock().unwrap().as_slice(), ["steam://install/400"]);
+        assert!(app.fixes.steam_opened);
+        let _task = app.update(Message::FixOpenSteamClicked);
+        assert_eq!(opened.lock().unwrap().len(), 1, "disabled button is inert");
+        drop(app.view());
+
+        // The manual stage stores the page target and re-enables the
+        // fresh button row; Open download page uses it.
+        let _task = app.update(Message::FixStageReceived(FixStage::ManualDownload {
+            url: "https://example.invalid/fix.zip".to_string(),
+            name: "Portal Fix".to_string(),
+        }));
+        assert!(
+            !app.fixes.steam_opened,
+            "stage change re-renders the buttons"
+        );
+        let manual = app.fixes.manual.as_ref().expect("manual target");
+        assert_eq!(manual.url, "https://example.invalid/fix.zip");
+        assert_eq!(manual.name, "Portal Fix");
+        let _task = app.update(Message::FixOpenPageClicked);
+        assert_eq!(
+            opened.lock().unwrap().last().unwrap(),
+            "https://example.invalid/fix.zip"
+        );
+        drop(app.view());
+
+        // Picking a file spawns the dialog (task dropped unexecuted);
+        // the supplied path is forwarded into the core supply channel.
+        let _task = app.update(Message::FixPickFileClicked);
+        assert!(app.fixes.picker_open);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<PathBuf>(4);
+        app.fixes.supply = Some(tx);
+        let supplied = PathBuf::from("C:\\Downloads\\fix.zip");
+        let _task = app.update(Message::FixFileSupplied(supplied.clone()));
+        assert!(!app.fixes.picker_open);
+        assert_eq!(rx.try_recv().unwrap(), supplied);
+
+        // Cancel fires the token and stays on the flow screen.
+        let token = app.fixes.cancel.clone().expect("cancel token");
+        let _task = app.update(Message::FixCancelClicked);
+        assert!(token.is_cancelled());
+        assert!(app.fixes.active.is_some());
+
+        // Start game on the done screen opens the rungame URI.
+        let (mut app, opened) = recorder_app();
+        let _task = app.update(Message::FixesOpened);
+        let _task = app.update(Message::FixesListLoaded(vec![row(
+            "400",
+            "Portal",
+            true,
+            Reason::Ready,
+            true,
+        )]));
+        let _task = app.update(Message::FixGameClicked("400".to_string()));
+        let _task = app.update(Message::FixStageReceived(FixStage::Done));
+        let _task = app.update(Message::FixStartGameClicked);
+        assert_eq!(opened.lock().unwrap().as_slice(), ["steam://rungameid/400"]);
+    }
+
+    #[test]
+    fn focus_targets_match_dom_order() {
+        // List: head Back, then one stop per row; the empty state has
+        // the Discord button; loading only the head Back.
+        let mut app = loaded_app(vec![
+            row("400", "Portal", true, Reason::Ready, true),
+            row("401", "Half-Life", false, Reason::Busy, true),
+        ]);
+        assert_eq!(
+            focus_targets(&app),
+            vec![
+                FocusTarget::PanelClose,
+                FocusTarget::FixesRow("400".to_string()),
+                FocusTarget::FixesRow("401".to_string()),
+            ]
+        );
+
+        let empty = loaded_app(Vec::new());
+        assert_eq!(
+            focus_targets(&empty),
+            vec![FocusTarget::PanelClose, FocusTarget::FixesDiscord]
+        );
+        drop(empty.view());
+
+        let mut loading = make_app();
+        let _task = loading.update(Message::FixesOpened);
+        assert_eq!(focus_targets(&loading), vec![FocusTarget::PanelClose]);
+        drop(loading.view());
+
+        // Flow: head Back, then the stage's buttons in render order.
+        let _task = app.update(Message::FixGameClicked("400".to_string()));
+        let _task = app.update(Message::FixStageReceived(FixStage::DownloadRequired {
+            reason: Reason::NotDownloaded,
+        }));
+        assert_eq!(
+            focus_targets(&app),
+            vec![
+                FocusTarget::PanelClose,
+                FocusTarget::FixesOpenSteam,
+                FocusTarget::FixesCancel,
+            ]
+        );
+        // Once Steam is open its button is disabled and leaves the order.
+        let _task = app.update(Message::FixOpenSteamClicked);
+        assert_eq!(
+            focus_targets(&app),
+            vec![FocusTarget::PanelClose, FocusTarget::FixesCancel]
+        );
+
+        let _task = app.update(Message::FixStageReceived(FixStage::ManualDownload {
+            url: "https://example.invalid/fix.zip".to_string(),
+            name: "Portal Fix".to_string(),
+        }));
+        assert_eq!(
+            focus_targets(&app),
+            vec![
+                FocusTarget::PanelClose,
+                FocusTarget::FixesOpenPage,
+                FocusTarget::FixesPickFile,
+                FocusTarget::FixesCancel,
+            ]
+        );
+
+        let _task = app.update(Message::FixStageReceived(FixStage::Done));
+        assert_eq!(
+            focus_targets(&app),
+            vec![
+                FocusTarget::PanelClose,
+                FocusTarget::FixesStartGame,
+                FocusTarget::FixesBackToGames,
+            ]
+        );
+
+        let _task = app.update(Message::FixStageReceived(FixStage::Error {
+            message: "boom".to_string(),
+        }));
+        assert_eq!(
+            focus_targets(&app),
+            vec![FocusTarget::PanelClose, FocusTarget::FixesBackToGames]
+        );
+    }
+}
