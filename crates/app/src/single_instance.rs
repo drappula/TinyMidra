@@ -250,9 +250,7 @@ fn await_overlapped(
         // SAFETY: `overlapped` is owned by the caller frame and the
         // operation was started on `handle` with this same struct;
         // `transferred` outlives the call.
-        match unsafe {
-            GetOverlappedResult(handle, overlapped, &mut transferred, false)
-        } {
+        match unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, false) } {
             Ok(()) => return AwaitOutcome::Done(transferred),
             Err(_) => {
                 // SAFETY: read immediately after the failing call.
@@ -289,7 +287,9 @@ fn await_overlapped(
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn pipe_server_loop(pipe_name: &str, tx: mpsc::Sender<()>, stop: Arc<AtomicBool>) {
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError,
+    };
     use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, ReadFile};
     use windows::Win32::System::IO::OVERLAPPED;
     use windows::Win32::System::Pipes::{
@@ -299,10 +299,7 @@ fn pipe_server_loop(pipe_name: &str, tx: mpsc::Sender<()>, stop: Arc<AtomicBool>
     use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
     use windows::core::PCWSTR;
 
-    let name_wide: Vec<u16> = pipe_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let name_wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `name_wide` outlives the creation call. Open mode is
     // PIPE_ACCESS_DUPLEX (0x3) | FILE_FLAG_OVERLAPPED (0x4000_0000);
     // pipe mode 0 is PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT.
@@ -382,7 +379,8 @@ fn pipe_server_loop(pipe_name: &str, tx: mpsc::Sender<()>, stop: Arc<AtomicBool>
         // SAFETY: the pipe is connected; `buffer` outlives the read
         // and is only inspected after completion via
         // `await_overlapped`.
-        let read_started = unsafe { ReadFile(pipe, Some(&mut buffer), None, Some(&mut overlapped)) };
+        let read_started =
+            unsafe { ReadFile(pipe, Some(&mut buffer), None, Some(&mut overlapped)) };
         let readable = match &read_started {
             Ok(()) => true,
             Err(_) => {
@@ -440,10 +438,7 @@ fn signal_pipe_with_attempts(pipe_name: &str, attempts: u32) -> bool {
     };
     use windows::core::PCWSTR;
 
-    let name_wide: Vec<u16> = pipe_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let name_wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
     for attempt in 0..attempts {
         // SAFETY: `name_wide` outlives the call; no sharing mode and
         // no overlapped flag — a plain blocking open/write/close on
@@ -547,8 +542,8 @@ mod tests {
         let (tx, rx) = mpsc::channel::<()>();
         let stop = Arc::new(AtomicBool::new(false));
         let name = unique_pipe_name("test-roundtrip");
-        let thread = start_pipe_server(&name, tx, Arc::clone(&stop))
-            .expect("pipe server thread spawns");
+        let thread =
+            start_pipe_server(&name, tx, Arc::clone(&stop)).expect("pipe server thread spawns");
         std::thread::sleep(Duration::from_millis(150));
 
         assert!(

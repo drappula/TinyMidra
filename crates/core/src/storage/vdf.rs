@@ -519,7 +519,10 @@ mod tests {
         // get returns the LAST match (Python dict semantics); the
         // tree and render output still preserve both duplicates.
         assert_eq!(v.get("a").unwrap().get("K").unwrap().as_str(), Some("2"));
-        assert_eq!(render(&v), "\"a\"\n{\n\t\"k\"\t\t\"1\"\n\t\"k\"\t\t\"2\"\n}\n");
+        assert_eq!(
+            render(&v),
+            "\"a\"\n{\n\t\"k\"\t\t\"1\"\n\t\"k\"\t\t\"2\"\n}\n"
+        );
     }
 
     #[test]

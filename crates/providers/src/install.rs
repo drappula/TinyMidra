@@ -237,9 +237,7 @@ pub fn install_lua_to_steam(
             // preserver's own failure handling: a failed stage
             // must not fail an otherwise complete install).
             let staged = staging_dir.join(canonical_manifest_name(&manifest.name));
-            if let Err(err) =
-                neomidra_core::fs_atomic::write_atomic(&staged, &manifest.bytes)
-            {
+            if let Err(err) = neomidra_core::fs_atomic::write_atomic(&staged, &manifest.bytes) {
                 tracing::warn!(
                     "install: could not stage manifest {} for the preserver: {err}",
                     staged.display()
@@ -494,7 +492,14 @@ mod tests {
         let bundle = bundle(valid_manifest_bytes());
         let steps = Mutex::new(Vec::new());
         let progress = progress_recorder(&steps);
-        install_lua_to_steam(&root, &dir.path().join("staging"), "400", &bundle, &progress).unwrap();
+        install_lua_to_steam(
+            &root,
+            &dir.path().join("staging"),
+            "400",
+            &bundle,
+            &progress,
+        )
+        .unwrap();
 
         // Lua landed byte-for-byte in the stplug-in dir.
         assert_eq!(
@@ -549,7 +554,14 @@ mod tests {
         let bundle = bundle(valid_manifest_bytes());
         let steps = Mutex::new(Vec::new());
         let progress = progress_recorder(&steps);
-        install_lua_to_steam(&root, &dir.path().join("staging"), "400", &bundle, &progress).unwrap();
+        install_lua_to_steam(
+            &root,
+            &dir.path().join("staging"),
+            "400",
+            &bundle,
+            &progress,
+        )
+        .unwrap();
 
         assert_eq!(
             fs::read(root.join("config/stplug-in/400.lua")).unwrap(),
@@ -575,8 +587,14 @@ mod tests {
         let bundle = bundle(b"<html>404</html>".to_vec());
         let steps = Mutex::new(Vec::new());
         let progress = progress_recorder(&steps);
-        let err = install_lua_to_steam(&root, &dir.path().join("staging"), "400", &bundle, &progress)
-            .expect_err("HTML manifest bytes must abort the install");
+        let err = install_lua_to_steam(
+            &root,
+            &dir.path().join("staging"),
+            "400",
+            &bundle,
+            &progress,
+        )
+        .expect_err("HTML manifest bytes must abort the install");
         assert!(
             matches!(err, InstallError::InvalidManifest { .. }),
             "expected InvalidManifest, got {err:?}"
@@ -607,7 +625,14 @@ mod tests {
         let bundle = bundle(valid_manifest_bytes());
         let steps = Mutex::new(Vec::new());
         let progress = progress_recorder(&steps);
-        install_lua_to_steam(&root, &dir.path().join("staging"), "400", &bundle, &progress).unwrap();
+        install_lua_to_steam(
+            &root,
+            &dir.path().join("staging"),
+            "400",
+            &bundle,
+            &progress,
+        )
+        .unwrap();
 
         assert_eq!(
             depot_key_at(&root, "401").as_deref(),

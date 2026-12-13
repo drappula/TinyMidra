@@ -1025,9 +1025,7 @@ impl App {
         // into a channel this tick drains (always subscribed — a
         // tray-hidden primary must still wake; the drain is a no-op
         // when nothing signaled).
-        subscriptions.push(
-            iced::time::every(TRAY_POLL_INTERVAL).map(|_| Message::ActivationPoll),
-        );
+        subscriptions.push(iced::time::every(TRAY_POLL_INTERVAL).map(|_| Message::ActivationPoll));
         // Provider dataset refresh tick (10 min; due-checked inside
         // `maybe_refresh`, like the bridge's cache timer).
         subscriptions.push(

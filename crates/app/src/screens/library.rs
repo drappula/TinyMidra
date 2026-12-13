@@ -255,11 +255,7 @@ fn load_task(app: &App) -> Task<Message> {
 /// generation (panel closed/reopened since the scan spawned) drops
 /// the rows instead of landing on a freshly opened panel whose own
 /// reload is already in flight.
-pub(crate) fn loaded(
-    app: &mut App,
-    generation: u64,
-    games: Vec<LibraryGame>,
-) -> Task<Message> {
+pub(crate) fn loaded(app: &mut App, generation: u64, games: Vec<LibraryGame>) -> Task<Message> {
     let current = app.library_generation.load(Ordering::SeqCst);
     if generation != current {
         tracing::debug!(

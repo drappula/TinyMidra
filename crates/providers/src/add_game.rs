@@ -195,10 +195,12 @@ pub(crate) async fn add_game_at(
     // overwrites the on-disk Lua (the bridges' ordering).
     let was_registered = steam_game_has_pins(ctx.steam_path, app_id);
 
-    install_lua_to_steam(ctx.steam_path, ctx.staging_dir, app_id, &bundle, progress).map_err(|err| {
-        tracing::debug!("add_game: install failed for app {app_id}: {err}");
-        ProviderError::Transport(err.to_string())
-    })?;
+    install_lua_to_steam(ctx.steam_path, ctx.staging_dir, app_id, &bundle, progress).map_err(
+        |err| {
+            tracing::debug!("add_game: install failed for app {app_id}: {err}");
+            ProviderError::Transport(err.to_string())
+        },
+    )?;
 
     // Fold Python's auto_enable_new_games_enabled() gate (Windows
     // only — always true in this Windows-only port — and absent
@@ -751,7 +753,8 @@ mod tests {
 
             let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
             let ctx = AddGameCtx {
-                steam_path: &root, staging_dir: &dir.path().join("manifests"),
+                steam_path: &root,
+                staging_dir: &dir.path().join("manifests"),
                 settings: &settings,
             };
             let steps = Mutex::new(Vec::new());
@@ -1014,7 +1017,8 @@ mod tests {
 
             let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
             let ctx = AddGameCtx {
-                steam_path: &root, staging_dir: &dir.path().join("manifests"),
+                steam_path: &root,
+                staging_dir: &dir.path().join("manifests"),
                 settings: &settings,
             };
             let steps = Mutex::new(Vec::new());
@@ -1187,7 +1191,8 @@ mod tests {
 
             let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
             let ctx = AddGameCtx {
-                steam_path: &root, staging_dir: &dir.path().join("manifests"),
+                steam_path: &root,
+                staging_dir: &dir.path().join("manifests"),
                 settings: &settings,
             };
             let steps = Mutex::new(Vec::new());
@@ -1388,12 +1393,8 @@ mod tests {
             "staged canonical copy exists byte-equal"
         );
 
-        let handle = neomidra_core::preserver::start(
-            vec![root.clone()],
-            staging.clone(),
-            true,
-        )
-        .expect("preserver starts for the restore check");
+        let handle = neomidra_core::preserver::start(vec![root.clone()], staging.clone(), true)
+            .expect("preserver starts for the restore check");
         // Give the OS watch a moment to arm before deleting.
         std::thread::sleep(std::time::Duration::from_millis(300));
         let depotcache_path = root.join("depotcache/441_123456789.manifest");
