@@ -27,8 +27,8 @@ use crate::startup::{self, PendingClose, UpdateNotice};
 use crate::theme;
 use crate::tray::{Tray, TrayCommand};
 use iced::widget::image::Handle;
-use iced::widget::{button, column, container, text};
-use iced::{Element, Length, Subscription, Task, window};
+use iced::widget::{Space, button, column, container, mouse_area, row, stack, text};
+use iced::{Alignment, Color, Element, Length, Padding, Subscription, Task, window};
 use neomidra_core::fixes::{FixGameRow, FixStage};
 use neomidra_core::library::InstalledInfo;
 use neomidra_core::lumacore::LcStatus;
@@ -84,10 +84,13 @@ pub enum Screen {
 }
 
 /// A transient in-app notice (toast). Later tasks push these from task
-/// outcomes; the scaffold renders and dismisses them.
+/// outcomes; the scaffold renders and dismisses them. Toasts expire
+/// after 4s like the JS `showToast` (`components.js`), drained by
+/// the always-on activation poll.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Toast {
     pub text: String,
+    pub shown_at: Instant,
 }
 
 /// Payload wrapper for [`Message::DatasetsRefreshed`]: `Metadata`
@@ -187,8 +190,22 @@ pub enum Message {
     /// Sink for focus-operation tasks (they run as side effects and
     /// normally never yield a value).
     FocusOperationDone,
+    /// A frame tick while an animation runs (spinner rotation,
+    /// fade/slide transitions): exists only to drive redraws; the
+    /// handler is a no-op and views read the clock directly.
+    FrameTick,
+    /// A wheel event captured over a scrollable (by its
+    /// `mouse_area` wrapper): accumulate the smooth-scroll target
+    /// by this pixel delta (already sign-converted).
+    SmoothWheel(String, f32),
+    /// A scrollable's viewport changed natively (scrollbar drag,
+    /// our own animated `scroll_to`): (id, translation.y, max y).
+    ScrollViewChanged(String, f32, f32),
     /// The search input gained/lost real widget focus.
     SearchInputFocusChanged(bool),
+    /// The pointer entered/left a search result row (`Some` =
+    /// entered that app id's row): drives the full-row hover wash.
+    ResultHoverChanged(Option<String>),
     // Task 23 additions (provider-flow cascade):
     /// A search result was handed off to the provider flow
     /// (`beginProviderFlow` in `simple.js`).
@@ -374,6 +391,16 @@ pub enum Message {
     /// The close-time `window::position` fetch landed; the geometry
     /// save and the pending hide/quit run from here.
     WindowPositionFetched(Option<iced::Point>),
+}
+
+/// One scrollable's smooth-scroll animation: `current` is the
+/// offset last applied (or natively reported), `target` the
+/// wheel-accumulated destination, `max` the content overflow.
+#[derive(Clone, Debug, Default)]
+pub struct SmoothScroll {
+    pub current: f32,
+    pub target: f32,
+    pub max: f32,
 }
 
 /// A keyboard-focusable element for the custom focus-visible ring.
@@ -566,6 +593,21 @@ pub struct App {
     /// title clamp and dropdown cap. `None` until the first resize
     /// event, which falls back to desktop-width values.
     pub window_size: Option<iced::Size>,
+    /// When the current screen/panel transition started; the view
+    /// crossfades+slides from it over 300ms (the CSS enter
+    /// animations). Set by the `update` wrapper on any
+    /// screen/panel change.
+    pub screen_anim_at: Option<Instant>,
+    /// When the dropdown last opened (or its results landed);
+    /// drives the dropdown's 240ms fade/slide-in.
+    pub dropdown_anim_at: Option<Instant>,
+    /// The search result row under the pointer, if any.
+    pub hovered_result: Option<String>,
+    /// Per-scrollable smooth-scroll animation state, keyed by the
+    /// scrollable's widget id (see `SmoothWheel`): wheel input is
+    /// captured by a mouse-area wrapper and eased here instead of
+    /// jumping natively (`scroll-behavior: smooth`).
+    pub smooth_scrolls: HashMap<String, SmoothScroll>,
     /// The search input holds real widget focus right now.
     pub search_input_focused: bool,
     /// The keyboard-focus ring target (fix round 1); `None` until
@@ -687,6 +729,10 @@ impl App {
             covers: HashMap::new(),
             covers_pending: HashSet::new(),
             window_size: None,
+            screen_anim_at: None,
+            dropdown_anim_at: None,
+            hovered_result: None,
+            smooth_scrolls: HashMap::new(),
             search_input_focused: false,
             focus_target: None,
             provider: None,
@@ -724,6 +770,27 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let before = (
+            self.screen,
+            self.panel,
+            self.home.dropdown_open,
+            self.home.searching,
+        );
+        let task = self.update_inner(message);
+        // Animation triggers (the CSS enter animations key off
+        // these transitions): a screen/panel swap crossfades, the
+        // dropdown opening or its results landing fades/slides in.
+        let now = Instant::now();
+        if (self.screen, self.panel) != (before.0, before.1) {
+            self.screen_anim_at = Some(now);
+        }
+        if self.home.dropdown_open && (!before.2 || (before.3 && !self.home.searching)) {
+            self.dropdown_anim_at = Some(now);
+        }
+        task
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::WindowOpened(id) => startup::window_opened(self, id),
             Message::ChooseSteamFolderRequested => {
@@ -796,7 +863,10 @@ impl App {
                 Task::none()
             }
             Message::ToastShown(text) => {
-                self.toasts.push(Toast { text });
+                self.toasts.push(Toast {
+                    text,
+                    shown_at: Instant::now(),
+                });
                 Task::none()
             }
             Message::ToastDismissed(index) => {
@@ -839,8 +909,60 @@ impl App {
             Message::FocusPrevious => home::focus_step(self, false),
             Message::ActivateFocused => home::activate_focused(self),
             Message::FocusOperationDone => Task::none(),
+            Message::FrameTick => {
+                // Drive smooth-scroll animations one eased step
+                // per tick (the wheel target is accumulated by
+                // SmoothWheel; this closes 30% of the gap per
+                // frame, ~120ms to settle).
+                let mut tasks = Vec::new();
+                for (id, s) in &mut self.smooth_scrolls {
+                    let diff = s.target - s.current;
+                    if diff.abs() > 0.5 {
+                        s.current += diff * 0.3;
+                        if (s.target - s.current).abs() <= 0.5 {
+                            s.current = s.target;
+                        }
+                        let y = s.current;
+                        tasks.push(
+                            iced::advanced::widget::operate(
+                                iced::advanced::widget::operation::scrollable::scroll_to::<()>(
+                                    iced::widget::Id::from(id.clone()),
+                                    iced::advanced::widget::operation::scrollable::AbsoluteOffset {
+                                        x: None,
+                                        y: Some(y),
+                                    },
+                                ),
+                            )
+                            .map(|_| Message::FrameTick),
+                        );
+                    }
+                }
+                Task::batch(tasks)
+            }
+            Message::SmoothWheel(id, dy) => {
+                let s = self.smooth_scrolls.entry(id).or_default();
+                s.target = (s.target + dy).clamp(0.0, s.max);
+                Task::none()
+            }
+            Message::ScrollViewChanged(id, ty, max_y) => {
+                let s = self.smooth_scrolls.entry(id).or_default();
+                // Native changes (scrollbar drag) snap the target
+                // along; our own animated steps report back the
+                // value we just applied and leave the target be.
+                if (ty - s.current).abs() > 2.0 {
+                    s.target = ty;
+                }
+                s.current = ty;
+                s.max = max_y;
+                s.target = s.target.clamp(0.0, max_y);
+                Task::none()
+            }
             Message::SearchInputFocusChanged(focused) => {
                 self.search_input_focused = focused;
+                Task::none()
+            }
+            Message::ResultHoverChanged(id) => {
+                self.hovered_result = id;
                 Task::none()
             }
             // Task 23 additions: provider-flow handling lives in
@@ -961,6 +1083,11 @@ impl App {
                 Task::none()
             }
             Message::ActivationPoll => {
+                // Toasts live 4s (`showToast`'s setTimeout); this
+                // tick is the drain (the 190ms fade-out is skipped).
+                let now = Instant::now();
+                self.toasts
+                    .retain(|toast| now.duration_since(toast.shown_at) < Duration::from_secs(4));
                 if crate::single_instance::poll_activation() {
                     tracing::debug!(
                         "single-instance: second-launch activation received via pipe; showing window"
@@ -1011,6 +1138,37 @@ impl App {
         }
     }
 
+    /// Whether any time-based animation needs redraw ticks:
+    /// transitions in flight, a visible spinner, live toasts
+    /// (fade in/out), or the switch knob slide.
+    fn needs_frame_tick(&self) -> bool {
+        let now = Instant::now();
+        let recent = |start: Option<Instant>, ms: u64| {
+            start.is_some_and(|t| now.duration_since(t) < Duration::from_millis(ms))
+        };
+        recent(self.screen_anim_at, 220)
+            || recent(self.dropdown_anim_at, 200)
+            || !self.toasts.is_empty()
+            || self.home.searching
+            || self.home.clicked_app_id.is_some()
+            || (self.panel == Panel::Library && self.library.games.is_none())
+            || (self.panel == Panel::Fixes && self.fixes.games.is_none())
+            || self.provider.as_ref().is_some_and(|flow| {
+                matches!(
+                    flow.screen,
+                    crate::screens::provider_flow::ProviderScreen::Searching(_)
+                )
+            })
+            || self
+                .settings_panel
+                .switch_anim
+                .is_some_and(|(_, at)| now.duration_since(at) < Duration::from_millis(280))
+            || self
+                .smooth_scrolls
+                .values()
+                .any(|s| (s.target - s.current).abs() > 0.5)
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             window::open_events().map(Message::WindowOpened),
@@ -1036,6 +1194,13 @@ impl App {
         // Esc acts as the visible Back button (`simple.js` keydown
         // chain); Tab/Shift+Tab move the focus ring and Enter/Space
         // activate it (the home handlers decide what each does).
+        // Animation frames: a 16ms tick only while something is
+        // animating (spinners, transitions, toast fades).
+        if self.needs_frame_tick() {
+            subscriptions.push(
+                iced::time::every(Duration::from_millis(16)).map(|_| Message::FrameTick),
+            );
+        }
         subscriptions.push(iced::event::listen_with(|event, _status, _window| {
             let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) =
                 event
@@ -1120,36 +1285,140 @@ impl App {
             },
         };
 
+        // The self-update notice (`.simple-notice`) floats 20px
+        // below the top edge, centered, above every screen. The
+        // notice and screen-fade layers are ALWAYS present (empty
+        // or fully transparent when idle) so the body's tree path
+        // never changes while animations run — a structural swap
+        // would recreate widget state (search focus) mid-typing.
+        // The fade is a bg-colored overlay dissolving over the new
+        // screen (the CSS enter fade+rise, approximated; iced has
+        // no widget opacity or transforms).
+        let notice_layer: Element<'_, Message> = container(match lumacore_gate_screen::update_notice_view(self) {
+            Some(notice) => notice,
+            None => Space::new().width(Length::Fill).height(0.0).into(),
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Start)
+        .padding(Padding {
+            top: 20.0,
+            right: 24.0,
+            bottom: 0.0,
+            left: 24.0,
+        })
+        .into();
+        let screen_t = theme::anim_progress(self.screen_anim_at, 200);
+        let fade_layer: Element<'_, Message> = container(Space::new())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_theme: &iced::Theme| container::Style {
+                background: Some(iced::Background::Color(Color::from_rgba(
+                    p.bg.r,
+                    p.bg.g,
+                    p.bg.b,
+                    1.0 - screen_t,
+                ))),
+                ..container::Style::default()
+            })
+            .into();
+        // No slide offset: padding-driven motion relayouts the
+        // whole tree per frame and reads choppy under tiny-skia;
+        // the fade alone carries the transition.
+        let body: Element<'_, Message> = container(stack![body, notice_layer, fade_layer])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
         let mut main_column = column![body].width(Length::Fill).height(Length::Fill);
-        // The self-update notice (Task 27) sits above the toasts,
-        // below the body, on every screen.
-        if let Some(notice) = lumacore_gate_screen::update_notice_view(self) {
-            main_column = main_column.push(notice);
-        }
         if !self.toasts.is_empty() {
-            let mut toasts = column![].spacing(8).align_x(iced::Alignment::Center);
+            // `.simple-toasts`: bottom-center stack, 420px cap,
+            // 22px from the bottom edge. Toasts carry the info
+            // left-bar (the CSS `.simple-toast` left border);
+            // click dismisses (the JS auto-dismisses after 4s —
+            // see the ActivationPoll drain).
+            let toast_w = self
+                .window_size
+                .map(|size| (size.width - 36.0).clamp(0.0, 420.0))
+                .unwrap_or(420.0);
+            let mut toasts = column![].spacing(8);
+            let now = Instant::now();
             for (index, toast) in self.toasts.iter().enumerate() {
-                toasts = toasts.push(
-                    container(
-                        column![
-                            text(toast.text.clone()).color(p.fg),
-                            button("Dismiss").on_press(Message::ToastDismissed(index)),
-                        ]
-                        .spacing(8),
-                    )
-                    .padding(12)
+                let bar = container(Space::new())
+                    .width(3.0)
+                    .height(Length::Fill)
                     .style(move |_theme: &iced::Theme| container::Style {
-                        background: Some(iced::Background::Color(p.surface)),
-                        border: iced::Border {
-                            color: p.border,
-                            width: 1.0,
-                            radius: 10.0.into(),
-                        },
+                        background: Some(iced::Background::Color(p.muted)),
                         ..container::Style::default()
-                    }),
-                );
+                    });
+                // Fade in over 240ms, out over the last 190ms
+                // before the 4s expiry (the CSS toast animations),
+                // via a bg-colored overlay inside the toast box.
+                let age_ms = now.duration_since(toast.shown_at).as_millis() as f32;
+                let fade_in = if age_ms < 240.0 {
+                    1.0 - theme::ease_out_cubic(age_ms / 240.0)
+                } else {
+                    0.0
+                };
+                let fade_out = ((age_ms - 3810.0) / 190.0).clamp(0.0, 1.0);
+                let overlay_alpha = fade_in.max(fade_out);
+                let toast_fade = container(Space::new())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_theme: &iced::Theme| container::Style {
+                        background: Some(iced::Background::Color(Color::from_rgba(
+                            p.bg.r,
+                            p.bg.g,
+                            p.bg.b,
+                            overlay_alpha,
+                        ))),
+                        ..container::Style::default()
+                    });
+                let toast_el = container(stack![
+                    row![
+                        bar,
+                        container(
+                            text(toast.text.clone())
+                                .size(13)
+                                .line_height(1.5)
+                                .color(p.fg)
+                        )
+                        .padding(Padding {
+                            top: 12.0,
+                            right: 14.0,
+                            bottom: 12.0,
+                            left: 14.0,
+                        })
+                        .width(Length::Fill)
+                    ]
+                    .spacing(0),
+                    toast_fade,
+                ])
+                .width(Length::Fixed(toast_w))
+                .clip(true)
+                .style(move |_theme: &iced::Theme| container::Style {
+                    background: Some(theme::glass_fill()),
+                    border: iced::Border {
+                        color: p.glass_edge,
+                        width: 1.0,
+                        radius: 10.0.into(),
+                    },
+                    shadow: iced::Shadow::default(),
+                    ..container::Style::default()
+                });
+                toasts = toasts.push(mouse_area(toast_el).on_press(Message::ToastDismissed(index)));
             }
-            main_column = main_column.push(toasts);
+            main_column = main_column.push(
+                container(toasts)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 0.0,
+                        bottom: 22.0,
+                        left: 0.0,
+                    }),
+            );
         }
         if self.panel != Panel::None
             && !matches!(

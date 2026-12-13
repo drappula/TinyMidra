@@ -24,10 +24,13 @@
 //! and `Panel::KeyGuide(kind)` carries the kind into the view.
 //!
 //! Deviations from the JS carousel, deliberate:
-//! - Only the active step card renders (iced has no translating
-//!   track; the neighbouring cards at 40% opacity are the casualty).
-//!   Next/Back walk the same steps, Next hides on the last step,
-//!   and Back at the first step closes the panel (brief Step 3).
+//! - The viewport renders prev/active/next cards in a 360 px
+//!   clipped window with the active card centered and neighbours
+//!   dimmed toward the panel (iced has no widget opacity or
+//!   measuring track, so the column is centered instead of
+//!   translated by measured offsets). Next/Back walk the same
+//!   steps, Next hides on the last step, and Back at the first
+//!   step closes the panel (brief Step 3).
 //! - Step copy is stored with its `<strong>` markup verbatim and
 //!   rendered as runs (accent semibold inside `<strong>`, plain
 //!   elsewhere), since iced text has no inline-span styling.
@@ -35,11 +38,13 @@
 //!   verified snapshot: Done saves the key that was checked
 //!   (`_keyGuide.key` in the JS), exactly as Python behaves.
 
-use crate::screens::home::{self, SHELL_WIDTH};
+use crate::screens::home;
 use crate::screens::settings_screen::{self, KeyCheckOrigin, PendingKeyCheck};
 use crate::state::{App, FocusTarget, Message, Panel};
 use crate::theme;
-use iced::widget::{Space, button, column, container, mouse_area, row, text, text_input};
+use iced::widget::{
+    Space, button, column, container, mouse_area, row, scrollable, stack, text, text_input,
+};
 use iced::{Alignment, Color, Element, Length, Padding, Task};
 use neomidra_providers::ProviderKind;
 
@@ -347,11 +352,6 @@ pub(crate) fn focus_targets(app: &App) -> Vec<FocusTarget> {
 
 // ── Views ───────────────────────────────────────────────────────────
 
-/// `--simple-on-accent` (`#1b1608`): text on the accent fill.
-fn on_accent() -> Color {
-    Color::from_rgb8(0x1b, 0x16, 0x08)
-}
-
 /// `.simple-primary`: the accent-filled button (mirrors the
 /// provider-flow primary; kept local so the label can switch between
 /// Check / Checking… / Done).
@@ -366,28 +366,22 @@ fn primary_button(label: String, message: Message, focused: bool) -> Element<'st
             left: 20.0,
         })
         .height(44.0)
-        .style(move |_theme: &iced::Theme, status: button::Status| {
-            // `.simple-primary:hover` is brightness(1.08) over the
-            // accent; approximated by the lifted accent rgb.
-            button::Style {
-                background: Some(iced::Background::Color(if home::is_hovered(status) {
-                    Color::from_rgb8(0xe8, 0xc2, 0x72)
-                } else {
-                    p.accent
-                })),
+        .style(
+            move |_theme: &iced::Theme, status: button::Status| button::Style {
+                background: Some(theme::primary_fill(home::is_hovered(status))),
                 border: home::focus_ring(
                     focused,
                     iced::Border {
-                        color: p.accent,
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
                         width: 1.0,
                         radius: 10.0.into(),
                     },
                 ),
                 shadow: iced::Shadow::default(),
-                text_color: on_accent(),
+                text_color: p.on_accent,
                 ..button::Style::default()
-            }
-        })
+            },
+        )
         .into()
 }
 
@@ -424,8 +418,8 @@ fn text_button(label: &str, message: Message, focused: bool) -> Element<'static,
 
 /// Render a step's `text_html` as runs: `<strong>` segments in
 /// accent semibold, the rest in plain fg (`.simple-key-guide-text`).
-fn rich_text(html: &str) -> Element<'static, Message> {
-    let p = theme::palette();
+/// `base`/`strong_color` let inactive cards render pre-dimmed.
+fn rich_text(html: &str, base: Color, strong_color: Color) -> Element<'static, Message> {
     let mut runs = row![].spacing(0).align_y(Alignment::Center);
     let mut rest = html;
     let mut strong = false;
@@ -445,11 +439,11 @@ fn rich_text(html: &str) -> Element<'static, Message> {
                 .unwrap_or(rest.len());
             let (segment, tail) = rest.split_at(end);
             if !segment.is_empty() {
-                let run = text(segment.to_string()).size(14);
+                let run = text(segment.to_string()).size(14).line_height(1.6);
                 runs = runs.push(if strong {
-                    run.font(home::semibold()).color(p.accent)
+                    run.font(home::semibold()).color(strong_color)
                 } else {
-                    run.color(p.fg)
+                    run.color(base)
                 });
             }
             rest = tail;
@@ -515,7 +509,6 @@ pub fn view(app: &App, kind: ProviderKind) -> Element<'_, Message> {
             .height(Length::Fill)
             .into();
     };
-    let p = theme::palette();
     let (title, steps) = key_guide(kind);
     let focused = |target: FocusTarget| app.focus_target.as_ref() == Some(&target);
     let head = settings_screen::panel_head(
@@ -525,52 +518,134 @@ pub fn view(app: &App, kind: ProviderKind) -> Element<'_, Message> {
         focused(FocusTarget::GuideHeaderBack),
     );
 
-    let mut card = column![].spacing(0).width(Length::Fill);
+    // The step viewport (`.simple-key-guide-viewport`): prev /
+    // active / next cards in a 360 px clipped window, the active
+    // card centered, neighbours dimmed (see `guide_step_card`),
+    // with 64 px gradient masks fading the track edges.
+    let mut track = column![].spacing(10).width(Length::Fill);
+    for offset in [-1isize, 0, 1] {
+        let Some(index) = guide.index.checked_add_signed(offset) else {
+            continue;
+        };
+        let Some(step) = steps.get(index) else {
+            continue;
+        };
+        track = track.push(guide_step_card(app, guide, step, index, offset == 0));
+    }
+    let track_centered = container(track)
+        .width(Length::Fill)
+        .height(360.0)
+        .align_y(Alignment::Center);
+    let viewport = container(stack![
+        track_centered,
+        container(fade_mask(true))
+            .height(360.0)
+            .align_y(Alignment::Start),
+        container(fade_mask(false))
+            .height(360.0)
+            .align_y(Alignment::End),
+    ])
+    .width(Length::Fill)
+    .height(360.0)
+    .clip(true);
     let mut nav = row![].spacing(10).align_y(Alignment::Center);
-    if let Some(step) = steps.get(guide.index) {
-        let number = container(
-            text((guide.index + 1).to_string())
-                .size(12)
-                .font(home::semibold())
-                .color(p.accent),
-        )
-        .width(22.0)
-        .height(22.0)
-        .center_x(Length::Fixed(22.0))
-        .center_y(Length::Fixed(22.0))
-        .style(move |_theme: &iced::Theme| container::Style {
-            border: iced::Border {
-                color: p.border,
-                width: 1.0,
-                radius: 11.0.into(),
-            },
-            ..container::Style::default()
+    if guide.index + 1 < steps.len() {
+        nav = nav.push(primary_button(
+            "Next".to_string(),
+            Message::GuideNext,
+            focused(FocusTarget::GuideNextBtn),
+        ));
+    }
+    nav = nav.push(text_button(
+        "Cancel",
+        Message::ClosePanel,
+        focused(FocusTarget::GuideCancelBtn),
+    ));
+
+    let shell = column![
+        head,
+        viewport,
+        container(nav).padding(Padding {
+            top: 14.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }),
+    ]
+    .spacing(0)
+    .width(home::shell_width(app))
+    .align_x(Alignment::Start);
+    let centered = container(shell)
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .padding(Padding {
+            top: home::shell_top_padding(app),
+            right: home::shell_side_padding(app),
+            bottom: home::shell_top_padding(app),
+            left: home::shell_side_padding(app),
         });
-        card = card.push(
-            row![number, rich_text(&step.text_html)]
-                .spacing(12)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-        );
-        if step.show_auth_key_mock {
-            card = card.push(container(auth_key_mock()).padding(Padding {
-                top: 8.0,
-                right: 0.0,
-                bottom: 0.0,
-                left: 0.0,
-            }));
-        }
-        let mut actions = row![].spacing(8).align_y(Alignment::Center);
-        let mut has_actions = false;
-        if let Some(url) = step.url {
-            has_actions = true;
-            actions = actions.push(home::secondary_button(
-                "Open",
-                Message::OpenUrl(url.to_string()),
-                focused(FocusTarget::GuideOpen(url)),
-            ));
-        }
-        if step.has_input {
+    mouse_area(
+        scrollable(centered)
+            .id("guide-scroll")
+            .on_scroll(|vp| home::scroll_view_message("guide-scroll", vp))
+            .direction(home::slim_scrollbars())
+            .style(home::slim_scrollbar_style)
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_scroll(|delta| home::smooth_wheel_message("guide-scroll", delta))
+    .into()
+}
+
+/// One `.simple-key-guide-step` card. Inactive neighbours render
+/// dimmed and inert (no buttons, disabled input) — the CSS
+/// `opacity: .4` + `pointer-events: none` treatment approximated
+/// by mixing colors toward the panel background.
+fn guide_step_card(
+    app: &App,
+    guide: &GuideState,
+    step: &GuideStep,
+    index: usize,
+    active: bool,
+) -> Element<'static, Message> {
+    let p = theme::palette();
+    let focused = |target: FocusTarget| app.focus_target.as_ref() == Some(&target);
+    let dim = |c: Color| if active { c } else { theme::mix(c, p.bg, 0.6) };
+    let number = container(
+        text((index + 1).to_string())
+            .size(12)
+            .font(home::semibold())
+            .color(dim(p.accent)),
+    )
+    .width(22.0)
+    .height(22.0)
+    .center_x(Length::Fixed(22.0))
+    .center_y(Length::Fixed(22.0))
+    .style(move |_theme: &iced::Theme| container::Style {
+        border: iced::Border {
+            color: p.border,
+            width: 1.0,
+            radius: 11.0.into(),
+        },
+        ..container::Style::default()
+    });
+    let mut card = column![].spacing(0).width(Length::Fill);
+    card = card.push(
+        row![number, rich_text(&step.text_html, dim(p.fg), dim(p.accent))]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+    );
+    if active && step.show_auth_key_mock {
+        card = card.push(container(auth_key_mock()).padding(Padding {
+            top: 8.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }));
+    }
+    if step.has_input {
+        if active {
             let input = text_input("Paste your key here", &guide.draft)
                 .id(guide_input_id())
                 .secure(true)
@@ -602,6 +677,37 @@ pub fn view(app: &App, kind: ProviderKind) -> Element<'_, Message> {
                     }),
                 );
             }
+        } else {
+            let input = text_input("Paste your key here", "")
+                .secure(true)
+                .width(Length::Fill)
+                .padding(Padding {
+                    top: 14.0,
+                    right: 16.0,
+                    bottom: 14.0,
+                    left: 16.0,
+                })
+                .style(move |_theme, status| settings_screen::api_key_input_style(status));
+            card = card.push(container(input).padding(Padding {
+                top: 8.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            }));
+        }
+    }
+    if active {
+        let mut actions = row![].spacing(8).align_y(Alignment::Center);
+        let mut has_actions = false;
+        if let Some(url) = step.url {
+            has_actions = true;
+            actions = actions.push(home::secondary_button(
+                "Open",
+                Message::OpenUrl(url.to_string()),
+                focused(FocusTarget::GuideOpen(url)),
+            ));
+        }
+        if step.has_input {
             let label = if guide.checking {
                 "Checking…"
             } else if guide.verified_key.is_some() {
@@ -619,55 +725,39 @@ pub fn view(app: &App, kind: ProviderKind) -> Element<'_, Message> {
         if has_actions {
             card = card.push(pad_top(actions.into(), 14.0));
         }
-        if guide.index + 1 < steps.len() {
-            nav = nav.push(primary_button(
-                "Next".to_string(),
-                Message::GuideNext,
-                focused(FocusTarget::GuideNextBtn),
-            ));
-        }
     }
-    nav = nav.push(text_button(
-        "Cancel",
-        Message::ClosePanel,
-        focused(FocusTarget::GuideCancelBtn),
-    ));
-
-    let boxed = container(card.padding(16.0))
+    container(card.padding(16.0))
         .width(Length::Fill)
-        .clip(true)
         .style(move |_theme: &iced::Theme| container::Style {
-            background: Some(iced::Background::Color(p.surface)),
             border: iced::Border {
                 color: p.border,
                 width: 1.0,
                 radius: 12.0.into(),
             },
             ..container::Style::default()
-        });
-    let shell = column![
-        head,
-        boxed,
-        container(nav).padding(Padding {
-            top: 14.0,
-            right: 0.0,
-            bottom: 0.0,
-            left: 0.0,
-        }),
-    ]
-    .spacing(0)
-    .width(SHELL_WIDTH)
-    .align_x(Alignment::Start);
-    container(shell)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .padding(Padding {
-            top: 140.0,
-            right: 24.0,
-            bottom: 88.0,
-            left: 24.0,
         })
+        .into()
+}
+
+/// The viewport's 64 px edge fade (`.simple-key-guide-viewport`
+/// `::before`/`::after`): the panel color dissolving into the
+/// track. `top` fades downward from solid; `false` upward.
+fn fade_mask(top: bool) -> Element<'static, Message> {
+    let p = theme::palette();
+    let solid = Color::from_rgba(p.bg.r, p.bg.g, p.bg.b, 1.0);
+    let clear = Color::from_rgba(p.bg.r, p.bg.g, p.bg.b, 0.0);
+    let (from, to) = if top { (solid, clear) } else { (clear, solid) };
+    let linear = iced::gradient::Linear::new(core::f32::consts::PI)
+        .add_stop(0.0, from)
+        .add_stop(1.0, to);
+    let style = container::Style {
+        background: Some(iced::Background::from(iced::Gradient::Linear(linear))),
+        ..container::Style::default()
+    };
+    container(Space::new())
+        .width(Length::Fill)
+        .height(64.0)
+        .style(move |_theme: &iced::Theme| style)
         .into()
 }
 

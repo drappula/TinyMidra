@@ -22,13 +22,13 @@
 //! remove-from-search page/confirm pair).
 //!
 //! Layout deviations forced by iced, recorded in the task report:
-//! native scrolling replaces the JS rAF wheel easing, the rotating
-//! CSS spinners render as a static "…", the bottom-only row
+//! native scrolling replaces the JS rAF wheel easing, the bottom-only row
 //! separators are 1 px containers (iced borders are uniform), the
 //! dropdown flows under the field instead of overlapping its
-//! bottom 16 px (a stack layer would clamp it to the field height),
-//! and the `:focus-visible` ring is a tracked border (iced buttons
-//! expose no focused style status; see `focus_ring`).
+//! bottom 16 px (iced's Stack diff would recreate the input
+//! state; see `search_field`), and the `:focus-visible` ring is a
+//! tracked border (iced buttons expose no focused style status;
+//! see `focus_ring`).
 
 use crate::cover;
 use crate::screens::fixes as fixes_screen;
@@ -828,9 +828,13 @@ pub(crate) fn open_url(url: &str) -> Task<Message> {
 
 const SEARCH_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><circle cx='11' cy='11' r='7'/><path d='M20 20l-4-4'/></svg>";
 const DISCORD_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='#98a4ac'><path d='M20.32 4.37a19.8 19.8 0 00-4.89-1.52.07.07 0 00-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 00-5.49 0 12.6 12.6 0 00-.61-1.25.08.08 0 00-.08-.04 19.7 19.7 0 00-4.89 1.52.07.07 0 00-.08-.04C.53 9.05-.32 13.58.1 18.06a.08.08 0 00.03.06 19.9 19.9 0 006 3.03.08.08 0 00.08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 00-.04-.11c-.65-.25-1.28-.55-1.88-.89a.08.08 0 01-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 01.08-.01 14.2 14.2 0 0012.06 0 .07.07 0 01.08.01c.12.1.24.2.37.29a.08.08 0 01-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 00-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 00.09.03 19.8 19.8 0 006-3.03.08.08 0 00.03-.06c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 00-.03-.03zM8.02 15.33c-1.18 0-2.16-1.09-2.16-2.42s.96-2.42 2.16-2.42c1.21 0 2.18 1.1 2.16 2.42 0 1.33-.96 2.42-2.16 2.42zm7.97 0c-1.18 0-2.15-1.09-2.15-2.42s.95-2.42 2.15-2.42c1.21 0 2.18 1.1 2.16 2.42 0 1.33-.95 2.42-2.16 2.42z'/></svg>";
-const LIBRARY_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='M4 4v16M8 7v13M12 4v16M16 6l4 14'/></svg>";
-const FIXES_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z'/></svg>";
-const SETTINGS_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='3'/><path d='M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.6 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z'/></svg>";
+const LIBRARY_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.5'><path d='M4 4v16M8 7v13M12 4v16M16 6l4 14'/></svg>";
+const FIXES_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.5'><path d='M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z'/></svg>";
+// Polygonal cog: the Feather gear path's dense small arcs melt
+// into a blob under resvg's flattening at 20px; straight teeth
+// at the same silhouette stay crisp (the CSS gear is the same
+// 8-tooth cog with a hollow center).
+const SETTINGS_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.5'><circle cx='12' cy='12' r='3'/><path d='M21.2 12L19 14.9L18.5 18.5L14.9 19L12 21.2L9 19L5.5 18.5L5 14.9L2.8 12L5 9.1L5.5 5.5L9 5L12 2.8L14.9 5L18.5 5.5L19 9.1Z'/></svg>";
 const TRASH_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'><path d='M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14'/></svg>";
 const LINK_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'><path d='M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71'/><path d='M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71'/></svg>";
 const CHEVRON_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='M9 6l6 6-6 6'/></svg>";
@@ -838,7 +842,7 @@ const BACK_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 
 /// The setup action's shield (`#simple-setup` icon): accent-tinted
 /// here (the CSS `currentColor` + accent-soft tile), since iced's
 /// svg widget cannot tint per instance.
-const SHIELD_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#d7b46a' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'><path d='M12 2l8 4v6c0 5-3.4 8.4-8 10-4.6-1.6-8-5-8-10V6l8-4z'/><path d='M9 12l2 2 4-4'/></svg>";
+const SHIELD_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#f2c88a' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'><path d='M12 2l8 4v6c0 5-3.4 8.4-8 10-4.6-1.6-8-5-8-10V6l8-4z'/><path d='M9 12l2 2 4-4'/></svg>";
 
 pub(crate) fn svg_handle(
     source: &'static str,
@@ -909,6 +913,65 @@ pub(crate) fn back_icon(size: f32) -> svg::Svg<'static> {
     icon(BACK_SVG, &HANDLE, size)
 }
 
+/// The CSS border spinner (`.simple-loading-spinner` /
+/// `.simple-result-spinner`): a faint track ring with an accent
+/// arc rotating one revolution per 700ms (`simple-spin`).
+/// Rendered as 32 pre-baked rotated SVG frames (canvas geometry
+/// leaves ghost fragments in this renderer when redrawn per
+/// frame; swapped SVG handles repaint cleanly), advanced by the
+/// frame-tick subscription while visible.
+pub(crate) fn spinner(size: f32) -> Element<'static, Message> {
+    static FRAMES: OnceLock<Vec<svg::Handle>> = OnceLock::new();
+    let frames = FRAMES.get_or_init(|| {
+        (0..32)
+            .map(|frame| {
+                let start = frame as f32 * std::f32::consts::TAU / 32.0 - 1.1;
+                let mut points = String::new();
+                for i in 0..=12 {
+                    let a = start + (i as f32) * 2.2 / 12.0;
+                    let (x, y) = (12.0 + 10.0 * a.cos(), 12.0 + 10.0 * a.sin());
+                    points.push_str(&format!(
+                        "{} {:.1} {:.1}",
+                        if i == 0 { "M" } else { "L" },
+                        x,
+                        y
+                    ));
+                }
+                let svg = format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>\
+                     <circle cx='12' cy='12' r='10' stroke='rgba(150,168,180,0.16)' stroke-width='2'/>\
+                     <path d='{points}' stroke='#f2c88a' stroke-width='2' stroke-linecap='round'/></svg>"
+                );
+                svg::Handle::from_memory(svg.into_bytes())
+            })
+            .collect::<Vec<_>>()
+    });
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let idx = ((now_ms / 22) % 32) as usize;
+    svg::Svg::new(frames[idx].clone())
+        .width(size)
+        .height(size)
+        .into()
+}
+
+/// Per-corner radius for a row's wash at a card edge: the first
+/// row takes the card's top corners, the last its bottom ones
+/// (minus the card's 1px border), so hover/selected fills round
+/// with the card instead of squaring off its corners — the
+/// container clip alone doesn't round child backgrounds.
+pub(crate) fn edge_radius(first: bool, last: bool, card_radius: f32) -> iced::border::Radius {
+    let r = (card_radius - 1.0).max(0.0);
+    iced::border::Radius {
+        top_left: if first { r } else { 0.0 },
+        top_right: if first { r } else { 0.0 },
+        bottom_right: if last { r } else { 0.0 },
+        bottom_left: if last { r } else { 0.0 },
+    }
+}
+
 /// A 1 px row separator (the CSS `border-bottom` on all but the last
 /// row; iced borders are uniform, so the line is its own element).
 pub(crate) fn separator() -> Element<'static, Message> {
@@ -918,6 +981,21 @@ pub(crate) fn separator() -> Element<'static, Message> {
         .height(1.0)
         .style(move |_theme: &iced::Theme| container::Style {
             background: Some(iced::Background::Color(p.border)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// The settings rows' hairline (`.simple-toggle-row` /
+/// `.simple-api-key-row` separators: `rgba(255,255,255,0.055)`).
+pub(crate) fn faint_separator() -> Element<'static, Message> {
+    container(Space::new())
+        .width(Length::Fill)
+        .height(1.0)
+        .style(move |_theme: &iced::Theme| container::Style {
+            background: Some(iced::Background::Color(Color::from_rgba(
+                1.0, 1.0, 1.0, 0.055,
+            ))),
             ..container::Style::default()
         })
         .into()
@@ -952,20 +1030,123 @@ fn dropdown_cap(app: &App) -> f32 {
         .unwrap_or(DROPDOWN_MAX_HEIGHT)
 }
 
+/// The ≤640px media query (`simple.css`): narrower gutters, closer
+/// corners, tighter shell gap.
+pub(crate) fn is_narrow(app: &App) -> bool {
+    app.window_size.is_some_and(|size| size.width <= 640.0)
+}
+
+/// Shell column width: `min(640px, 100%)` of the padded content box
+/// (48px of gutters, 36px at the narrow breakpoint).
+pub(crate) fn shell_width(app: &App) -> f32 {
+    let gutter = if is_narrow(app) { 36.0 } else { 48.0 };
+    match app.window_size {
+        Some(size) => SHELL_WIDTH.min((size.width - gutter).max(0.0)),
+        None => SHELL_WIDTH,
+    }
+}
+
+/// The shell/panel top padding: `clamp(72px, 18vh, 168px)`, or
+/// `12vh` at the narrow breakpoint. Falls back to the clamp value
+/// at the default 780px window height until the first resize lands.
+pub(crate) fn shell_top_padding(app: &App) -> f32 {
+    match app.window_size {
+        Some(size) if size.width <= 640.0 => size.height * 0.12,
+        Some(size) => (size.height * 0.18).clamp(72.0, 168.0),
+        None => 140.0,
+    }
+}
+
+/// Horizontal shell gutter: 24px (18px at the narrow breakpoint).
+pub(crate) fn shell_side_padding(app: &App) -> f32 {
+    if is_narrow(app) { 18.0 } else { 24.0 }
+}
+
+/// The slim scrollbar sizing (`.simple-dropdown`/`.simple-panel`
+/// webkit rules): an 8px rail with the scroller inset like the
+/// CSS transparent-border thumb.
+pub(crate) fn slim_scrollbars() -> iced::widget::scrollable::Direction {
+    iced::widget::scrollable::Direction::Vertical(
+        iced::widget::scrollable::Scrollbar::new()
+            .width(8)
+            .scroller_width(5),
+    )
+}
+
+/// The slim scrollbar look: translucent pill scroller, warming to
+/// the accent at thumb hover/drag (the CSS `::-webkit-scrollbar`
+/// treatment), over iced's default rail otherwise.
+pub(crate) fn slim_scrollbar_style(
+    theme: &iced::Theme,
+    status: iced::widget::scrollable::Status,
+) -> iced::widget::scrollable::Style {
+    use iced::widget::scrollable::{Rail, Scroller, Status};
+    let scroller_color = match status {
+        Status::Dragged {
+            is_vertical_scrollbar_dragged: true,
+            ..
+        }
+        | Status::Hovered {
+            is_vertical_scrollbar_hovered: true,
+            ..
+        } => theme::palette().accent,
+        Status::Active { .. } => Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+        _ => Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+    };
+    let rail = Rail {
+        background: None,
+        border: iced::Border::default(),
+        scroller: Scroller {
+            background: iced::Background::Color(scroller_color),
+            border: iced::Border {
+                radius: 999.0.into(),
+                ..iced::Border::default()
+            },
+        },
+    };
+    let mut style = iced::widget::scrollable::default(theme, status);
+    style.vertical_rail = rail;
+    style.horizontal_rail = rail;
+    style
+}
+
+/// Convert a captured wheel delta to a smooth-scroll offset
+/// delta (the native scrollable's own factors: lines × 60px,
+/// pixels raw, both negated into offset space).
+pub(crate) fn smooth_wheel_message(id: &'static str, delta: iced::mouse::ScrollDelta) -> Message {
+    let dy = match delta {
+        iced::mouse::ScrollDelta::Lines { y, .. } => -y * 60.0,
+        iced::mouse::ScrollDelta::Pixels { y, .. } => -y,
+    };
+    Message::SmoothWheel(id.to_string(), dy)
+}
+
+/// A scrollable's native viewport report, for smooth-scroll sync.
+pub(crate) fn scroll_view_message(
+    id: &'static str,
+    viewport: iced::widget::scrollable::Viewport,
+) -> Message {
+    let offset = viewport.absolute_offset();
+    let max_y = (viewport.content_bounds().height - viewport.bounds().height).max(0.0);
+    Message::ScrollViewChanged(id.to_string(), offset.y, max_y)
+}
+
 pub fn view(app: &App) -> Element<'_, Message> {
-    let p = theme::palette();
     let mut shell = column![
         container(
             text("NeoMidra")
                 .size(title_size(app))
                 .font(semibold())
-                .color(p.accent),
+                // The CSS title is gradient-clipped text
+                // (#f0dcb6 → #e8c084 → #bf8f5c); iced text has no
+                // gradient fill, so the mid stop stands in.
+                .color(Color::from_rgb8(0xe8, 0xc0, 0x84)),
         )
         .width(Length::Fill)
         .align_x(Alignment::Center)
     ]
-    .spacing(28)
-    .width(SHELL_WIDTH)
+    .spacing(if is_narrow(app) { 22.0 } else { 28.0 })
+    .width(shell_width(app))
     .align_x(Alignment::Center);
     // The LumaCore gate (`refreshLumacoreStatus`): until a version
     // check confirms LumaCore is installed, the setup action stands
@@ -981,13 +1162,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .height(Length::Fill)
         .align_x(Alignment::Center)
         .padding(Padding {
-            top: 140.0,
-            right: 24.0,
+            top: shell_top_padding(app),
+            right: shell_side_padding(app),
             bottom: 88.0,
-            left: 24.0,
+            left: shell_side_padding(app),
+        })
+        .style(move |_theme: &iced::Theme| container::Style {
+            background: Some(theme::backdrop()),
+            ..container::Style::default()
         });
-    // `.simple-ui` padding is clamp(72px, 18vh, 168px) top; 140 px is
-    // that clamp at the default 780 px window height.
     stack![body, corner_buttons(app)].into()
 }
 
@@ -997,28 +1180,40 @@ fn search_field(app: &App) -> Element<'_, Message> {
     let input = text_input("Search for a game", &app.home.query)
         .id(search_input_id())
         .on_input(Message::SearchQueryChanged)
+        .size(16)
         .width(Length::Fill)
+        // `.simple-input`: min-height 56px, padding 0 18px 0 52px at
+        // 16px type (17px vertical padding lands the 56px box).
         .padding(Padding {
-            top: 18.0,
+            top: 17.0,
             right: 18.0,
-            bottom: 18.0,
+            bottom: 17.0,
             left: 52.0,
         })
         .style(move |_theme: &iced::Theme, status: text_input::Status| {
             let p = theme::palette();
-            let border_color = match status {
-                text_input::Status::Focused { .. } => p.accent,
-                _ => p.border,
+            // The shared input "well" treatment: recessed dark fill,
+            // faint white edge, accent-tinted border + lighter well
+            // while focused.
+            let (background, border_color) = match status {
+                text_input::Status::Focused { .. } => (
+                    p.surface_solid_hover,
+                    Color::from_rgba(242.0 / 255.0, 200.0 / 255.0, 138.0 / 255.0, 0.55),
+                ),
+                text_input::Status::Hovered => {
+                    (p.surface_solid, Color::from_rgba(1.0, 1.0, 1.0, 0.16))
+                }
+                _ => (p.surface_solid, Color::from_rgba(1.0, 1.0, 1.0, 0.09)),
             };
             text_input::Style {
-                background: iced::Background::Color(p.surface),
+                background: iced::Background::Color(background),
                 border: iced::Border {
                     color: border_color,
                     width: 1.0,
                     radius: 12.0.into(),
                 },
                 icon: iced::Color::TRANSPARENT,
-                placeholder: p.muted,
+                placeholder: p.placeholder,
                 value: p.fg,
                 selection: p.accent_soft,
             }
@@ -1034,17 +1229,51 @@ fn search_field(app: &App) -> Element<'_, Message> {
     // itself still lands in the input natively).
     let field = mouse_area(stack![input, icon_overlay].width(Length::Fill))
         .on_press(Message::SearchInputFocusChanged(true));
-    if !app.home.dropdown_open {
-        return field.into();
-    }
-    // The CSS dropdown is absolutely positioned overlapping the
-    // field's bottom 16 px; a stack layer would clamp it to the
-    // field's height, so it flows directly under the field here
-    // (the 16 px tuck is the only casualty — see the task report).
-    column![field, container(dropdown_content(app)).width(Length::Fill),]
-        .spacing(0)
-        .width(Length::Fill)
-        .into()
+    // The field must keep the same tree position whether or not
+    // the dropdown is open: iced diffs widgets positionally, so
+    // inserting a layer above the field when the dropdown first
+    // opened recreated its state and dropped keyboard focus just
+    // as results landed. A zero-height slot keeps the shape
+    // stable; only the slot's own subtree changes. (The CSS
+    // dropdown tucks 16 px under the field via absolute
+    // positioning; a stack layer would need the dropdown painted
+    // under the field, but iced's Stack diff reorders children
+    // between fresh trees and diffs — recreating the input state
+    // again — so the dropdown flows directly under the field and
+    // the tuck is the casualty.)
+    let slot: Element<'_, Message> = if app.home.dropdown_open {
+        // The dropdown's enter animation (`simple-dropdown-in`:
+        // fade + 8px rise over 240ms), approximated with a
+        // bg-colored fade overlay and a negative top inset that
+        // settles to 0 — both confined to the slot subtree.
+        let p = theme::palette();
+        let t = theme::anim_progress(app.dropdown_anim_at, 180);
+        let overlay_alpha = 1.0 - t;
+        let fade = container(Space::new())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_theme: &iced::Theme| container::Style {
+                background: Some(iced::Background::Color(Color::from_rgba(
+                    p.bg.r,
+                    p.bg.g,
+                    p.bg.b,
+                    overlay_alpha,
+                ))),
+                ..container::Style::default()
+            });
+        container(stack![dropdown_content(app), fade])
+            .width(Length::Fill)
+            .padding(Padding {
+                top: -8.0 * overlay_alpha,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .into()
+    } else {
+        Space::new().width(Length::Fill).height(0.0).into()
+    };
+    column![field, slot].spacing(0).width(Length::Fill).into()
 }
 
 /// The "Install LumaCore" setup action (`#simple-setup`): stands in
@@ -1059,11 +1288,11 @@ fn setup_action_row(app: &App) -> Element<'_, Message> {
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .style(move |_theme: &iced::Theme| container::Style {
+            // `.simple-action-icon`: tinted tile, no border.
             background: Some(iced::Background::Color(p.accent_soft)),
             border: iced::Border {
-                color: p.border,
-                width: 1.0,
                 radius: 10.0.into(),
+                ..iced::Border::default()
             },
             ..container::Style::default()
         });
@@ -1080,7 +1309,7 @@ fn setup_action_row(app: &App) -> Element<'_, Message> {
     .width(Length::Fill);
     container(
         button(
-            row![tile, body, chevron_icon(16.0)]
+            row![tile, body, chevron_icon(18.0)]
                 .spacing(18)
                 .align_y(Alignment::Center),
         )
@@ -1094,15 +1323,17 @@ fn setup_action_row(app: &App) -> Element<'_, Message> {
         })
         .style(
             move |_theme: &iced::Theme, status: button::Status| button::Style {
-                background: Some(iced::Background::Color(if is_hovered(status) {
-                    p.surface_hover
+                // `.simple-action` glass: gradient fill at rest,
+                // surface-hover tint over it on hover.
+                background: Some(if is_hovered(status) {
+                    iced::Background::Color(p.surface_hover)
                 } else {
-                    p.surface
-                })),
+                    theme::glass_fill()
+                }),
                 border: focus_ring(
                     focused,
                     iced::Border {
-                        color: p.border,
+                        color: p.glass_edge,
                         width: 1.0,
                         radius: 12.0.into(),
                     },
@@ -1128,9 +1359,7 @@ fn dropdown_content(app: &App) -> Element<'_, Message> {
         contents = contents.push(
             container(
                 row![
-                    // Static "…": iced has no rotating spinner widget;
-                    // the CSS border spinner's motion is the casualty.
-                    text("…").color(p.accent).size(16),
+                    spinner(18.0),
                     text("Searching Steam…").color(p.muted).size(13),
                 ]
                 .spacing(12)
@@ -1177,12 +1406,15 @@ fn dropdown_content(app: &App) -> Element<'_, Message> {
             left: 0.0,
         })
         .style(move |_theme: &iced::Theme| container::Style {
-            background: Some(iced::Background::Color(p.surface)),
+            // Floating glass: gradient fill, hairline edge,
+            // `0 16px 40px` seat shadow.
+            background: Some(theme::glass_fill()),
             border: iced::Border {
-                color: p.border,
+                color: p.glass_edge,
                 width: 1.0,
                 radius: 12.0.into(),
             },
+            shadow: iced::Shadow::default(),
             ..container::Style::default()
         });
     // Cap tall result lists at the CSS max-height (min(52vh, 460px)
@@ -1194,10 +1426,17 @@ fn dropdown_content(app: &App) -> Element<'_, Message> {
     let rows = home.results.len() as f32;
     let content_height = 16.0 + rows * 54.0 + (rows - 1.0).max(0.0);
     if !home.searching && content_height > cap {
-        scrollable(boxed)
-            .height(Length::Fixed(cap))
-            .width(Length::Fill)
-            .into()
+        mouse_area(
+            scrollable(boxed)
+                .id("dropdown-scroll")
+                .on_scroll(|vp| scroll_view_message("dropdown-scroll", vp))
+                .direction(slim_scrollbars())
+                .style(slim_scrollbar_style)
+                .height(Length::Fixed(cap))
+                .width(Length::Fill),
+        )
+        .on_scroll(|delta| smooth_wheel_message("dropdown-scroll", delta))
+        .into()
     } else {
         boxed.into()
     }
@@ -1279,11 +1518,11 @@ fn result_row<'a>(app: &'a App, result: &SearchResult) -> Element<'a, Message> {
     .on_press(Message::ResultClicked(result.clone()))
     .width(Length::Fill)
     .style(
-        move |_theme: &iced::Theme, status: button::Status| button::Style {
-            // `.simple-result:hover` (glass override): a faint white
-            // wash. The focus ring sits on the outer row container.
-            background: is_hovered(status)
-                .then(|| iced::Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.06))),
+        move |_theme: &iced::Theme, _status: button::Status| button::Style {
+            // The hover wash lives on the outer row container
+            // (full-bleed, like the CSS row); this button is just
+            // the click target for the cover+text area.
+            background: None,
             border: iced::Border::default(),
             shadow: iced::Shadow::default(),
             text_color: p.fg,
@@ -1355,29 +1594,54 @@ fn result_row<'a>(app: &'a App, result: &SearchResult) -> Element<'a, Message> {
     }
     if app.home.clicked_app_id.as_deref() == Some(result.app_id.as_str()) {
         // The row spinner (`simple-result-spinner`), static as above.
-        trailing = trailing.push(text("…").color(p.accent).size(16));
+        trailing = trailing.push(spinner(16.0));
     }
     // The ring wraps the whole row (Python's row outline), so it
-    // lives on this container rather than the inner row button.
+    // lives on this container rather than the inner row button;
+    // the hover wash does too (`.simple-result:hover` covers the
+    // entire row element, padding and trailing area included),
+    // tracked via the mouse-area enter/exit below.
     let row_focused = app.focus_target == Some(FocusTarget::ResultRow(result.app_id.clone()));
-    container(
-        row![row_button, trailing]
-            .padding(Padding {
-                top: 7.0,
-                right: 12.0,
-                bottom: 7.0,
-                left: 12.0,
-            })
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
+    let row_hovered = app.hovered_result.as_deref() == Some(result.app_id.as_str());
+    let row_pos = app
+        .home
+        .results
+        .iter()
+        .position(|r| r.app_id == result.app_id);
+    let row_first = row_pos == Some(0);
+    let row_last = row_pos == Some(app.home.results.len().saturating_sub(1));
+    mouse_area(
+        container(
+            row![row_button, trailing]
+                .padding(Padding {
+                    top: 7.0,
+                    right: 12.0,
+                    bottom: 7.0,
+                    left: 12.0,
+                })
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(54.0))
+        .center_y(Length::Fixed(54.0))
+        .style(move |_theme: &iced::Theme| container::Style {
+            background: row_hovered.then_some(iced::Background::Color(Color::from_rgba(
+                1.0, 1.0, 1.0, 0.06,
+            ))),
+            border: focus_ring(
+                row_focused,
+                iced::Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: edge_radius(row_first, row_last, 12.0),
+                },
+            ),
+            ..container::Style::default()
+        }),
     )
-    .width(Length::Fill)
-    .height(Length::Fixed(54.0))
-    .center_y(Length::Fixed(54.0))
-    .style(move |_theme: &iced::Theme| container::Style {
-        border: focus_ring(row_focused, iced::Border::default()),
-        ..container::Style::default()
-    })
+    .on_enter(Message::ResultHoverChanged(Some(result.app_id.clone())))
+    .on_exit(Message::ResultHoverChanged(None))
     .into()
 }
 
@@ -1386,8 +1650,12 @@ fn result_row<'a>(app: &'a App, result: &SearchResult) -> Element<'a, Message> {
 /// with 44 px circles, i.e. 10 px gaps). Discord opens its invite;
 /// the others open their (still scaffolded) panels.
 fn corner_buttons(app: &App) -> Element<'static, Message> {
+    // `.simple-cog*` offsets: 28px sides / 22px bottoms, tightening
+    // to 16px at the ≤640px breakpoint.
+    let inset = if is_narrow(app) { 16.0 } else { 28.0 };
+    let bottom = if is_narrow(app) { 16.0 } else { 22.0 };
     let discord = corner_button(
-        discord_icon(20.0),
+        discord_icon(18.0),
         Message::OpenUrl(DISCORD_URL.to_string()),
         app.focus_target == Some(FocusTarget::CornerDiscord),
     );
@@ -1411,8 +1679,8 @@ fn corner_buttons(app: &App) -> Element<'static, Message> {
         .align_x(Alignment::End)
         .padding(Padding {
             top: 0.0,
-            right: 28.0,
-            bottom: 22.0,
+            right: inset,
+            bottom,
             left: 0.0,
         });
     container(
@@ -1421,8 +1689,8 @@ fn corner_buttons(app: &App) -> Element<'static, Message> {
                 .width(Length::Fill)
                 .align_x(Alignment::End)
                 .padding(Padding {
-                    top: 22.0,
-                    right: 28.0,
+                    top: bottom,
+                    right: inset,
                     bottom: 0.0,
                     left: 0.0,
                 }),
@@ -1447,10 +1715,11 @@ fn corner_button(
         .height(44.0)
         .on_press(message)
         .style(move |_theme: &iced::Theme, status: button::Status| {
-            // `.simple-cog:hover`: lighter glass + accent border.
+            // `.simple-cog` glass: faint white fill, bright rim
+            // border, soft lift shadow; hover lightens both.
             let hovered = is_hovered(status);
             let background = if hovered {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+                Color::from_rgba(1.0, 1.0, 1.0, 0.10)
             } else {
                 Color::from_rgba(1.0, 1.0, 1.0, 0.08)
             };
@@ -1459,7 +1728,11 @@ fn corner_button(
                 border: focus_ring(
                     focused,
                     iced::Border {
-                        color: if hovered { p.accent } else { p.border },
+                        color: if hovered {
+                            p.accent
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.22)
+                        },
                         width: 1.0,
                         radius: 22.0.into(),
                     },
@@ -1486,17 +1759,17 @@ pub fn remove_view(app: &App) -> Element<'_, Message> {
     };
     let shell = column![remove_head(app), body]
         .spacing(0)
-        .width(SHELL_WIDTH)
+        .width(shell_width(app))
         .align_x(Alignment::Start);
     container(shell)
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Center)
         .padding(Padding {
-            top: 140.0,
-            right: 24.0,
-            bottom: 88.0,
-            left: 24.0,
+            top: shell_top_padding(app),
+            right: shell_side_padding(app),
+            bottom: shell_top_padding(app),
+            left: shell_side_padding(app),
         })
         .into()
 }
@@ -1520,19 +1793,14 @@ fn remove_head(app: &App) -> Element<'static, Message> {
         left: 10.0,
     })
     .style(move |_theme: &iced::Theme, status: button::Status| {
-        // `.simple-back:hover`: fg text, lightened border (the
-        // glass override's rgba(255,255,255,.18) wins over accent).
+        // `.simple-back` glass (see settings panel_head).
         let hovered = is_hovered(status);
         button::Style {
-            background: Some(iced::Background::Color(p.surface)),
+            background: Some(theme::glass_fill()),
             border: focus_ring(
                 back_focused,
                 iced::Border {
-                    color: if hovered {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
-                    } else {
-                        p.border
-                    },
+                    color: p.glass_edge,
                     width: 1.0,
                     radius: 8.0.into(),
                 },
@@ -1578,6 +1846,8 @@ fn remove_mode_body<'a>(app: &'a App, flow: &'a RemoveFlow) -> Element<'a, Messa
         "Permanently deletes the game files and its library entry. Cannot be undone.",
         RemoveMode::Full,
         app.focus_target == Some(FocusTarget::RemoveChoice(RemoveMode::Full)),
+        true,
+        false,
     );
     let applist = remove_choice(
         link_icon(22.0),
@@ -1585,18 +1855,13 @@ fn remove_mode_body<'a>(app: &'a App, flow: &'a RemoveFlow) -> Element<'a, Messa
         "Removes the game from your Steam library. The files stay on disk.",
         RemoveMode::AppList,
         app.focus_target == Some(FocusTarget::RemoveChoice(RemoveMode::AppList)),
+        false,
+        true,
     );
     let choices = container(column![full, separator(), applist].spacing(0))
         .width(Length::Fill)
-        .style(move |_theme: &iced::Theme| container::Style {
-            background: Some(iced::Background::Color(p.surface)),
-            border: iced::Border {
-                color: p.border,
-                width: 1.0,
-                radius: 12.0.into(),
-            },
-            ..container::Style::default()
-        });
+        .clip(true)
+        .style(move |_theme: &iced::Theme| theme::card_style(12.0));
     column![
         question,
         container(choices).padding(Padding {
@@ -1682,6 +1947,8 @@ fn remove_confirm_body<'a>(
                             radius: 10.0.into(),
                         },
                     ),
+                    // `.simple-primary`'s warm glow shadow carries
+                    // over to the danger variant in the CSS.
                     shadow: iced::Shadow::default(),
                     text_color: Color::WHITE,
                     ..button::Style::default()
@@ -1718,6 +1985,8 @@ fn remove_choice(
     desc: &'static str,
     mode: RemoveMode,
     focused: bool,
+    first: bool,
+    last: bool,
 ) -> Element<'static, Message> {
     let p = theme::palette();
     let icon_box = container(icon)
@@ -1735,7 +2004,7 @@ fn remove_choice(
             icon_box,
             column![
                 text(title).size(16).color(p.fg),
-                text(desc).size(13).color(p.muted),
+                text(desc).size(13).line_height(1.45).color(p.muted),
             ]
             .spacing(4)
             .width(Length::Fill),
@@ -1761,14 +2030,14 @@ fn remove_choice(
             background: hovered.then_some(iced::Background::Color(p.surface_hover)),
             border: focus_ring(
                 focused,
-                if hovered {
-                    iced::Border {
-                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
-                        width: 1.0,
-                        radius: 0.0.into(),
-                    }
-                } else {
-                    iced::Border::default()
+                iced::Border {
+                    color: if hovered {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if hovered { 1.0 } else { 0.0 },
+                    radius: edge_radius(first, last, 12.0),
                 },
             ),
             shadow: iced::Shadow::default(),
@@ -1810,23 +2079,21 @@ pub(crate) fn secondary_button(
         })
         .height(44.0)
         .style(move |_theme: &iced::Theme, status: button::Status| {
-            // `.simple-secondary:hover`: surface-hover fill,
-            // accent text, glass-override light border.
+            // `.simple-secondary` glass: gradient fill + hairline
+            // edge at rest; hover swaps in the surface-hover tint
+            // and accent text (border stays the glass edge — the
+            // later glass hover rule wins over the accent border).
             let hovered = is_hovered(status);
             button::Style {
-                background: Some(iced::Background::Color(if hovered {
-                    p.surface_hover
+                background: Some(if hovered {
+                    iced::Background::Color(p.surface_hover)
                 } else {
-                    p.surface
-                })),
+                    theme::glass_fill()
+                }),
                 border: focus_ring(
                     focused,
                     iced::Border {
-                        color: if hovered {
-                            Color::from_rgba(1.0, 1.0, 1.0, 0.18)
-                        } else {
-                            p.border
-                        },
+                        color: p.glass_edge,
                         width: 1.0,
                         radius: 10.0.into(),
                     },
@@ -2398,5 +2665,100 @@ mod tests {
         assert_eq!(app.home.pending_search_result, Some(portal()));
         assert_eq!(app.screen, Screen::ProviderFlow);
         assert_eq!(app.focus_target, None);
+    }
+
+    /// Iced 0.14 keeps widget state (text-input focus/cursor) in a
+    /// positional `Tree`: a widget whose ancestors change type or
+    /// position between frames gets its state recreated — for the
+    /// search box that meant losing keyboard focus the moment the
+    /// dropdown opened (120 ms after the last keystroke, just as
+    /// results were about to land). The input's path in the tree
+    /// must therefore be identical with the dropdown closed,
+    /// searching, showing results, and closed again.
+    #[test]
+    fn search_input_keeps_tree_position_across_dropdown_toggles() {
+        use iced::advanced::widget::tree::Tag;
+        use iced::advanced::widget::{Tree, Widget};
+
+        fn text_input_path(tree: &Tree, tag: &Tag) -> Option<Vec<usize>> {
+            fn walk(tree: &Tree, tag: &Tag, path: &mut Vec<usize>) -> Option<Vec<usize>> {
+                if &tree.tag == tag {
+                    return Some(path.clone());
+                }
+                for (index, child) in tree.children.iter().enumerate() {
+                    path.push(index);
+                    if let Some(found) = walk(child, tag, path) {
+                        return Some(found);
+                    }
+                    path.pop();
+                }
+                None
+            }
+            walk(tree, tag, &mut Vec::new())
+        }
+
+        let (_steam_dir, valid_path) = valid_steam_root();
+        let mut app = home_app(valid_path);
+        let _task = app.update(Message::SearchQueryChanged("portal".to_string()));
+        assert!(app.search_input_focused);
+
+        let probe = iced::widget::text_input::<Message, iced::Theme, iced::Renderer>("", "");
+        let input_tag = probe.tag();
+
+        // The tree owns its states, so each view element can drop
+        // as soon as its diff is recorded (the elements borrow
+        // `app`, which the updates below mutate).
+        let mut tree = {
+            let closed = super::view(&app);
+            Tree::new(&closed)
+        };
+        let closed_path =
+            text_input_path(&tree, &input_tag).expect("search input present, dropdown closed");
+
+        // The debounce fires: dropdown opens on the loading row.
+        let _task = app.update(Message::SearchDebounceElapsed(
+            app.home.search_generation,
+            "portal".to_string(),
+        ));
+        assert!(app.home.dropdown_open && app.home.searching);
+        {
+            let loading = super::view(&app);
+            tree.diff(&loading);
+        }
+
+        assert_eq!(
+            text_input_path(&tree, &input_tag).expect("search input present while searching"),
+            closed_path,
+            "opening the dropdown must not move the search input in the widget tree"
+        );
+
+        // Results land.
+        let _task = app.update(Message::SearchFinished(
+            app.home.search_generation,
+            "portal".to_string(),
+            vec![portal()],
+        ));
+        {
+            let results = super::view(&app);
+            tree.diff(&results);
+        }
+        assert_eq!(
+            text_input_path(&tree, &input_tag).expect("search input present with results"),
+            closed_path,
+            "results landing must not move the search input in the widget tree"
+        );
+
+        // Esc closes the dropdown again.
+        let _task = app.update(Message::EscapePressed);
+        assert!(!app.home.dropdown_open);
+        {
+            let escaped = super::view(&app);
+            tree.diff(&escaped);
+        }
+        assert_eq!(
+            text_input_path(&tree, &input_tag).expect("search input present after Esc"),
+            closed_path,
+            "closing the dropdown must not move the search input in the widget tree"
+        );
     }
 }

@@ -53,6 +53,16 @@ fn main() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
         .title("NeoMidra")
         .window(window_settings())
+        // Montserrat (embedded from assets/fonts): the requested
+        // family for all text, pinned as the default font with
+        // its three static weights loaded into the font db.
+        .default_font(iced::Font {
+            family: iced::font::Family::Name("Montserrat"),
+            ..iced::Font::default()
+        })
+        .font(include_bytes!("../../../assets/fonts/Montserrat-Regular.ttf").as_slice())
+        .font(include_bytes!("../../../assets/fonts/Montserrat-SemiBold.ttf").as_slice())
+        .font(include_bytes!("../../../assets/fonts/Montserrat-Bold.ttf").as_slice())
         .theme(theme::SimpleTheme::theme())
         .subscription(App::subscription)
         .run()

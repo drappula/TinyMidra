@@ -40,13 +40,15 @@
 //!   psutil fallback; the 10 s poll and failure copy are mirrored.
 
 use crate::cover;
-use crate::screens::home::{self, SHELL_WIDTH};
+use crate::screens::home;
 use crate::screens::provider_flow::{self, success_color};
 use crate::screens::settings_screen::panel_head;
 use crate::state::{App, FocusTarget, Message, Panel, Toast};
 use crate::theme;
 use iced::futures::StreamExt;
-use iced::widget::{Space, button, column, container, image, row, scrollable, svg, text};
+use iced::widget::{
+    Space, button, column, container, image, mouse_area, row, scrollable, svg, text,
+};
 use iced::{Alignment, Color, Element, Length, Padding, Task};
 use neomidra_core::library::{LibraryGame, Reason, list_games};
 use neomidra_core::online_fix;
@@ -209,7 +211,10 @@ fn find_game(app: &App, app_id: &str) -> Option<LibraryGame> {
 }
 
 fn push_toast(app: &mut App, text: String) {
-    app.toasts.push(Toast { text });
+    app.toasts.push(Toast {
+        text,
+        shown_at: std::time::Instant::now(),
+    });
 }
 
 // ── Message handling ────────────────────────────────────────────────
@@ -255,7 +260,7 @@ fn load_task(app: &App) -> Task<Message> {
 /// generation (panel closed/reopened since the scan spawned) drops
 /// the rows instead of landing on a freshly opened panel whose own
 /// reload is already in flight.
-pub(crate) fn loaded(app: &mut App, generation: u64, games: Vec<LibraryGame>) -> Task<Message> {
+pub(crate) fn loaded(app: &mut App, generation: u64, mut games: Vec<LibraryGame>) -> Task<Message> {
     let current = app.library_generation.load(Ordering::SeqCst);
     if generation != current {
         tracing::debug!(
@@ -264,6 +269,23 @@ pub(crate) fn loaded(app: &mut App, generation: u64, games: Vec<LibraryGame>) ->
         );
         return Task::none();
     }
+    // Python's `_resolve_name` puts the shared game-list (store)
+    // name first, ahead of the ACF/lua-comment fallbacks the core
+    // scan already applied — mirror that here, where the bundled
+    // metadata is available, then re-sort by the resolved names.
+    for game in &mut games {
+        if let Ok(app_id) = game.app_id.parse::<u32>()
+            && let Some(name) = app.metadata.app_name(app_id)
+        {
+            game.name = name;
+        }
+    }
+    games.sort_by(|a, b| {
+        b.ready
+            .cmp(&a.ready)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.app_id.cmp(&b.app_id))
+    });
     let ids: Vec<String> = games.iter().map(|game| game.app_id.clone()).collect();
     app.library.games = Some(games);
     let mut tasks = Vec::new();
@@ -783,21 +805,28 @@ pub fn view(app: &App) -> Element<'_, Message> {
     };
     let shell = column![head, body]
         .spacing(0)
-        .width(SHELL_WIDTH)
+        .width(home::shell_width(app))
         .align_x(Alignment::Start);
     let centered = container(shell)
         .width(Length::Fill)
         .align_x(Alignment::Center)
         .padding(Padding {
-            top: 140.0,
-            right: 24.0,
-            bottom: 88.0,
-            left: 24.0,
+            top: home::shell_top_padding(app),
+            right: home::shell_side_padding(app),
+            bottom: home::shell_top_padding(app),
+            left: home::shell_side_padding(app),
         });
-    scrollable(centered)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    mouse_area(
+        scrollable(centered)
+            .id("library-scroll")
+            .on_scroll(|vp| home::scroll_view_message("library-scroll", vp))
+            .direction(home::slim_scrollbars())
+            .style(home::slim_scrollbar_style)
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_scroll(|delta| home::smooth_wheel_message("library-scroll", delta))
+    .into()
 }
 
 /// The list page: loading copy, empty copy, or the row card.
@@ -805,8 +834,7 @@ fn list_body(app: &App) -> Element<'_, Message> {
     let p = theme::palette();
     let Some(games) = &app.library.games else {
         return row![
-            // Static "…": the CSS spinner's motion has no iced analogue.
-            text("…").color(p.accent).size(16),
+            home::spinner(18.0),
             text("Reading your library…").color(p.fg).size(14),
         ]
         .spacing(12)
@@ -832,15 +860,7 @@ fn list_body(app: &App) -> Element<'_, Message> {
     let card = container(rows)
         .width(Length::Fill)
         .clip(true)
-        .style(move |_theme: &iced::Theme| container::Style {
-            background: Some(iced::Background::Color(p.surface)),
-            border: iced::Border {
-                color: p.border,
-                width: 1.0,
-                radius: 12.0.into(),
-            },
-            ..container::Style::default()
-        });
+        .style(move |_theme: &iced::Theme| theme::card_style(12.0));
     // `.fixes-list { margin-top: 12px }`.
     container(card)
         .width(Length::Fill)
@@ -1124,11 +1144,6 @@ fn row_icon_button(
         .into()
 }
 
-/// `--simple-on-accent` (`#1b1608`): text on the accent fill.
-fn on_accent() -> Color {
-    Color::from_rgb8(0x1b, 0x16, 0x08)
-}
-
 /// A `.simple-primary` button (accent fill, or danger for the remove
 /// confirmation's `is-danger`).
 fn primary_button(
@@ -1140,6 +1155,8 @@ fn primary_button(
     border_color: Color,
     text_color: Color,
 ) -> Element<'static, Message> {
+    let p = theme::palette();
+    let accent_fill = fill == p.accent;
     button(text(label.to_string()).size(14))
         .on_press(message)
         .padding(Padding {
@@ -1151,15 +1168,26 @@ fn primary_button(
         .height(44.0)
         .style(
             move |_theme: &iced::Theme, status: button::Status| button::Style {
-                background: Some(iced::Background::Color(if home::is_hovered(status) {
-                    hover_fill
+                // Accent primaries take the sheen gradient + warm
+                // glow (`.simple-primary`); danger keeps its flat
+                // fill with the same glow shadow.
+                background: Some(if accent_fill {
+                    theme::primary_fill(home::is_hovered(status))
                 } else {
-                    fill
-                })),
+                    iced::Background::Color(if home::is_hovered(status) {
+                        hover_fill
+                    } else {
+                        fill
+                    })
+                }),
                 border: home::focus_ring(
                     focused,
                     iced::Border {
-                        color: border_color,
+                        color: if accent_fill {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                        } else {
+                            border_color
+                        },
                         width: 1.0,
                         radius: 10.0.into(),
                     },
@@ -1185,8 +1213,17 @@ fn prompt_body(app: &App) -> Element<'_, Message> {
         .map(|game| game.app_id.clone())
         .unwrap_or_default();
     column![
-        text(STEAM_CLOSE_MESSAGE).size(14).color(p.muted),
-        container(text(steam_close_explanation(&name)).size(14).color(p.muted)).padding(Padding {
+        text(STEAM_CLOSE_MESSAGE)
+            .size(14)
+            .line_height(1.6)
+            .color(p.muted),
+        container(
+            text(steam_close_explanation(&name))
+                .size(14)
+                .line_height(1.6)
+                .color(p.muted),
+        )
+        .padding(Padding {
             top: 18.0,
             right: 0.0,
             bottom: 0.0,
@@ -1205,7 +1242,7 @@ fn prompt_body(app: &App) -> Element<'_, Message> {
                 p.accent,
                 Color::from_rgb8(0xe4, 0xc7, 0x85),
                 p.accent,
-                on_accent(),
+                p.on_accent,
             ),
         ]),
     ]
@@ -1218,7 +1255,9 @@ fn prompt_body(app: &App) -> Element<'_, Message> {
 fn remove_mode_body(app: &App) -> Element<'_, Message> {
     let p = theme::palette();
     let mut choices = column![].spacing(0);
-    for (index, (mode, title, desc)) in remove_mode_defs().into_iter().enumerate() {
+    let defs = remove_mode_defs();
+    let defs_len = defs.len();
+    for (index, (mode, title, desc)) in defs.into_iter().enumerate() {
         if index > 0 {
             choices = choices.push(home::separator());
         }
@@ -1234,21 +1273,14 @@ fn remove_mode_body(app: &App) -> Element<'_, Message> {
             desc,
             mode,
             app.focus_target == Some(FocusTarget::LibraryRemoveChoice(mode)),
+            index == 0,
+            index + 1 == defs_len,
         ));
     }
-    let card =
-        container(choices)
-            .width(Length::Fill)
-            .clip(true)
-            .style(move |_theme: &iced::Theme| container::Style {
-                background: Some(iced::Background::Color(p.surface)),
-                border: iced::Border {
-                    color: p.border,
-                    width: 1.0,
-                    radius: 12.0.into(),
-                },
-                ..container::Style::default()
-            });
+    let card = container(choices)
+        .width(Length::Fill)
+        .clip(true)
+        .style(move |_theme: &iced::Theme| theme::card_style(12.0));
     column![
         text("Pick how far the removal should go.")
             .size(14)
@@ -1276,6 +1308,8 @@ fn remove_choice(
     desc: &'static str,
     mode: RemoveMode,
     focused: bool,
+    first: bool,
+    last: bool,
 ) -> Element<'static, Message> {
     let p = theme::palette();
     let icon_box = container(icon)
@@ -1293,7 +1327,7 @@ fn remove_choice(
             icon_box,
             column![
                 text(title).size(16).color(p.fg),
-                text(desc).size(13).color(p.muted),
+                text(desc).size(13).line_height(1.45).color(p.muted),
             ]
             .spacing(4)
             .width(Length::Fill),
@@ -1317,14 +1351,14 @@ fn remove_choice(
             background: hovered.then_some(iced::Background::Color(p.surface_hover)),
             border: home::focus_ring(
                 focused,
-                if hovered {
-                    iced::Border {
-                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
-                        width: 1.0,
-                        radius: 0.0.into(),
-                    }
-                } else {
-                    iced::Border::default()
+                iced::Border {
+                    color: if hovered {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if hovered { 1.0 } else { 0.0 },
+                    radius: home::edge_radius(first, last, 12.0),
                 },
             ),
             shadow: iced::Shadow::default(),

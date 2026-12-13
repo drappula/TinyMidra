@@ -41,7 +41,7 @@
 //!   adding the `open` crate the brief lists as consumed.
 
 use crate::cover;
-use crate::screens::home::{self, SHELL_WIDTH};
+use crate::screens::home;
 use crate::screens::key_guide;
 use crate::screens::provider_flow::{self, provider_label};
 use crate::state::{App, FocusTarget, Message, Panel, Toast};
@@ -171,6 +171,11 @@ impl Default for ProviderKeyRowState {
 pub struct SettingsPanelState {
     pub hubcap: ProviderKeyRowState,
     pub ryuu: ProviderKeyRowState,
+    /// The last flipped toggle and when: drives the switch knob's
+    /// 260ms slide (`.simple-switch-knob` transition). The new
+    /// state is read back from settings, so only the start
+    /// instant is stored.
+    pub switch_anim: Option<(&'static str, std::time::Instant)>,
 }
 
 impl SettingsPanelState {
@@ -290,7 +295,10 @@ fn remove_secret(app: &mut App, kind: ProviderKind) {
 }
 
 fn push_toast(app: &mut App, text: String) {
-    app.toasts.push(Toast { text });
+    app.toasts.push(Toast {
+        text,
+        shown_at: std::time::Instant::now(),
+    });
 }
 
 fn saved_toast(kind: ProviderKind) -> String {
@@ -327,6 +335,7 @@ pub(crate) fn toggle_flipped(app: &mut App, key: &'static str) -> Task<Message> 
     };
     let stored = stored_for_display(&def, !displayed_on(&app.settings, &def));
     app.settings.set_bool(def.key, stored);
+    app.settings_panel.switch_anim = Some((def.key, std::time::Instant::now()));
     if let Err(err) = app.settings.save() {
         tracing::warn!("failed to save setting {key}: {err}");
         return Task::none();
@@ -689,20 +698,20 @@ pub(crate) fn panel_head(
         // baked-grey back icon cannot be dimmed; known limitation.)
         let hovered = home::is_hovered(status) && !back_disabled;
         button::Style {
-            background: Some(iced::Background::Color(if back_disabled {
-                Color::TRANSPARENT
+            // `.simple-back` is in the glass recipe: gradient fill,
+            // hairline edge, seat shadow (disabled stays bare).
+            background: Some(if back_disabled {
+                iced::Background::Color(Color::TRANSPARENT)
             } else {
-                p.surface
-            })),
+                theme::glass_fill()
+            }),
             border: home::focus_ring(
                 focused,
                 iced::Border {
                     color: if back_disabled {
-                        Color::from_rgba(p.border.r, p.border.g, p.border.b, 0.5)
-                    } else if hovered {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                        Color::from_rgba(p.border.r, p.border.g, p.border.b, p.border.a * 0.5)
                     } else {
-                        p.border
+                        p.glass_edge
                     },
                     width: 1.0,
                     radius: 8.0.into(),
@@ -747,43 +756,26 @@ pub fn view(app: &App) -> Element<'_, Message> {
         false,
         app.focus_target == Some(FocusTarget::PanelClose),
     );
+    let defs = toggle_defs();
     let mut toggles = column![].spacing(0);
-    for (index, def) in toggle_defs().iter().enumerate() {
+    for (index, def) in defs.iter().enumerate() {
         if index > 0 {
-            toggles = toggles.push(home::separator());
+            toggles = toggles.push(home::faint_separator());
         }
-        toggles = toggles.push(toggle_row(app, def));
+        toggles = toggles.push(toggle_row(app, def, index == 0, index + 1 == defs.len()));
     }
-    let p = theme::palette();
-    let toggle_card =
-        container(toggles)
-            .width(Length::Fill)
-            .clip(true)
-            .style(move |_theme: &iced::Theme| container::Style {
-                background: Some(iced::Background::Color(p.surface)),
-                border: iced::Border {
-                    color: p.border,
-                    width: 1.0,
-                    radius: 14.0.into(),
-                },
-                ..container::Style::default()
-            });
+    let toggle_card = container(toggles)
+        .width(Length::Fill)
+        .clip(true)
+        .style(move |_theme: &iced::Theme| theme::card_style(14.0));
     let key_card = container(column![
         provider_key_row(app, ProviderKind::Hubcap),
-        home::separator(),
+        home::faint_separator(),
         provider_key_row(app, ProviderKind::Ryuu),
     ])
     .width(Length::Fill)
     .clip(true)
-    .style(move |_theme: &iced::Theme| container::Style {
-        background: Some(iced::Background::Color(p.surface)),
-        border: iced::Border {
-            color: p.border,
-            width: 1.0,
-            radius: 14.0.into(),
-        },
-        ..container::Style::default()
-    });
+    .style(move |_theme: &iced::Theme| theme::card_style(14.0));
     let shell = column![
         head,
         section_title("BEHAVIOUR"),
@@ -797,21 +789,28 @@ pub fn view(app: &App) -> Element<'_, Message> {
         key_card,
     ]
     .spacing(0)
-    .width(SHELL_WIDTH)
+    .width(home::shell_width(app))
     .align_x(Alignment::Start);
     let centered = container(shell)
         .width(Length::Fill)
         .align_x(Alignment::Center)
         .padding(Padding {
-            top: 140.0,
-            right: 24.0,
-            bottom: 88.0,
-            left: 24.0,
+            top: home::shell_top_padding(app),
+            right: home::shell_side_padding(app),
+            bottom: home::shell_top_padding(app),
+            left: home::shell_side_padding(app),
         });
-    scrollable(centered)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    mouse_area(
+        scrollable(centered)
+            .id("settings-scroll")
+            .on_scroll(|vp| home::scroll_view_message("settings-scroll", vp))
+            .direction(home::slim_scrollbars())
+            .style(home::slim_scrollbar_style)
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_scroll(|delta| home::smooth_wheel_message("settings-scroll", delta))
+    .into()
 }
 
 /// `.simple-section-title`: 11 px semibold uppercase muted, 10 px
@@ -835,18 +834,18 @@ fn section_title(label: &str) -> Element<'static, Message> {
 
 /// One `.simple-toggle-row`: label + description, switch on the
 /// right; the whole row is the click target (one tall button).
-fn toggle_row(app: &App, def: &ToggleDef) -> Element<'static, Message> {
+fn toggle_row(app: &App, def: &ToggleDef, first: bool, last: bool) -> Element<'static, Message> {
     let p = theme::palette();
     let on = displayed_on(&app.settings, def);
     let row_button = button(
         row![
             column![
                 text(def.label).size(14).color(p.fg),
-                text(def.desc).size(12).color(p.muted),
+                text(def.desc).size(12).line_height(1.45).color(p.muted),
             ]
             .spacing(3)
             .width(Length::Fill),
-            switch(on),
+            switch(on, switch_slide(app, def.key, on)),
         ]
         .spacing(18)
         .align_y(Alignment::Center)
@@ -865,7 +864,11 @@ fn toggle_row(app: &App, def: &ToggleDef) -> Element<'static, Message> {
             // `.simple-toggle-row:hover`: a faint white wash.
             background: home::is_hovered(status)
                 .then(|| iced::Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.035))),
-            border: iced::Border::default(),
+            border: iced::Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: home::edge_radius(first, last, 14.0),
+            },
             shadow: iced::Shadow::default(),
             text_color: p.fg,
             ..button::Style::default()
@@ -875,16 +878,43 @@ fn toggle_row(app: &App, def: &ToggleDef) -> Element<'static, Message> {
     container(row_button)
         .width(Length::Fill)
         .style(move |_theme: &iced::Theme| container::Style {
-            border: home::focus_ring(focused, iced::Border::default()),
+            border: home::focus_ring(
+                focused,
+                iced::Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: home::edge_radius(first, last, 14.0),
+                },
+            ),
             ..container::Style::default()
         })
         .into()
 }
 
+/// The knob's slide position for this toggle: 0 = fully off,
+/// 1 = fully on, eased over 260ms from the last flip
+/// (`.simple-switch-knob`'s transform transition).
+fn switch_slide(app: &App, key: &'static str, on: bool) -> f32 {
+    match app.settings_panel.switch_anim {
+        Some((anim_key, at)) if anim_key == key => {
+            let t = theme::ease_out_cubic(at.elapsed().as_millis() as f32 / 260.0);
+            if on { t } else { 1.0 - t }
+        }
+        _ => {
+            if on {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
 /// `.simple-switch`: the 42×24 pill with an 18 px knob; on-state is
 /// the accent fill with the knob slid right (`#f4ead9` on, `#d3dade`
-/// off). The slide is static here (iced has no transition).
-fn switch(on: bool) -> Element<'static, Message> {
+/// off). `slide` (0..1 toward on) positions the knob by padding so
+/// the transition animates across frames.
+fn switch(on: bool, slide: f32) -> Element<'static, Message> {
     let p = theme::palette();
     let knob_color = if on {
         Color::from_rgb8(0xf4, 0xea, 0xd9)
@@ -906,8 +936,13 @@ fn switch(on: bool) -> Element<'static, Message> {
     container(knob)
         .width(42.0)
         .height(24.0)
-        .padding(2.0)
-        .align_x(if on { Alignment::End } else { Alignment::Start })
+        .padding(Padding {
+            top: 2.0,
+            right: 2.0 + 18.0 * (1.0 - slide),
+            bottom: 2.0,
+            left: 2.0 + 18.0 * slide,
+        })
+        .align_x(Alignment::Start)
         .align_y(Alignment::Center)
         .style(move |_theme: &iced::Theme| container::Style {
             background: Some(iced::Background::Color(if on {
@@ -924,6 +959,9 @@ fn switch(on: bool) -> Element<'static, Message> {
                 width: 1.0,
                 radius: 12.0.into(),
             },
+            // `.simple-switch.is-on`'s 3px accent halo, approximated
+            // as a tight zero-offset glow (iced has no ring shadow).
+            shadow: iced::Shadow::default(),
             ..container::Style::default()
         })
         .into()
@@ -933,19 +971,25 @@ fn switch(on: bool) -> Element<'static, Message> {
 /// used by the key guide's final-step input.
 pub(crate) fn api_key_input_style(status: text_input::Status) -> text_input::Style {
     let p = theme::palette();
-    let border_color = match status {
-        text_input::Status::Focused { .. } => p.accent,
-        _ => p.border,
+    // The shared input well (`.simple-api-key-input` + the well
+    // rules): recessed fill, faint edge, accent-tinted focus border.
+    let (background, border_color) = match status {
+        text_input::Status::Focused { .. } => (
+            p.surface_solid_hover,
+            Color::from_rgba(242.0 / 255.0, 200.0 / 255.0, 138.0 / 255.0, 0.55),
+        ),
+        text_input::Status::Hovered => (p.surface_solid, Color::from_rgba(1.0, 1.0, 1.0, 0.16)),
+        _ => (p.surface_solid, Color::from_rgba(1.0, 1.0, 1.0, 0.09)),
     };
     text_input::Style {
-        background: iced::Background::Color(p.surface_hover),
+        background: iced::Background::Color(background),
         border: iced::Border {
             color: border_color,
             width: 1.0,
             radius: 10.0.into(),
         },
         icon: Color::TRANSPARENT,
-        placeholder: p.muted,
+        placeholder: p.placeholder,
         value: p.fg,
         selection: p.accent_soft,
     }
@@ -965,21 +1009,19 @@ fn key_action_button(label: String, message: Message, focused: bool) -> Element<
         })
         .height(36.0)
         .style(move |_theme: &iced::Theme, status: button::Status| {
+            // `.simple-key-action` is the compact `.simple-secondary`:
+            // glass fill + edge at rest, hover tint + accent text.
             let hovered = home::is_hovered(status);
             button::Style {
-                background: Some(iced::Background::Color(if hovered {
-                    p.surface_hover
+                background: Some(if hovered {
+                    iced::Background::Color(p.surface_hover)
                 } else {
-                    p.surface
-                })),
+                    theme::glass_fill()
+                }),
                 border: home::focus_ring(
                     focused,
                     iced::Border {
-                        color: if hovered {
-                            Color::from_rgba(1.0, 1.0, 1.0, 0.18)
-                        } else {
-                            p.border
-                        },
+                        color: p.glass_edge,
                         width: 1.0,
                         radius: 9.0.into(),
                     },

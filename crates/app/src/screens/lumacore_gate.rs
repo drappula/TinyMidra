@@ -39,8 +39,8 @@ use crate::screens::settings_screen;
 use crate::startup::{UpdateNotice, lc_check_task};
 use crate::state::{App, FocusTarget, Message, Panel, Toast};
 use crate::theme;
-use iced::widget::{button, column, container, row, scrollable, text};
-use iced::{Alignment, Element, Length, Padding, Task};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, text};
+use iced::{Alignment, Color, Element, Length, Padding, Task};
 use neomidra_core::lumacore::{LcStatus, LcVariant, install};
 use neomidra_core::settings::{Settings, data_dir, keys};
 use neomidra_providers::ProviderKind;
@@ -282,6 +282,7 @@ pub(crate) fn probe_finished(app: &mut App, outcomes: Vec<ProbeOutcome>) -> Task
                     "{} key was rejected — open Settings to fix it.",
                     provider_display_name(outcome.provider)
                 ),
+                shown_at: std::time::Instant::now(),
             });
         }
     }
@@ -332,81 +333,99 @@ pub(crate) fn focus_targets(app: &App) -> Vec<FocusTarget> {
 
 /// The self-update notice bar above the body: tag line, Open (the
 /// release page), Dismiss. No persistence — it returns next launch.
+/// The FAQ chevron (`index.html`): down-pointing, rotating 180°
+/// when open — two static paths stand in for the CSS rotation.
+const CHEVRON_DOWN_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='M6 9l6 6 6-6'/></svg>";
+const CHEVRON_UP_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='M6 15l6-6 6 6'/></svg>";
+
+fn faq_chevron(open: bool) -> Element<'static, Message> {
+    static DOWN: std::sync::OnceLock<iced::widget::svg::Handle> = std::sync::OnceLock::new();
+    static UP: std::sync::OnceLock<iced::widget::svg::Handle> = std::sync::OnceLock::new();
+    if open {
+        home::icon(CHEVRON_UP_SVG, &UP, 18.0).into()
+    } else {
+        home::icon(CHEVRON_DOWN_SVG, &DOWN, 18.0).into()
+    }
+}
+
+/// `.simple-notice-close`'s × (`index.html`, stroke-width 1.8).
+const NOTICE_CLOSE_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M6 6l12 12M18 6L6 18'/></svg>";
+
+/// The self-update notice (`.simple-notice`): the available-version
+/// text with a × close, top-center. The text itself is the open
+/// action (the CSS notice has no separate button); the × dismisses.
 pub(crate) fn update_notice_view(app: &App) -> Option<Element<'_, Message>> {
     let notice = app.lumacore.update_notice.as_ref()?;
     let p = theme::palette();
     let focused_open = app.focus_target == Some(FocusTarget::UpdateNoticeOpen);
     let focused_dismiss = app.focus_target == Some(FocusTarget::UpdateNoticeDismiss);
+    static CLOSE_HANDLE: std::sync::OnceLock<iced::widget::svg::Handle> =
+        std::sync::OnceLock::new();
+    let width = app
+        .window_size
+        .map(|size| (size.width - 36.0).clamp(0.0, 520.0))
+        .unwrap_or(520.0);
     Some(
         container(
             row![
-                text(format!("NeoMidra {} is available.", notice.tag))
-                    .size(13)
-                    .font(home::semibold())
-                    .color(p.fg)
-                    .width(Length::Fill),
-                button(text("Open").size(13).font(home::semibold()))
-                    .on_press(Message::OpenUrl(notice.url.clone()))
-                    .padding(Padding {
-                        top: 6.0,
-                        right: 12.0,
-                        bottom: 6.0,
-                        left: 12.0,
-                    })
+                button(
+                    text(format!("NeoMidra {} is available.", notice.tag))
+                        .size(13)
+                        .line_height(1.5)
+                        .color(p.fg)
+                )
+                .on_press(Message::OpenUrl(notice.url.clone()))
+                .padding(0)
+                .width(Length::Fill)
+                .style(move |_theme: &iced::Theme, _status: button::Status| {
+                    button::Style {
+                        background: Some(iced::Background::Color(Color::TRANSPARENT)),
+                        border: home::focus_ring(focused_open, iced::Border::default()),
+                        shadow: iced::Shadow::default(),
+                        text_color: p.fg,
+                        ..button::Style::default()
+                    }
+                }),
+                button(home::icon(NOTICE_CLOSE_SVG, &CLOSE_HANDLE, 14.0))
+                    .on_press(Message::NoticeDismissed)
+                    .width(24.0)
+                    .height(24.0)
+                    .padding(0)
                     .style(move |_theme: &iced::Theme, _status: button::Status| {
                         button::Style {
-                            background: Some(iced::Background::Color(p.accent_soft)),
-                            border: home::focus_ring(
-                                focused_open,
-                                iced::Border {
-                                    color: p.accent,
-                                    width: 1.0,
-                                    radius: 999.0.into(),
-                                },
-                            ),
-                            shadow: iced::Shadow::default(),
-                            text_color: p.accent,
-                            ..button::Style::default()
-                        }
-                    }),
-                button(text("Dismiss").size(13))
-                    .on_press(Message::NoticeDismissed)
-                    .padding(Padding {
-                        top: 6.0,
-                        right: 12.0,
-                        bottom: 6.0,
-                        left: 12.0,
-                    })
-                    .style(move |_theme: &iced::Theme, status: button::Status| {
-                        let hovered = home::is_hovered(status);
-                        button::Style {
-                            background: hovered.then_some(iced::Background::Color(p.surface_hover)),
+                            background: Some(iced::Background::Color(Color::TRANSPARENT)),
                             border: home::focus_ring(
                                 focused_dismiss,
                                 iced::Border {
-                                    color: p.border,
+                                    color: Color::TRANSPARENT,
                                     width: 1.0,
-                                    radius: 999.0.into(),
+                                    radius: 8.0.into(),
                                 },
                             ),
                             shadow: iced::Shadow::default(),
-                            text_color: p.fg,
+                            text_color: p.muted,
                             ..button::Style::default()
                         }
                     }),
             ]
-            .spacing(10)
+            .spacing(14)
             .align_y(Alignment::Center),
         )
-        .padding(12)
-        .width(Length::Fill)
+        .padding(Padding {
+            top: 14.0,
+            right: 16.0,
+            bottom: 14.0,
+            left: 16.0,
+        })
+        .width(Length::Fixed(width))
         .style(move |_theme: &iced::Theme| container::Style {
-            background: Some(iced::Background::Color(p.surface)),
+            background: Some(theme::glass_fill()),
             border: iced::Border {
-                color: p.border,
+                color: p.accent,
                 width: 1.0,
                 radius: 12.0.into(),
             },
+            shadow: iced::Shadow::default(),
             ..container::Style::default()
         })
         .into(),
@@ -433,23 +452,22 @@ pub fn view(app: &App) -> Element<'_, Message> {
             button(
                 row![
                     text(*question)
-                        .size(14)
+                        .size(13)
                         .font(home::semibold())
                         .color(p.fg)
                         .width(Length::Fill),
-                    // The CSS chevron rotates 180° when open; a
-                    // static glyph swap is the iced analogue.
-                    text(if open { "▴" } else { "▾" }).size(13).color(p.muted),
+                    faq_chevron(open),
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center),
             )
             .on_press(Message::LcFaqToggled(index))
             .width(Length::Fill)
+            .height(48.0)
             .padding(Padding {
-                top: 14.0,
+                top: 10.0,
                 right: 16.0,
-                bottom: 14.0,
+                bottom: 10.0,
                 left: 16.0,
             })
             .style(move |_theme: &iced::Theme, status: button::Status| {
@@ -466,31 +484,22 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .spacing(0);
         if open {
             item = item.push(
-                container(text(*answer).size(13).color(p.muted))
+                container(text(*answer).size(13).line_height(1.6).color(p.muted))
                     .width(Length::Fill)
                     .padding(Padding {
-                        top: 2.0,
+                        top: 0.0,
                         right: 16.0,
-                        bottom: 16.0,
+                        bottom: 14.0,
                         left: 16.0,
                     }),
             );
         }
         faq_items = faq_items.push(item);
     }
-    let faq_card =
-        container(faq_items)
-            .width(Length::Fill)
-            .clip(true)
-            .style(move |_theme: &iced::Theme| container::Style {
-                background: Some(iced::Background::Color(p.surface)),
-                border: iced::Border {
-                    color: p.border,
-                    width: 1.0,
-                    radius: 12.0.into(),
-                },
-                ..container::Style::default()
-            });
+    let faq_card = container(faq_items)
+        .width(Length::Fill)
+        .clip(true)
+        .style(move |_theme: &iced::Theme| theme::card_style(12.0));
 
     let installing = app.lumacore.installing;
     let install_focused = app.focus_target == Some(FocusTarget::LumacoreInstall);
@@ -505,28 +514,33 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .font(home::semibold()),
     )
     .padding(Padding {
-        top: 10.0,
+        top: 6.0,
         right: 20.0,
-        bottom: 10.0,
+        bottom: 6.0,
         left: 20.0,
     })
+    .height(44.0)
     .style(
-        move |_theme: &iced::Theme, _status: button::Status| button::Style {
-            background: Some(iced::Background::Color(if installing {
-                p.surface_hover
+        move |_theme: &iced::Theme, status: button::Status| button::Style {
+            background: Some(if installing {
+                iced::Background::Color(p.surface_hover)
             } else {
-                p.accent
-            })),
+                theme::primary_fill(home::is_hovered(status))
+            }),
             border: home::focus_ring(
                 install_focused,
                 iced::Border {
-                    color: p.accent,
+                    color: if installing {
+                        p.border
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                    },
                     width: 1.0,
                     radius: 10.0.into(),
                 },
             ),
             shadow: iced::Shadow::default(),
-            text_color: if installing { p.muted } else { p.bg },
+            text_color: if installing { p.muted } else { p.on_accent },
             ..button::Style::default()
         },
     );
@@ -535,38 +549,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
     let actions = row![
         install_button,
-        button(text("Cancel").size(14))
-            .on_press(Message::ClosePanel)
-            .padding(Padding {
-                top: 10.0,
-                right: 18.0,
-                bottom: 10.0,
-                left: 18.0,
-            })
-            .style(move |_theme: &iced::Theme, status: button::Status| {
-                let hovered = home::is_hovered(status);
-                button::Style {
-                    background: hovered.then_some(iced::Background::Color(p.surface_hover)),
-                    border: home::focus_ring(
-                        cancel_focused,
-                        iced::Border {
-                            color: if hovered { p.accent } else { p.border },
-                            width: 1.0,
-                            radius: 10.0.into(),
-                        },
-                    ),
-                    shadow: iced::Shadow::default(),
-                    text_color: if hovered { p.accent } else { p.fg },
-                    ..button::Style::default()
-                }
-            }),
+        home::secondary_button("Cancel", Message::ClosePanel, cancel_focused),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
 
     let shell = column![
         head,
-        text(INTRO).size(14).color(p.muted),
+        // `.simple-provider-message`: 14px, lh 1.6, muted.
+        text(INTRO).size(14).line_height(1.6).color(p.muted),
         container(faq_card).padding(Padding {
             top: 20.0,
             right: 0.0,
@@ -579,34 +570,41 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .color(p.muted)
         )
         .padding(Padding {
-            top: 16.0,
+            top: 14.0,
             right: 0.0,
             bottom: 0.0,
             left: 0.0,
         }),
         container(actions).padding(Padding {
-            top: 12.0,
+            top: 24.0,
             right: 0.0,
             bottom: 0.0,
             left: 0.0,
         }),
     ]
     .spacing(0)
-    .width(home::SHELL_WIDTH)
+    .width(home::shell_width(app))
     .align_x(Alignment::Start);
     let centered = container(shell)
         .width(Length::Fill)
         .align_x(Alignment::Center)
         .padding(Padding {
-            top: 140.0,
-            right: 24.0,
-            bottom: 88.0,
-            left: 24.0,
+            top: home::shell_top_padding(app),
+            right: home::shell_side_padding(app),
+            bottom: home::shell_top_padding(app),
+            left: home::shell_side_padding(app),
         });
-    scrollable(centered)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    mouse_area(
+        scrollable(centered)
+            .id("lumacore-scroll")
+            .on_scroll(|vp| home::scroll_view_message("lumacore-scroll", vp))
+            .direction(home::slim_scrollbars())
+            .style(home::slim_scrollbar_style)
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_scroll(|delta| home::smooth_wheel_message("lumacore-scroll", delta))
+    .into()
 }
 
 #[cfg(test)]

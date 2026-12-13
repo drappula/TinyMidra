@@ -53,7 +53,7 @@
 //!   Python (the download bridge never writes it).
 
 use crate::cover;
-use crate::screens::home::{self, SHELL_WIDTH};
+use crate::screens::home;
 use crate::state::{App, FocusTarget, Message, Panel, Screen};
 use crate::theme;
 use iced::futures::StreamExt;
@@ -83,12 +83,6 @@ const DISCORD_URL: &str = "https://discord.gg/steamidra";
 /// in the danger tint group. Letter icons are text glyphs (see the
 /// module docs).
 const DOWNLOAD_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#ff4d4f' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='M12 3v12m0 0l-4-4m4 4l4-4M5 19h14'/></svg>";
-
-/// `--simple-on-accent` (`#1b1608`): text on the accent fill. The
-/// palette has no on-accent token.
-fn on_accent() -> Color {
-    Color::from_rgb8(0x1b, 0x16, 0x08)
-}
 
 /// `--simple-success` (`#5fd08a`): the available badge/row tint. The
 /// palette has no success token (the iced theme maps accent-light
@@ -1047,17 +1041,17 @@ pub fn view(app: &App) -> Element<'_, Message> {
     };
     let shell = column![head(app, &title), body]
         .spacing(0)
-        .width(SHELL_WIDTH)
+        .width(home::shell_width(app))
         .align_x(Alignment::Start);
     container(shell)
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Center)
         .padding(Padding {
-            top: 140.0,
-            right: 24.0,
-            bottom: 88.0,
-            left: 24.0,
+            top: home::shell_top_padding(app),
+            right: home::shell_side_padding(app),
+            bottom: home::shell_top_padding(app),
+            left: home::shell_side_padding(app),
         })
         .into()
 }
@@ -1081,15 +1075,12 @@ fn head(app: &App, title: &str) -> Element<'static, Message> {
     .style(move |_theme: &iced::Theme, status: button::Status| {
         let hovered = home::is_hovered(status);
         button::Style {
-            background: Some(iced::Background::Color(p.surface)),
+            // `.simple-back` glass (see settings panel_head).
+            background: Some(theme::glass_fill()),
             border: home::focus_ring(
                 back_focused,
                 iced::Border {
-                    color: if hovered {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
-                    } else {
-                        p.border
-                    },
+                    color: p.glass_edge,
                     width: 1.0,
                     radius: 8.0.into(),
                 },
@@ -1133,24 +1124,21 @@ fn primary_button(label: String, message: Message, focused: bool) -> Element<'st
         })
         .height(44.0)
         .style(move |_theme: &iced::Theme, status: button::Status| {
-            // `.simple-primary:hover` is brightness(1.08) over the
-            // accent; approximated by the lifted accent rgb.
+            // `.simple-primary`: sheen gradient over the accent,
+            // hairline white edge, warm glow shadow; hover lifts
+            // the ramp by brightness(1.08).
             button::Style {
-                background: Some(iced::Background::Color(if home::is_hovered(status) {
-                    Color::from_rgb8(0xe8, 0xc2, 0x72)
-                } else {
-                    p.accent
-                })),
+                background: Some(theme::primary_fill(home::is_hovered(status))),
                 border: home::focus_ring(
                     focused,
                     iced::Border {
-                        color: p.accent,
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
                         width: 1.0,
                         radius: 10.0.into(),
                     },
                 ),
                 shadow: iced::Shadow::default(),
-                text_color: on_accent(),
+                text_color: p.on_accent,
                 ..button::Style::default()
             }
         })
@@ -1242,8 +1230,7 @@ fn searching_body(flow: &ProviderFlowState, kind: ProviderKind) -> Element<'_, M
     let p = theme::palette();
     let status = container(
         row![
-            // Static "…": iced has no rotating spinner widget.
-            text("…").color(p.accent).size(16),
+            home::spinner(18.0),
             text(format!("Searching {}…", provider_label(kind)))
                 .size(14)
                 .color(p.fg),
@@ -1287,31 +1274,22 @@ fn searching_body(flow: &ProviderFlowState, kind: ProviderKind) -> Element<'_, M
 /// Shared with the fixes flow (fix round 1), which passes its own
 /// labels over the identical row chrome.
 pub(crate) fn steps_card(active: u8, labels: [&'static str; 3]) -> Element<'static, Message> {
-    let p = theme::palette();
     let mut rows = column![].spacing(0);
     for (index, label) in labels.iter().enumerate() {
         let number = (index + 1) as u8;
         if number > 1 {
             rows = rows.push(home::separator());
         }
-        rows = rows.push(step_row(number, label, active));
+        rows = rows.push(step_row(number, label, active, index == 0, index + 1 == labels.len()));
     }
     container(rows)
         .width(Length::Fill)
         .clip(true)
-        .style(move |_theme: &iced::Theme| container::Style {
-            background: Some(iced::Background::Color(p.surface)),
-            border: iced::Border {
-                color: p.border,
-                width: 1.0,
-                radius: 12.0.into(),
-            },
-            ..container::Style::default()
-        })
+        .style(move |_theme: &iced::Theme| theme::card_style(12.0))
         .into()
 }
 
-fn step_row(number: u8, label: &str, active: u8) -> Element<'static, Message> {
+fn step_row(number: u8, label: &str, active: u8, first: bool, last: bool) -> Element<'static, Message> {
     let p = theme::palette();
     let is_active = active == number;
     let is_done = active > number;
@@ -1372,6 +1350,11 @@ fn step_row(number: u8, label: &str, active: u8) -> Element<'static, Message> {
     })
     .style(move |_theme: &iced::Theme| container::Style {
         background: is_active.then_some(iced::Background::Color(p.accent_soft)),
+        border: iced::Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: home::edge_radius(first, last, 12.0),
+        },
         ..container::Style::default()
     })
     .into()
@@ -1396,24 +1379,8 @@ fn key_prompt_body<'a>(
             bottom: 14.0,
             left: 16.0,
         })
-        .style(move |_theme: &iced::Theme, status: text_input::Status| {
-            let p = theme::palette();
-            let border_color = match status {
-                text_input::Status::Focused { .. } => p.accent,
-                _ => p.border,
-            };
-            text_input::Style {
-                background: iced::Background::Color(p.surface_hover),
-                border: iced::Border {
-                    color: border_color,
-                    width: 1.0,
-                    radius: 10.0.into(),
-                },
-                icon: Color::TRANSPARENT,
-                placeholder: p.muted,
-                value: p.fg,
-                selection: p.accent_soft,
-            }
+        .style(|_theme: &iced::Theme, status: text_input::Status| {
+            crate::screens::settings_screen::api_key_input_style(status)
         });
     // 0.14 text inputs have no focus callbacks; a press anywhere on
     // the field records that the box owns the keyboard (as the
@@ -1499,29 +1466,18 @@ fn choices_body<'a>(app: &'a App, flow: &'a ProviderFlowState) -> Element<'a, Me
             .into()
     };
     let mut card = column![].spacing(0);
-    for (i, kind) in rank_choices(&flow.attempted, flow.ryuu_status, flow.hubcap_status)
-        .into_iter()
-        .enumerate()
-    {
+    let ranked = rank_choices(&flow.attempted, flow.ryuu_status, flow.hubcap_status);
+    let ranked_len = ranked.len();
+    for (i, kind) in ranked.into_iter().enumerate() {
         if i > 0 {
             card = card.push(home::separator());
         }
-        card = card.push(choice_row(app, flow, kind));
+        card = card.push(choice_row(app, flow, kind, i == 0, i + 1 == ranked_len));
     }
-    let p = theme::palette();
-    let boxed =
-        container(card)
-            .width(Length::Fill)
-            .clip(true)
-            .style(move |_theme: &iced::Theme| container::Style {
-                background: Some(iced::Background::Color(p.surface)),
-                border: iced::Border {
-                    color: p.border,
-                    width: 1.0,
-                    radius: 12.0.into(),
-                },
-                ..container::Style::default()
-            });
+    let boxed = container(card)
+        .width(Length::Fill)
+        .clip(true)
+        .style(move |_theme: &iced::Theme| theme::card_style(12.0));
     column![
         message,
         container(boxed).padding(Padding {
@@ -1549,6 +1505,8 @@ fn choice_row(
     app: &App,
     flow: &ProviderFlowState,
     kind: ProviderKind,
+    first: bool,
+    last: bool,
 ) -> Element<'static, Message> {
     let p = theme::palette();
     let (title, desc) = match kind {
@@ -1607,6 +1565,16 @@ fn choice_row(
         Tint::Danger => danger_soft(),
         Tint::Plain => p.accent_soft,
     };
+    let icon_fg = if disabled {
+        theme::mix(icon_fg, p.bg, 0.4)
+    } else {
+        icon_fg
+    };
+    let icon_bg = if disabled {
+        theme::mix(icon_bg, p.bg, 0.4)
+    } else {
+        icon_bg
+    };
     let icon_el: Element<'static, Message> = match kind {
         ProviderKind::Hubcap => text("H")
             .size(16)
@@ -1638,25 +1606,42 @@ fn choice_row(
             },
             ..container::Style::default()
         });
-    let title_color = if disabled { p.muted } else { p.fg };
+    // The tint classes set the row's text color in CSS and the
+    // title/description inherit it (available → success green,
+    // outdated/missing/free/exhausted → danger); disabled rows
+    // also fade to 60% opacity — mixed toward the backdrop here.
+    let dim = |c: Color| {
+        if disabled {
+            theme::mix(c, p.bg, 0.4)
+        } else {
+            c
+        }
+    };
+    let (title_color, desc_color) = match tint {
+        Tint::Plain => (p.fg, p.muted),
+        _ => (dim(icon_fg), dim(icon_fg)),
+    };
     let mut body_col = column![
         text(title.to_string())
             .size(16)
             .font(home::semibold())
             .color(title_color),
-        text(desc.to_string()).size(13).color(p.muted),
+        text(desc.to_string())
+            .size(13)
+            .line_height(1.45)
+            .color(desc_color),
     ]
     .spacing(4)
     .width(Length::Fill);
     if let Some(badge) = badge {
-        body_col = body_col.push(
-            container(text(badge).size(12).color(icon_fg)).padding(Padding {
-                top: 3.0,
+        body_col = body_col.push(container(text(badge).size(12).color(dim(icon_fg))).padding(
+            Padding {
+                top: 7.0,
                 right: 0.0,
                 bottom: 0.0,
                 left: 0.0,
-            }),
-        );
+            },
+        ));
     }
     let main = button(
         row![icon_box, body_col, home::chevron_icon(18.0)]
@@ -1674,7 +1659,11 @@ fn choice_row(
     .style(
         move |_theme: &iced::Theme, _status: button::Status| button::Style {
             background: Some(iced::Background::Color(row_bg)),
-            border: iced::Border::default(),
+            border: iced::Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: home::edge_radius(first, last, 12.0),
+            },
             shadow: iced::Shadow::default(),
             text_color: p.fg,
             ..button::Style::default()
@@ -1697,7 +1686,14 @@ fn choice_row(
         .width(Length::Fill)
         .style(move |_theme: &iced::Theme| container::Style {
             background: Some(iced::Background::Color(row_bg)),
-            border: home::focus_ring(choice_focused, iced::Border::default()),
+            border: home::focus_ring(
+                choice_focused,
+                iced::Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: home::edge_radius(first, last, 12.0),
+                },
+            ),
             ..container::Style::default()
         })
         .into()
@@ -1733,7 +1729,7 @@ pub(crate) fn get_key_button(kind: ProviderKind, focused: bool) -> Element<'stat
                     },
                 ),
                 shadow: iced::Shadow::default(),
-                text_color: if hovered { on_accent() } else { p.accent },
+                text_color: if hovered { p.on_accent } else { p.accent },
                 ..button::Style::default()
             }
         })
