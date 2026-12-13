@@ -21,5 +21,6 @@
 //! handling to its module here.
 pub mod home;
 pub mod key_guide;
+pub mod library;
 pub mod provider_flow;
 pub mod settings_screen;

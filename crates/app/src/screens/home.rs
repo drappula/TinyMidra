@@ -32,6 +32,7 @@
 
 use crate::cover;
 use crate::screens::key_guide;
+use crate::screens::library as library_screen;
 use crate::screens::provider_flow;
 use crate::screens::settings_screen;
 use crate::state::{App, FocusTarget, Message, Panel, RemoveFlow, RemoveStage, Screen, SearchKind};
@@ -453,6 +454,13 @@ pub(crate) fn escape_pressed(app: &mut App) -> Task<Message> {
         settings_screen::clear_pending_check(app);
         return Task::none();
     }
+    if app.panel == Panel::Library {
+        // Esc clicks the visible Back button, which closes the panel
+        // from every library sub-page (Python's `bindBack`).
+        app.panel = Panel::None;
+        library_screen::panel_closed(app);
+        return Task::none();
+    }
     if app.provider.is_some() {
         return provider_flow::provider_back(app);
     }
@@ -485,6 +493,7 @@ fn focus_targets(app: &App) -> Vec<FocusTarget> {
     match app.panel {
         Panel::Settings => return settings_screen::focus_targets(app),
         Panel::KeyGuide(_) => return key_guide::focus_targets(app),
+        Panel::Library => return library_screen::focus_targets(app),
         Panel::None => {}
         _ => return vec![FocusTarget::PanelClose],
     }
@@ -660,10 +669,7 @@ pub(crate) fn activate_focused(app: &mut App) -> Task<Message> {
         },
         FocusTarget::SearchRemove(app_id) => remove_from_search(app, app_id),
         FocusTarget::CornerDiscord => open_url(DISCORD_URL),
-        FocusTarget::CornerLibrary => {
-            app.panel = Panel::Library;
-            Task::none()
-        }
+        FocusTarget::CornerLibrary => library_screen::opened(app),
         FocusTarget::CornerFixes => {
             app.panel = Panel::Fixes;
             Task::none()
@@ -716,12 +722,29 @@ pub(crate) fn activate_focused(app: &mut App) -> Task<Message> {
             settings_screen::clear_pending_check(app);
             Task::none()
         }
+        FocusTarget::LibraryOnlineFix(app_id) => library_screen::online_fix_clicked(app, app_id),
+        FocusTarget::LibraryInstall(app_id) => library_screen::install_in_steam(app, &app_id),
+        FocusTarget::LibraryPlay(app_id) => library_screen::play_game(app, &app_id),
+        FocusTarget::LibraryRemove(app_id) => library_screen::remove_from_library(app, app_id),
+        FocusTarget::LibraryRemoveChoice(mode) => library_screen::remove_mode_picked(app, mode),
+        FocusTarget::LibraryRemoveYes => library_screen::remove_confirmed(app),
+        FocusTarget::LibraryOnlineFixConfirm => {
+            let app_id = app
+                .library
+                .pending
+                .as_ref()
+                .map(|game| game.app_id.clone())
+                .unwrap_or_default();
+            library_screen::online_fix_steam_close_confirmed(app, app_id)
+        }
+        FocusTarget::LibraryCancel => library_screen::cancel_pressed(app),
         FocusTarget::PanelClose => {
             app.panel = Panel::None;
             app.key_guide_state = None;
             app.guide_key_focused = false;
             app.settings_key_focused = None;
             settings_screen::clear_pending_check(app);
+            library_screen::panel_closed(app);
             Task::none()
         }
     }

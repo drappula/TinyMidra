@@ -17,6 +17,7 @@ neomidra-providers.workspace = true
 reqwest.workspace = true
 tokio = { workspace = true, features = ["time", "rt"] }
 rfd = "0.15"
+sysinfo = "0.30"
 tracing.workspace = true
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }

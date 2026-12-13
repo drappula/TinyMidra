@@ -18,6 +18,7 @@
 
 use crate::screens::home;
 use crate::screens::key_guide::{self, GuideState};
+use crate::screens::library::{self as library_screen, LibraryState};
 use crate::screens::provider_flow::{self, ProviderFlowState};
 use crate::screens::settings_screen::{self, PendingKeyCheck, SettingsPanelState};
 use crate::theme;
@@ -54,7 +55,7 @@ const TRAY_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Overlay panels, mirroring the Simple UI panels in `index.html`.
 // `KeyGuide` carries its provider kind from every entry point
 // (settings rows, provider-flow choices) so the right guide renders;
-// Library/Fixes/Lumacore bodies land in Tasks 25-27.
+// Fixes/Lumacore bodies land in Tasks 26-27.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
@@ -235,6 +236,44 @@ pub enum Message {
     GuideInputFocusChanged(bool),
     /// The wizard's Check/Done button (checks, then Done saves).
     GuideCheckPressed,
+    // Task 25 additions (library panel). Three variants beyond the
+    // brief's list, mirroring Python's task callbacks: the toggle
+    // failure needs its own message (busy-clear + toast, no flip), the
+    // remove task needs a finish to trigger the reload (`onTask`'s
+    // delete_game branch), and the Cancel buttons on the prompt /
+    // remove pages need a handler (confirm Cancel stages back to the
+    // mode page; the others return to the list).
+    /// The Library corner button: open the panel and (re)load the list
+    /// (`LibraryUI.open` in `library_simple.js`).
+    LibraryOpened,
+    /// A `list_games` scan finished; replaces the loading rows.
+    LibraryLoaded(Vec<neomidra_core::library::LibraryGame>),
+    /// A row's Play button (`steam://rungameid/{id}`).
+    PlayGame(String),
+    /// A row's Install button (`steam://install/{id}`).
+    InstallInSteam(String),
+    /// A row's Online Fix button: prompts first when Steam is running,
+    /// toggles directly otherwise.
+    OnlineFixClicked(String),
+    /// The Steam-close prompt's confirm button: back to the list, then
+    /// the toggle task closes Steam and flips the flag.
+    OnlineFixSteamCloseConfirmed(String),
+    /// The toggle task finished: flip just that row from `enabled`.
+    OnlineFixToggled(String, bool),
+    /// The toggle task failed: clear busy, keep the row, toast why.
+    OnlineFixToggleFailed(String, String),
+    /// A row's trash button: open the remove mode page.
+    RemoveFromLibrary(String),
+    /// A remove mode was picked on the mode page.
+    RemoveModePicked(RemoveMode),
+    /// The remove confirmation was accepted.
+    RemoveFromLibraryConfirmed,
+    /// Cancel on the prompt / remove pages: confirm returns to the
+    /// mode page, every other cancel returns to the list.
+    LibraryCancelPressed,
+    /// The library delete task finished (reloads when the pending game
+    /// matches, like `onTask`'s delete_game branch).
+    LibraryRemoveFinished(String, Result<(), String>),
 }
 
 /// A keyboard-focusable element for the custom focus-visible ring.
@@ -279,6 +318,15 @@ pub enum FocusTarget {
     GuideCheckBtn,
     GuideNextBtn,
     GuideCancelBtn,
+    // Task 25 additions (library panel controls):
+    LibraryOnlineFix(String),
+    LibraryInstall(String),
+    LibraryPlay(String),
+    LibraryRemove(String),
+    LibraryRemoveChoice(RemoveMode),
+    LibraryRemoveYes,
+    LibraryOnlineFixConfirm,
+    LibraryCancel,
 }
 
 /// Which network path a search takes first, mirroring the bridge's
@@ -438,6 +486,21 @@ pub struct App {
     pub settings_key_focused: Option<ProviderKind>,
     /// The key-guide input holds real widget focus right now.
     pub guide_key_focused: bool,
+    /// Library panel state (Task 25): loaded rows and the prompt /
+    /// remove sub-pages.
+    pub library: LibraryState,
+    /// Test seam for the Steam-running probe (Task 25): `Some` forces
+    /// the probe result so tests never touch the real process table.
+    pub steam_running_override: Option<bool>,
+    /// Kills every `steam.exe` process before an Online Fix toggle
+    /// writes the flag (Task 25); production is
+    /// `crate::screens::library::kill_steam_processes`, tests record.
+    pub steam_killer: Arc<dyn Fn() + Send + Sync>,
+    /// Library generation token (fix-round pattern): bumped on panel
+    /// open/close, so an Online Fix toggle stream captured under an
+    /// older value drops its late flip/toast instead of landing on a
+    /// freshly opened panel (whose reload already re-read the file).
+    pub library_generation: Arc<AtomicU64>,
 }
 
 impl App {
@@ -498,6 +561,10 @@ impl App {
             key_check_generation: Arc::new(AtomicU64::new(0)),
             settings_key_focused: None,
             guide_key_focused: false,
+            library: LibraryState::default(),
+            steam_running_override: None,
+            steam_killer: Arc::new(library_screen::kill_steam_processes),
+            library_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -565,6 +632,7 @@ impl App {
                 Task::none()
             }
             Message::OpenPanel(Panel::KeyGuide(kind)) => key_guide::open_guide(self, kind),
+            Message::OpenPanel(Panel::Library) => library_screen::opened(self),
             Message::OpenPanel(panel) => {
                 self.panel = panel;
                 Task::none()
@@ -576,6 +644,7 @@ impl App {
                 self.settings_key_focused = None;
                 // Closing a panel abandons its in-flight key check.
                 settings_screen::clear_pending_check(self);
+                library_screen::panel_closed(self);
                 Task::none()
             }
             Message::ToastShown(text) => {
@@ -701,6 +770,29 @@ impl App {
                 key_guide::guide_input_focus_changed(self, focused)
             }
             Message::GuideCheckPressed => key_guide::guide_check_pressed(self),
+            // Task 25 additions: library handling lives in
+            // `screens::library`; these arms only route.
+            Message::LibraryOpened => library_screen::opened(self),
+            Message::LibraryLoaded(games) => library_screen::loaded(self, games),
+            Message::PlayGame(app_id) => library_screen::play_game(self, &app_id),
+            Message::InstallInSteam(app_id) => library_screen::install_in_steam(self, &app_id),
+            Message::OnlineFixClicked(app_id) => library_screen::online_fix_clicked(self, app_id),
+            Message::OnlineFixSteamCloseConfirmed(app_id) => {
+                library_screen::online_fix_steam_close_confirmed(self, app_id)
+            }
+            Message::OnlineFixToggled(app_id, enabled) => {
+                library_screen::online_fix_toggled(self, app_id, enabled)
+            }
+            Message::OnlineFixToggleFailed(app_id, text) => {
+                library_screen::online_fix_toggle_failed(self, app_id, text)
+            }
+            Message::RemoveFromLibrary(app_id) => library_screen::remove_from_library(self, app_id),
+            Message::RemoveModePicked(mode) => library_screen::remove_mode_picked(self, mode),
+            Message::RemoveFromLibraryConfirmed => library_screen::remove_confirmed(self),
+            Message::LibraryCancelPressed => library_screen::cancel_pressed(self),
+            Message::LibraryRemoveFinished(app_id, result) => {
+                library_screen::remove_finished(self, app_id, result)
+            }
         }
     }
 
@@ -788,6 +880,7 @@ impl App {
         let body: Element<'_, Message> = match self.panel {
             Panel::KeyGuide(kind) => key_guide::view(self, kind),
             Panel::Settings => settings_screen::view(self),
+            Panel::Library => library_screen::view(self),
             _ => match self.screen {
                 Screen::FirstRun => {
                     let mut column = column![
@@ -859,7 +952,11 @@ impl App {
             }
             main_column = main_column.push(toasts);
         }
-        if self.panel != Panel::None && !matches!(self.panel, Panel::Settings | Panel::KeyGuide(_))
+        if self.panel != Panel::None
+            && !matches!(
+                self.panel,
+                Panel::Settings | Panel::KeyGuide(_) | Panel::Library
+            )
         {
             // Scaffold placeholder; panel bodies land in later tasks.
             let close_focused = self.focus_target == Some(FocusTarget::PanelClose);
