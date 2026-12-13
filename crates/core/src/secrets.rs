@@ -49,30 +49,62 @@ impl Secrets {
         let entry = keyring_entry();
 
         // (1) OS keyring.
-        if let Some(entry) = &entry {
-            if let Ok(saved) = entry.get_password() {
-                if let Some(key) = decode_key(saved.as_bytes()) {
-                    let _ = save_key_to_file(data_dir, &key);
-                    return Ok(Self { key });
+        match &entry {
+            Some(entry) => match entry.get_password() {
+                Ok(saved) => {
+                    if let Some(key) = decode_key(saved.as_bytes()) {
+                        if let Err(err) = save_key_to_file(data_dir, &key) {
+                            tracing::warn!(
+                                "secrets: could not sync keyring key to file fallback in {}: {err}",
+                                data_dir.display()
+                            );
+                        }
+                        return Ok(Self { key });
+                    }
+                    tracing::debug!("secrets: keyring key undecodable; trying file fallback");
                 }
+                Err(err) => {
+                    tracing::debug!("secrets: keyring lookup failed ({err}); trying file fallback");
+                }
+            },
+            None => {
+                tracing::debug!("secrets: OS keyring entry unavailable; trying file fallback");
             }
         }
 
         // (2) File fallback.
         let path = data_dir.join(KEY_FILE_NAME);
-        if let Ok(raw) = std::fs::read(&path) {
-            if let Some(key) = decode_key(&raw) {
-                return Ok(Self { key });
+        match std::fs::read(&path) {
+            Ok(raw) => {
+                if let Some(key) = decode_key(&raw) {
+                    return Ok(Self { key });
+                }
+                tracing::debug!(
+                    "secrets: key file {} undecodable; generating a new key",
+                    path.display()
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // First run: no key file yet, generation below creates it.
+            }
+            Err(err) => {
+                tracing::debug!(
+                    "secrets: could not read key file {}: {err}; generating a new key",
+                    path.display()
+                );
             }
         }
 
         // (3) Generate a new key and persist it to both stores.
+        tracing::debug!("secrets: generating new master key");
         let generated = XSalsa20Poly1305::generate_key(&mut OsRng);
         let mut key = [0u8; KEY_SIZE];
         key.copy_from_slice(&generated);
         save_key_to_file(data_dir, &key)?;
-        if let Some(entry) = &entry {
-            let _ = entry.set_password(&STANDARD.encode(key));
+        if let Some(entry) = &entry
+            && let Err(err) = entry.set_password(&STANDARD.encode(key))
+        {
+            tracing::debug!("secrets: could not store generated key in OS keyring: {err}");
         }
         Ok(Self { key })
     }
@@ -145,17 +177,22 @@ fn apply_file_permissions(path: &Path) {
 
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
-    // FILE_ATTRIBUTE_HIDDEN; failures are ignored, as in Python.
-    unsafe {
-        let _ = SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_HIDDEN);
+    // FILE_ATTRIBUTE_HIDDEN; failures are logged and ignored, as in Python.
+    if let Err(err) = unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_HIDDEN) } {
+        tracing::debug!("secrets: could not hide key file {}: {err}", path.display());
     }
 }
 
 #[cfg(unix)]
 fn apply_file_permissions(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    // Owner read/write only, as in Python; failures are ignored.
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    // Owner read/write only, as in Python; failures are logged and ignored.
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        tracing::debug!(
+            "secrets: could not restrict key file {} permissions: {err}",
+            path.display()
+        );
+    }
 }
 
 #[cfg(not(any(windows, unix)))]

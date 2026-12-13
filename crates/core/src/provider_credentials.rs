@@ -570,7 +570,12 @@ fn export_plaintext(root: &Path, plaintext: &[u8]) -> Result<(), SyncError> {
                 .and_then(|bytes| unprotect(&bytes).ok())
             {
                 Some(previous) if previous == plaintext => return Ok(()),
-                _ => tracing::debug!("Replacing undecryptable LumaCore credential export"),
+                _ => {
+                    tracing::debug!(
+                        "Replacing stale or unreadable LumaCore credential export at {}",
+                        target.display()
+                    )
+                }
             }
         }
     }
@@ -689,6 +694,10 @@ pub fn sync_provider_credentials(steam_path: &Path, settings: &Settings) -> Resu
     if output != text {
         atomic_write(&config_path, output.as_bytes())?;
     }
+    tracing::debug!(
+        "LumaCore provider configuration synchronized (lumacore.toml rewritten={})",
+        output != text
+    );
     Ok(())
 }
 

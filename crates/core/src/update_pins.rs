@@ -214,6 +214,10 @@ fn install_with_exclusions(steam_path: &Path, excluded: &HashSet<String>) -> std
 pub fn migrate_override_format(steam_path: &Path) -> bool {
     let target = override_path(steam_path);
     if !target.exists() {
+        tracing::debug!(
+            "update_prompt_override.migrate: no override at {}; nothing to migrate",
+            target.display()
+        );
         return false;
     }
     let text = match std::fs::read_to_string(&target) {
@@ -233,6 +237,10 @@ pub fn migrate_override_format(steam_path: &Path) -> bool {
         && text.contains("should_keep_pin(depot_id) and original_setManifestid");
     let has_old_name = text.contains("pinned_depots") && !text.contains("auto_update_depots");
     if !is_old && !has_old_name {
+        tracing::debug!(
+            "update_prompt_override.migrate: {} is already in the new format",
+            target.display()
+        );
         return false;
     }
     tracing::info!("Migrating old-format 00_LetUpdate_override.lua to new template");
@@ -311,12 +319,8 @@ fn decode_lua_bytes(bytes: &[u8]) -> String {
     }
 }
 
-fn read_lua_text(path: &Path) -> Option<String> {
-    read_lua_text_result(path).ok()
-}
-
-/// [`read_lua_text`] with the underlying IO error surfaced, for the
-/// apply path which records failures in the outcome.
+/// Read a Lua file with the underlying IO error surfaced, for callers
+/// (discovery, the apply path) that log or record failures.
 pub(crate) fn read_lua_text_result(path: &Path) -> std::io::Result<String> {
     Ok(decode_lua_bytes(&std::fs::read(path)?))
 }
@@ -535,8 +539,12 @@ fn lua_candidates(root: &Path) -> Vec<PathBuf> {
     };
     let path_key = |p: &Path| p.to_string_lossy().to_lowercase();
 
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::debug!("update_pins: could not list {}: {err}", root.display());
+            return Vec::new();
+        }
     };
     let entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
 
@@ -549,8 +557,13 @@ fn lua_candidates(root: &Path) -> Vec<PathBuf> {
 
     let mut nested: Vec<PathBuf> = Vec::new();
     for dir in entries.iter().filter(|p| p.is_dir()) {
-        if let Ok(sub) = std::fs::read_dir(dir) {
-            nested.extend(sub.flatten().map(|e| e.path()).filter(|p| is_lua_file(p)));
+        match std::fs::read_dir(dir) {
+            Ok(sub) => {
+                nested.extend(sub.flatten().map(|e| e.path()).filter(|p| is_lua_file(p)));
+            }
+            Err(err) => {
+                tracing::debug!("update_pins: could not list {}: {err}", dir.display());
+            }
         }
     }
     nested.sort_by(|a, b| path_key(a).cmp(&path_key(b)));
@@ -575,9 +588,17 @@ struct DiscoveredGame {
 /// the same app.
 fn discover_games(steam_path: &Path) -> Vec<DiscoveredGame> {
     let Some(root) = stplugin_root(steam_path) else {
+        tracing::debug!(
+            "update_pins: no stplug-in root under {} (empty or not a directory)",
+            steam_path.display()
+        );
         return Vec::new();
     };
     if !root.is_dir() {
+        tracing::debug!(
+            "update_pins: stplug-in dir {} does not exist; no pinned games",
+            root.display()
+        );
         return Vec::new();
     }
     let mut seen: HashSet<String> = HashSet::new();
@@ -586,15 +607,31 @@ fn discover_games(steam_path: &Path) -> Vec<DiscoveredGame> {
         if !looks_like_game_lua(&path) {
             continue;
         }
-        let Some(text) = read_lua_text(&path) else {
-            continue;
+        let text = match read_lua_text_result(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                tracing::debug!("update_pins: could not read {}: {err}", path.display());
+                continue;
+            }
         };
         let app_id = app_id_from_lua(&path, &text);
-        if app_id.is_empty() || seen.contains(&app_id) {
+        if app_id.is_empty() {
+            tracing::debug!("update_pins: no app id in {}; skipping", path.display());
+            continue;
+        }
+        if seen.contains(&app_id) {
+            tracing::debug!(
+                "update_pins: duplicate lua for app {app_id} at {}; first file wins",
+                path.display()
+            );
             continue;
         }
         let (active, commented) = count_pins(&text);
         if active == 0 && commented == 0 {
+            tracing::debug!(
+                "update_pins: no setManifestid pins in {}; skipping",
+                path.display()
+            );
             continue;
         }
         let pin_depots: HashSet<String> = text.lines().filter_map(pin_depot).collect();
@@ -688,6 +725,11 @@ struct ApplyOutcome {
 /// Failures are logged and recorded in the returned errors; disk
 /// contents are identical to the previous log-and-skip behaviour.
 fn apply_selection(steam_path: &Path, allowed: &HashSet<String>) -> ApplyOutcome {
+    tracing::debug!(
+        "update_pins: applying allow-update selection ({} allowed) under {}",
+        allowed.len(),
+        steam_path.display()
+    );
     let games = discover_games(steam_path);
     let mut changed_games = 0;
     let mut changed_lines = 0;
@@ -709,6 +751,10 @@ fn apply_selection(steam_path: &Path, allowed: &HashSet<String>) -> ApplyOutcome
         if changed > 0 && new_text != text {
             match crate::fs_atomic::write_atomic(&game.path, new_text.as_bytes()) {
                 Ok(()) => {
+                    tracing::debug!(
+                        "update_pins: rewrote pins in {} ({changed} line(s))",
+                        game.path.display()
+                    );
                     changed_games += 1;
                     changed_lines += changed;
                 }
@@ -774,11 +820,20 @@ fn apply_selection(steam_path: &Path, allowed: &HashSet<String>) -> ApplyOutcome
 /// `{ ok: false, target_found: false, .. }` (Python's result dict).
 pub fn set_game_allow_update(steam_path: &Path, app_id: &str, allow: bool) -> AllowUpdateOutcome {
     let target = app_id.trim();
+    tracing::debug!(
+        "update_pins: set_game_allow_update app={target} allow={allow} under {}",
+        steam_path.display()
+    );
     if !is_digits(target) {
+        tracing::debug!("update_pins: invalid app id {target:?}; no-op");
         return AllowUpdateOutcome::not_found(target);
     }
     let games = discover_games(steam_path);
     if !games.iter().any(|game| game.app_id == target) {
+        tracing::debug!(
+            "update_pins: no pinned lua for app {target} under {}; no-op",
+            steam_path.display()
+        );
         return AllowUpdateOutcome::not_found(target);
     }
     let mut selected: HashSet<String> = games
@@ -820,9 +875,11 @@ pub fn apply_new_game_update_default(
 ) -> AllowUpdateOutcome {
     let target = app_id.trim();
     if !is_digits(target) {
+        tracing::debug!("update_pins: new-game default: invalid app id {target:?}; no-op");
         return AllowUpdateOutcome::not_found(target);
     }
     if !enabled {
+        tracing::debug!("update_pins: new-game default disabled for app {target}; no-op");
         return AllowUpdateOutcome::disabled(target);
     }
     set_game_allow_update(steam_path, app_id, true)

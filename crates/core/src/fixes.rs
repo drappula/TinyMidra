@@ -200,7 +200,9 @@ impl std::error::Error for FixError {}
 async fn emit(events: &tokio::sync::mpsc::Sender<FixStage>, stage: FixStage) {
     // A dropped receiver means the panel is gone; Python's emit logs
     // and continues, and so does this.
-    let _ = events.send(stage).await;
+    if events.send(stage).await.is_err() {
+        tracing::debug!("fixes: stage dropped (panel gone)");
+    }
 }
 
 /// Emit the terminal `Error` stage and return the matching error.
@@ -282,13 +284,40 @@ fn index_disk_path(data_dir: &Path) -> PathBuf {
 
 /// Python `_load_disk_index`: `(fetched_at, entries)` or `None`.
 fn load_disk_index(data_dir: &Path) -> Option<(f64, HashMap<String, Value>)> {
-    let text = fs::read_to_string(index_disk_path(data_dir)).ok()?;
-    let parsed: Value = serde_json::from_str(&text).ok()?;
+    let disk_path = index_disk_path(data_dir);
+    let text = match fs::read_to_string(&disk_path) {
+        Ok(text) => text,
+        // No cache file yet is the first-run shape, not a failure.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::debug!(
+                "fixes: could not read disk index {}: {err}",
+                disk_path.display()
+            );
+            return None;
+        }
+    };
+    let parsed: Value = match serde_json::from_str(&text) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            tracing::debug!(
+                "fixes: disk index {} unparseable: {err}",
+                disk_path.display()
+            );
+            return None;
+        }
+    };
     let fetched_at = parsed
         .get("fetched_at")
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
-    let entries = parsed.get("entries")?.as_object()?;
+    let Some(entries) = parsed.get("entries").and_then(Value::as_object) else {
+        tracing::debug!(
+            "fixes: disk index {} has no entries object",
+            disk_path.display()
+        );
+        return None;
+    };
     let clean = entries
         .iter()
         .filter(|(_, value)| value.is_object())
@@ -319,20 +348,47 @@ fn save_disk_index(data_dir: &Path, entries: &HashMap<String, Value>) {
 /// values dropped; a non-object document yields an empty map; any
 /// transport/parse failure yields `None`.
 async fn fetch_index() -> Option<HashMap<String, Value>> {
-    let client = reqwest::Client::builder()
+    let client = match reqwest::Client::builder()
         .user_agent(BROWSER_UA)
         .timeout(Duration::from_secs(20))
         .build()
-        .ok()?;
-    let response = client.get(INDEX_URL).send().await.ok()?;
-    let parsed: Value = response.error_for_status().ok()?.json().await.ok()?;
+    {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::debug!("fixes: index HTTP client failed to build: {err}");
+            return None;
+        }
+    };
+    let response = match client.get(INDEX_URL).send().await {
+        Ok(response) => response,
+        Err(err) => {
+            tracing::debug!("fixes: index request failed: {err}");
+            return None;
+        }
+    };
+    let parsed: Value = match response.error_for_status() {
+        Ok(response) => match response.json().await {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::debug!("fixes: index payload not JSON: {err}");
+                return None;
+            }
+        },
+        Err(err) => {
+            tracing::debug!("fixes: index request not successful: {err}");
+            return None;
+        }
+    };
     match parsed {
         Value::Object(map) => Some(
             map.into_iter()
                 .filter(|(_, value)| value.is_object())
                 .collect(),
         ),
-        _ => Some(HashMap::new()),
+        _ => {
+            tracing::debug!("fixes: index document is not an object; treating as empty");
+            Some(HashMap::new())
+        }
     }
 }
 
@@ -341,18 +397,39 @@ async fn fetch_index() -> Option<HashMap<String, Value>> {
 /// the fetch fails (Python's stale-while-revalidate, minus the
 /// background refresh thread).
 async fn load_index(ctx: &FixesCtx) -> HashMap<String, Value> {
+    tracing::debug!(
+        "fixes: loading index (disk cache under {})",
+        ctx.data_dir.display()
+    );
     let disk = load_disk_index(&ctx.data_dir);
     if let Some((fetched_at, entries)) = &disk {
         if now_unix_secs() - fetched_at < INDEX_TTL_SECS {
+            tracing::debug!(
+                "fixes: index served from fresh disk cache ({} entries)",
+                entries.len()
+            );
             return entries.clone();
         }
     }
     match fetch_index().await {
         Some(fresh) => {
+            tracing::debug!("fixes: index refetched ({} entries)", fresh.len());
             save_disk_index(&ctx.data_dir, &fresh);
             fresh
         }
-        None => disk.map(|(_, entries)| entries).unwrap_or_default(),
+        None => match disk {
+            Some((_, entries)) => {
+                tracing::warn!(
+                    "fixes: index refetch failed; serving stale disk cache ({} entries)",
+                    entries.len()
+                );
+                entries
+            }
+            None => {
+                tracing::warn!("fixes: index refetch failed and no disk cache available");
+                HashMap::new()
+            }
+        },
     }
 }
 
@@ -417,6 +494,10 @@ async fn wait_ready(
     timeout_message: &str,
     expect: Option<&HashMap<String, String>>,
 ) -> Result<(), FixError> {
+    tracing::debug!(
+        "fixes: waiting for app {app_id} to report ready (expect_pins={})",
+        expect.map_or(0, HashMap::len)
+    );
     let deadline = Instant::now() + ctx.wait_timeout;
     loop {
         if cancel.is_cancelled() {
@@ -706,9 +787,14 @@ async fn collect_manifests(
             raws.push((key, bytes));
         }
     }
+    tracing::debug!("fixes: collecting manifests from {} bundle(s)", urls.len());
     let mut raws: Vec<((String, String), Vec<u8>)> = Vec::new();
     for url in urls {
         if cancel.is_cancelled() {
+            tracing::debug!(
+                "fixes: manifest collection cancelled with {} manifest(s) so far",
+                raws.len()
+            );
             return raws;
         }
         let Some(data) = download_bytes(url, cancel, None).await else {
@@ -720,8 +806,14 @@ async fn collect_manifests(
         if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(&data)) {
             is_zip = true;
             for idx in 0..archive.len() {
-                let Ok(mut entry) = archive.by_index(idx) else {
-                    continue;
+                let mut entry = match archive.by_index(idx) {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        tracing::debug!(
+                            "fixes: skipping unreadable zip member {idx} of {url}: {err}"
+                        );
+                        continue;
+                    }
                 };
                 if entry.is_dir() || !entry.name().to_lowercase().ends_with(".manifest") {
                     continue;
@@ -775,6 +867,10 @@ fn read_valid_manifest(path: &Path, depot: &str, gid: &str) -> bool {
 fn publish_manifest(dir: &Path, raw: &[u8], depot: &str, gid: &str) -> bool {
     let target = dir.join(format!("{depot}_{gid}.manifest"));
     if read_valid_manifest(&target, depot, gid) {
+        tracing::debug!(
+            "fixes: manifest {depot}_{gid} already published at {}",
+            target.display()
+        );
         return true;
     }
     if let Err(err) = fs::create_dir_all(dir) {
@@ -1067,10 +1163,15 @@ fn lua_pin_paths(ctx: &FixesCtx, app_id: &str) -> Vec<PathBuf> {
         paths.push(primary.join("config").join("stplug-in").join(&file));
     }
     paths.push(ctx.data_dir.join("saved_lua").join(&file));
-    if let Ok(cwd) = std::env::current_dir() {
-        let cwd_path = cwd.join("saved_lua").join(&file);
-        if !paths.contains(&cwd_path) {
-            paths.push(cwd_path);
+    match std::env::current_dir() {
+        Ok(cwd) => {
+            let cwd_path = cwd.join("saved_lua").join(&file);
+            if !paths.contains(&cwd_path) {
+                paths.push(cwd_path);
+            }
+        }
+        Err(err) => {
+            tracing::debug!("fixes: cwd lookup failed ({err}); cwd saved_lua candidate skipped");
         }
     }
     paths
@@ -1081,12 +1182,19 @@ fn lua_pin_paths(ctx: &FixesCtx, app_id: &str) -> Vec<PathBuf> {
 /// `install_lua_to_steam` copy step is providers-side and deferred
 /// (see module docs).
 fn apply_pins(ctx: &FixesCtx, app_id: &str, manifest_map: &HashMap<String, String>) -> usize {
+    tracing::debug!(
+        "fixes: applying pins for app {app_id} ({} depot(s))",
+        manifest_map.len()
+    );
     for path in lua_pin_paths(ctx, app_id) {
         if !path.is_file() {
             continue;
         }
         match write_manifest_pins_to_lua(&path, manifest_map) {
-            Ok(pinned) => return pinned,
+            Ok(pinned) => {
+                tracing::debug!("fixes: pinned {pinned} depot(s) into {}", path.display());
+                return pinned;
+            }
             Err(err) => {
                 tracing::warn!("fixes: pinning {} failed: {err}", path.display());
                 continue;
@@ -1125,6 +1233,7 @@ fn clear_acf_error_state(ctx: &FixesCtx, app_id: &str) {
         })
         .find(|path| path.is_file());
     let Some(acf_path) = acf_path else {
+        tracing::debug!("fixes: no ACF found for {app_id}; ACF error-state clear skipped");
         return;
     };
     let outcome = (|| -> Result<bool, String> {
@@ -1158,10 +1267,18 @@ fn clear_acf_error_state(ctx: &FixesCtx, app_id: &str) {
             .and_then(|v| v.as_str())
             .map(str::to_string)
         {
-            if let Ok(flags) = flags_text.trim().parse::<i64>() {
-                if flags & 16 != 0 {
-                    set_acf_field(state, "StateFlags", &(flags & !16).to_string());
-                    patched = true;
+            match flags_text.trim().parse::<i64>() {
+                Ok(flags) => {
+                    if flags & 16 != 0 {
+                        set_acf_field(state, "StateFlags", &(flags & !16).to_string());
+                        patched = true;
+                    }
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        "fixes: StateFlags {flags_text:?} unparseable in {}; leaving it alone",
+                        acf_path.display()
+                    );
                 }
             }
         }
@@ -1212,12 +1329,20 @@ fn find_downloaded(name: &str, dir: &Path) -> Option<PathBuf> {
             .unwrap_or_default();
         !PARTIAL_SUFFIXES.contains(&ext.as_str())
     };
-    let entries: Vec<PathBuf> = fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file() && not_partial(path))
-        .collect();
+    let entries: Vec<PathBuf> = match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file() && not_partial(path))
+            .collect(),
+        Err(err) => {
+            tracing::debug!(
+                "fixes: could not list downloads dir {}: {err}",
+                dir.display()
+            );
+            return None;
+        }
+    };
     for item in &entries {
         let found = item.file_name().map(|n| n.to_string_lossy().to_lowercase());
         if found.as_deref() == Some(wanted.as_str()) {
@@ -1268,6 +1393,10 @@ async fn wait_manual_file(
                     }
                     // Python pops the supplied path and ignores it
                     // when it is not a file; keep waiting.
+                    tracing::debug!(
+                        "fixes: ignoring supplied path {} (not a file)",
+                        path.display()
+                    );
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
@@ -1291,7 +1420,12 @@ async fn wait_manual_file(
                 _ = cancel.cancelled() => return None,
                 supplied = supply.recv() => match supplied {
                     Some(path) if path.is_file() => return Some(path),
-                    Some(_) => {}
+                    Some(path) => {
+                        tracing::debug!(
+                            "fixes: ignoring supplied path {} (not a file)",
+                            path.display()
+                        );
+                    }
                     None => supply_open = false,
                 },
                 _ = tokio::time::sleep(poll_interval) => {}
@@ -1336,6 +1470,10 @@ fn extract_zip<R: Read + Seek>(
     for idx in 0..archive.len() {
         let mut entry = archive.by_index(idx).map_err(|err| err.to_string())?;
         let Some(rel) = entry.enclosed_name() else {
+            tracing::warn!(
+                "fixes: skipping unsafe zip member {:?} (absolute or parent-traversing path)",
+                entry.name()
+            );
             continue;
         };
         let target = dest.join(&rel);
@@ -1474,8 +1612,10 @@ pub async fn apply_fix(
     if app_id.is_empty() || !app_id.bytes().all(|b| b.is_ascii_digit()) {
         // Python drops invalid ids silently at the bridge layer
         // (fixes_bridge.py:703-706); no stage is emitted.
+        tracing::debug!("fixes: apply_fix called with invalid app id {app_id:?}; dropping");
         return Err(FixError::Failed("Invalid app id".to_string()));
     }
+    tracing::debug!("fixes: apply_fix starting for app {app_id}");
     let index = load_index(ctx).await;
     let Some(raw_entry) = index.get(app_id) else {
         return Err(fail(
@@ -1597,7 +1737,14 @@ pub async fn apply_fix(
             };
             apply_pins(ctx, app_id, &manifest_map);
             for root in &ctx.steam_paths {
-                crate::update_pins::set_game_allow_update(root, app_id, false);
+                let outcome = crate::update_pins::set_game_allow_update(root, app_id, false);
+                if !outcome.ok {
+                    tracing::debug!(
+                        "fixes: locking manifests for app {app_id} under {} reported {} error(s)",
+                        root.display(),
+                        outcome.errors.len()
+                    );
+                }
             }
         }
     }
@@ -1774,7 +1921,12 @@ pub async fn apply_fix(
         }
         merge_tree(&staging, &game_dir)
     })();
-    let _ = fs::remove_dir_all(&staging);
+    if let Err(err) = fs::remove_dir_all(&staging) {
+        tracing::debug!(
+            "fixes: could not remove staging dir {}: {err}",
+            staging.display()
+        );
+    }
     match outcome {
         Ok(written) => {
             tracing::info!(

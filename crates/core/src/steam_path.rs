@@ -70,15 +70,50 @@ pub fn find(settings: &Settings) -> Option<PathBuf> {
 /// otherwise the first registry lookup whose value validates, read
 /// lazily in [`REGISTRY_LOOKUPS`] order, otherwise `None`.
 pub(crate) fn find_with<R: RegistryReader>(saved: Option<PathBuf>, reader: &R) -> Option<PathBuf> {
-    if let Some(saved) = saved.filter(|p| validate(p)) {
-        return Some(saved);
+    match saved {
+        Some(saved) if validate(&saved) => {
+            tracing::debug!("steam_path: using saved Steam path {}", saved.display());
+            return Some(saved);
+        }
+        Some(saved) => {
+            tracing::debug!(
+                "steam_path: saved Steam path {} does not validate; trying registry",
+                saved.display()
+            );
+        }
+        None => {
+            tracing::debug!("steam_path: no saved Steam path; trying registry");
+        }
     }
     for lookup in REGISTRY_LOOKUPS {
         match reader.read(lookup) {
-            Some(candidate) if validate(&candidate) => return Some(candidate),
-            _ => continue,
+            Some(candidate) if validate(&candidate) => {
+                tracing::debug!(
+                    "steam_path: registry candidate {} validates",
+                    candidate.display()
+                );
+                return Some(candidate);
+            }
+            Some(candidate) => {
+                tracing::debug!(
+                    "steam_path: registry candidate {} ({:?} {} {}) does not validate",
+                    candidate.display(),
+                    lookup.hive,
+                    lookup.key,
+                    lookup.value
+                );
+            }
+            None => {
+                tracing::debug!(
+                    "steam_path: no value at {:?} {} {}",
+                    lookup.hive,
+                    lookup.key,
+                    lookup.value
+                );
+            }
         }
     }
+    tracing::debug!("steam_path: no valid Steam path found");
     None
 }
 
@@ -95,9 +130,17 @@ pub fn libraries(steam_path: &Path) -> Vec<PathBuf> {
         None => return result,
     };
     for candidate in folders {
+        if !candidate.is_dir() {
+            tracing::debug!(
+                "steam_path: libraryfolders entry {} is not a directory; skipping",
+                candidate.display()
+            );
+            continue;
+        }
         // First spelling wins: `candidate` is pushed verbatim, only its
-        // normalized key is remembered.
-        if candidate.is_dir() && seen.insert(dedupe_key(&candidate)) {
+        // normalized key is remembered. (Duplicates — entry 0 naming
+        // the primary root itself — are the expected case, not logged.)
+        if seen.insert(dedupe_key(&candidate)) {
             result.push(candidate);
         }
     }
@@ -157,6 +200,10 @@ fn read_libraryfolders(steam_path: &Path) -> Option<Vec<PathBuf>> {
                 }
                 // Parseable but no libraryfolders table: try the next
                 // candidate location rather than shadowing it.
+                tracing::debug!(
+                    "steam_path: no libraryfolders table in {}; trying next candidate",
+                    path.display()
+                );
             }
             Err(err) => {
                 tracing::warn!("Failed to parse {}: {err}", path.display());

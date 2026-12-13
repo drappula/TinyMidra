@@ -78,8 +78,10 @@ pub struct PreserverHandle {
 impl Drop for PreserverHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::warn!("preserver: watcher thread panicked while stopping");
         }
     }
 }
@@ -194,6 +196,10 @@ pub fn backup_manifests(steam_paths: &[PathBuf], staging_dir: &Path) {
     }
     for dir in depotcache_candidates(steam_paths) {
         if !dir.is_dir() {
+            tracing::debug!(
+                "preserver: depotcache {} missing; backup skipped",
+                dir.display()
+            );
             continue;
         }
         let entries = match std::fs::read_dir(&dir) {
@@ -214,6 +220,10 @@ pub fn backup_manifests(steam_paths: &[PathBuf], staging_dir: &Path) {
             };
             let dest = staging_dir.join(file_name);
             if dest.is_file() {
+                tracing::debug!(
+                    "preserver: staged copy already exists for {}; keeping it",
+                    path.display()
+                );
                 continue;
             }
             match std::fs::copy(&path, &dest) {
@@ -285,6 +295,10 @@ fn restore_inner(deleted_path: &Path, staging: &Path) -> std::io::Result<bool> {
         // Some watcher events fire on rename / temporary deletes that
         // complete before we reach this line. If the file is back,
         // leave it.
+        tracing::debug!(
+            "restore_manifest: {} is back on disk; nothing to restore",
+            deleted_path.display()
+        );
         return Ok(false);
     }
     if !staging.is_dir() {
@@ -295,6 +309,10 @@ fn restore_inner(deleted_path: &Path, staging: &Path) -> std::io::Result<bool> {
         return Ok(false);
     }
     let Some(file_name) = deleted_path.file_name() else {
+        tracing::debug!(
+            "restore_manifest: {} has no file name; skipping",
+            deleted_path.display()
+        );
         return Ok(false);
     };
     let source = staging.join(file_name);
@@ -325,9 +343,22 @@ fn restore_inner(deleted_path: &Path, staging: &Path) -> std::io::Result<bool> {
 /// Best-effort: failures are ignored, like Python's `except OSError`.
 fn bump_times(path: &Path) {
     let now = SystemTime::now();
-    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
-        let times = FileTimes::new().set_accessed(now).set_modified(now);
-        let _ = file.set_times(times);
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => {
+            let times = FileTimes::new().set_accessed(now).set_modified(now);
+            if let Err(err) = file.set_times(times) {
+                tracing::debug!(
+                    "preserver: could not bump timestamps on {}: {err}",
+                    path.display()
+                );
+            }
+        }
+        Err(err) => {
+            tracing::debug!(
+                "preserver: could not open {} to bump timestamps: {err}",
+                path.display()
+            );
+        }
     }
 }
 

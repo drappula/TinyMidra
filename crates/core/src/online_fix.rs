@@ -215,6 +215,10 @@ fn write_atomic(path: &Path, contents: &str) -> Result<(), OnlineFixError> {
 /// `localconfig.vdf` in memory and overwrites external edits on exit
 /// (Python refuses outright; this module leaves that to the caller).
 pub fn set_enabled(steam_path: &Path, app_id: &str, enabled: bool) -> Result<(), OnlineFixError> {
+    tracing::debug!(
+        "online-fix: setting app {app_id} enabled={enabled} under {}",
+        steam_path.display()
+    );
     let Some(cfg) = library::find_localconfig(steam_path) else {
         return Err(OnlineFixError::LocalConfigNotFound {
             steam_path: steam_path.to_path_buf(),
@@ -261,7 +265,14 @@ pub fn set_enabled(steam_path: &Path, app_id: &str, enabled: bool) -> Result<(),
     }
 
     let rendered = vdf::render(&doc);
-    write_atomic(&cfg, &rendered)
+    let result = write_atomic(&cfg, &rendered);
+    if result.is_ok() {
+        tracing::debug!(
+            "online-fix: LaunchOptions for app {app_id} updated in {} (enabled={enabled})",
+            cfg.display()
+        );
+    }
+    result
 }
 
 #[cfg(test)]

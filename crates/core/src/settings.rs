@@ -83,7 +83,10 @@ pub fn data_dir() -> PathBuf {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from(".")),
-        Err(_) => PathBuf::from("."),
+        Err(err) => {
+            tracing::warn!("could not determine executable directory ({err}); falling back to '.'");
+            PathBuf::from(".")
+        }
     }
 }
 
@@ -237,10 +240,22 @@ impl Settings {
     /// Returns `None` when the key is absent, is not binary, or cannot be
     /// decrypted (e.g. the encryption key changed).
     pub fn get_secret(&self, key: &str) -> Option<String> {
-        let Value::Binary(bytes) = self.raw_get(key)? else {
+        let raw = self.raw_get(key)?;
+        let Value::Binary(bytes) = raw else {
+            note_secret_failure(key, "stored in an unexpected format; treating as absent");
             return None;
         };
-        self.secrets.as_ref()?.decrypt(bytes)
+        let Some(secrets) = self.secrets.as_ref() else {
+            note_secret_failure(key, "secret store unavailable; treating as absent");
+            return None;
+        };
+        match secrets.decrypt(bytes) {
+            Some(value) => Some(value),
+            None => {
+                note_secret_failure(key, "could not be decrypted; treating as absent");
+                None
+            }
+        }
     }
 
     pub fn set_secret(&mut self, key: &str, v: &str) {
@@ -321,6 +336,14 @@ impl Settings {
         if current == SETTINGS_VERSION {
             return;
         }
+        if current.as_str() > SETTINGS_VERSION {
+            tracing::debug!(
+                "settings _version {current} is newer than supported {SETTINGS_VERSION}; \
+                 leaving the file untouched"
+            );
+            return;
+        }
+        tracing::debug!("migrating settings from _version {current} to {SETTINGS_VERSION}");
         if current.as_str() < SETTINGS_VERSION {
             if self.raw_get(keys::PROVIDER_CONTRIBUTE_KEYS).is_none() {
                 self.set_bool(keys::PROVIDER_CONTRIBUTE_KEYS, true);
@@ -391,6 +414,25 @@ fn dedupe(pairs: Vec<(Value, Value)>) -> Vec<(Value, Value)> {
         }
     }
     entries
+}
+
+/// Keys whose secret-read failure has already been warned about this
+/// process. `get_secret` sits on hot paths (provider-key presence is
+/// re-read while rendering), so a broken secret must not flood the log
+/// with one warning per read; the first failure per key still leaves a
+/// breadcrumb. Only the setting *name* is recorded — never key material.
+static SECRET_FAILURE_WARNED: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+fn note_secret_failure(key: &str, what: &str) {
+    let warned = SECRET_FAILURE_WARNED.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let mut guard = warned
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.insert(key.to_string()) {
+        tracing::warn!("secret setting {key} {what}");
+    }
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);

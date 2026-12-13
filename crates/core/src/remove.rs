@@ -266,7 +266,13 @@ fn lua_depot_ids(text: &str) -> Vec<String> {
 fn lua_depot_ids_in_file(path: &Path) -> Vec<String> {
     match std::fs::read(path) {
         Ok(bytes) => lua_depot_ids(&String::from_utf8_lossy(&bytes)),
-        Err(_) => Vec::new(),
+        Err(err) => {
+            tracing::debug!(
+                "delete_game: could not read depot lua {}: {err}",
+                path.display()
+            );
+            Vec::new()
+        }
     }
 }
 
@@ -341,6 +347,10 @@ pub fn delete_game(
     let Some(app_id) = normalize_app_id(app_id) else {
         return Err(RemoveError::InvalidAppId(app_id.to_string()));
     };
+    tracing::debug!(
+        "delete_game: mode={mode:?} app={app_id} steam={}",
+        steam_path.display()
+    );
 
     match mode {
         RemoveMode::Files => {
@@ -349,6 +359,10 @@ pub fn delete_game(
             }
             if !game_path.is_dir() {
                 // Already gone; Python leaves the ACF untouched here.
+                tracing::debug!(
+                    "delete_game: game folder {} already gone; ACF left untouched",
+                    game_path.display()
+                );
                 return Ok(());
             }
             std::fs::remove_dir_all(game_path).map_err(|source| {

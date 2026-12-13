@@ -244,25 +244,40 @@ fn lua_comment_name(text: &str, app_id: &str) -> Option<String> {
 /// `*.lua` and `*/*.lua`), sorted for deterministic first-wins.
 fn lua_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return files;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::debug!(
+                "library scan: could not list lua dir {}: {err}",
+                dir.display()
+            );
+            return files;
+        }
     };
     let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     entries.sort();
     for path in entries {
         if path.is_dir() {
-            if let Ok(sub) = std::fs::read_dir(&path) {
-                let mut sub: Vec<PathBuf> = sub
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.extension()
-                            .map(|ext| ext.eq_ignore_ascii_case("lua"))
-                            .unwrap_or(false)
-                    })
-                    .collect();
-                sub.sort();
-                files.extend(sub);
+            match std::fs::read_dir(&path) {
+                Ok(sub) => {
+                    let mut sub: Vec<PathBuf> = sub
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.extension()
+                                .map(|ext| ext.eq_ignore_ascii_case("lua"))
+                                .unwrap_or(false)
+                        })
+                        .collect();
+                    sub.sort();
+                    files.extend(sub);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        "library scan: could not list lua dir {}: {err}",
+                        path.display()
+                    );
+                }
             }
         } else if path
             .extension()
@@ -292,9 +307,13 @@ fn remember_managed(
 }
 
 fn read_lua_text(path: &Path) -> Option<String> {
-    std::fs::read(path)
-        .ok()
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    match std::fs::read(path) {
+        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(err) => {
+            tracing::debug!("library scan: could not read lua {}: {err}", path.display());
+            None
+        }
+    }
 }
 
 /// Managed app ids from the given Lua directories, mapped to their
@@ -330,6 +349,10 @@ fn managed_lua_names_in_roots(roots: &[PathBuf]) -> HashMap<String, Option<Strin
             };
             let occurrences = addappid_occurrences(&text);
             let Some((app_id, _)) = occurrences.first() else {
+                tracing::debug!(
+                    "library scan: no addappid in {}; not a managed game lua",
+                    path.display()
+                );
                 continue;
             };
             let app_id = app_id.clone();
@@ -360,10 +383,15 @@ fn managed_lua_names(steam_paths: &[PathBuf]) -> HashMap<String, Option<String>>
     let mut roots: Vec<PathBuf> = Vec::new();
     let exe_saved_lua = crate::settings::data_dir().join("saved_lua");
     roots.push(exe_saved_lua.clone());
-    if let Ok(cwd) = std::env::current_dir() {
-        let cwd_saved_lua = cwd.join("saved_lua");
-        if cwd_saved_lua.exists() && !is_same_dir(&cwd_saved_lua, &exe_saved_lua) {
-            roots.push(cwd_saved_lua);
+    match std::env::current_dir() {
+        Ok(cwd) => {
+            let cwd_saved_lua = cwd.join("saved_lua");
+            if cwd_saved_lua.exists() && !is_same_dir(&cwd_saved_lua, &exe_saved_lua) {
+                roots.push(cwd_saved_lua);
+            }
+        }
+        Err(err) => {
+            tracing::debug!("library scan: cwd lookup failed ({err}); cwd saved_lua skipped");
         }
     }
     for root in steam_paths {
@@ -386,8 +414,18 @@ fn has_depotcache_manifest(steam_paths: &[PathBuf], app_id: &str) -> bool {
 fn depotcache_app_ids(steam_paths: &[PathBuf]) -> HashSet<String> {
     let mut ids = HashSet::new();
     for root in steam_paths {
-        let Ok(entries) = std::fs::read_dir(root.join("depotcache")) else {
-            continue;
+        let depotcache = root.join("depotcache");
+        let entries = match std::fs::read_dir(&depotcache) {
+            Ok(entries) => entries,
+            // A missing depotcache is a fresh install, not a failure.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                tracing::debug!(
+                    "library scan: could not list {}: {err}",
+                    depotcache.display()
+                );
+                continue;
+            }
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -420,8 +458,17 @@ fn app_id_from_manifest_name(file_name: &str) -> Option<String> {
 fn acf_map(steam_paths: &[PathBuf]) -> HashMap<String, AcfInfo> {
     let mut map: HashMap<String, AcfInfo> = HashMap::new();
     for root in steam_paths {
-        let Ok(entries) = std::fs::read_dir(root.join("steamapps")) else {
-            continue;
+        let steamapps = root.join("steamapps");
+        let entries = match std::fs::read_dir(&steamapps) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                tracing::debug!(
+                    "library scan: could not list {}: {err}",
+                    steamapps.display()
+                );
+                continue;
+            }
         };
         let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         paths.sort();
@@ -433,6 +480,10 @@ fn acf_map(steam_paths: &[PathBuf]) -> HashMap<String, AcfInfo> {
                 continue;
             };
             if map.contains_key(&app_id) {
+                tracing::debug!(
+                    "library scan: duplicate ACF for {app_id} at {}; first root wins",
+                    path.display()
+                );
                 continue;
             }
             if let Some(info) = acf::read_acf(&path, root) {
@@ -454,8 +505,24 @@ pub(crate) fn active_steam_id3(steam_path: &Path) -> Option<String> {
     if !cfg.is_file() {
         return None;
     }
-    let doc = vdf::parse(&std::fs::read_to_string(&cfg).ok()?).ok()?;
-    let users = doc.get("users")?.as_table()?;
+    let text = match std::fs::read_to_string(&cfg) {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::debug!("library scan: could not read {}: {err}", cfg.display());
+            return None;
+        }
+    };
+    let doc = match vdf::parse(&text) {
+        Ok(doc) => doc,
+        Err(err) => {
+            tracing::debug!("library scan: could not parse {}: {err}", cfg.display());
+            return None;
+        }
+    };
+    let Some(users) = doc.get("users").and_then(VdfValue::as_table) else {
+        tracing::debug!("library scan: no users table in {}", cfg.display());
+        return None;
+    };
     let flag = |entry: &VdfValue, key: &str| -> i64 {
         entry
             .get(key)
@@ -495,19 +562,41 @@ pub(crate) fn find_localconfig(steam_path: &Path) -> Option<PathBuf> {
     if let Some(sid3) = active_steam_id3(steam_path) {
         let cfg = userdata.join(&sid3).join("config").join("localconfig.vdf");
         if cfg.is_file() {
+            tracing::debug!(
+                "library scan: using active user localconfig {}",
+                cfg.display()
+            );
             return Some(cfg);
         }
+        tracing::debug!(
+            "library scan: active user localconfig {} missing; falling back to first userdata folder",
+            cfg.display()
+        );
     }
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&userdata)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
+    let mut dirs: Vec<PathBuf> = match std::fs::read_dir(&userdata) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect(),
+        Err(err) => {
+            tracing::debug!("library scan: could not list {}: {err}", userdata.display());
+            return None;
+        }
+    };
     dirs.sort();
-    dirs.into_iter()
+    let found = dirs
+        .into_iter()
         .map(|dir| dir.join("config").join("localconfig.vdf"))
-        .find(|cfg| cfg.is_file())
+        .find(|cfg| cfg.is_file());
+    match &found {
+        Some(cfg) => tracing::debug!("library scan: using fallback localconfig {}", cfg.display()),
+        None => tracing::debug!(
+            "library scan: no localconfig.vdf under any userdata folder of {}",
+            steam_path.display()
+        ),
+    }
+    found
 }
 
 /// App ids whose `LaunchOptions` carry the exact `-onlinefix` token,
@@ -544,6 +633,10 @@ pub(crate) fn online_fix_apps(steam_path: &Path) -> HashSet<String> {
         .and_then(|node| node.get("apps"))
         .and_then(VdfValue::as_table)
     else {
+        tracing::debug!(
+            "library scan: no apps table in {}; no online-fix state readable",
+            cfg.display()
+        );
         return enabled;
     };
     for (app_id, block) in apps {
@@ -573,6 +666,11 @@ pub fn installed_games_for(
     steam_paths: &[PathBuf],
     app_ids: &[String],
 ) -> HashMap<String, InstalledInfo> {
+    tracing::debug!(
+        "library scan: installed_games_for {} app id(s) over {} root(s)",
+        app_ids.len(),
+        steam_paths.len()
+    );
     let lua_managed = managed_lua_names(steam_paths);
     let mut out = HashMap::new();
     for app_id in app_ids {
@@ -608,6 +706,10 @@ pub fn installed_games_for(
 /// the ACF, else the Lua comment, else `App {id}`. Sorted ready
 /// first, then by name (case-insensitive), then app id.
 pub fn list_games(steam_paths: &[PathBuf]) -> Vec<LibraryGame> {
+    tracing::debug!(
+        "library scan: list_games over {} root(s)",
+        steam_paths.len()
+    );
     let acfs = acf_map(steam_paths);
     let lua_managed = managed_lua_names(steam_paths);
     let manifests = depotcache_app_ids(steam_paths);
@@ -654,6 +756,7 @@ pub fn list_games(steam_paths: &[PathBuf]) -> Vec<LibraryGame> {
             online_fix,
         });
     }
+    tracing::debug!("library scan: list_games found {} game(s)", games.len());
     games.sort_by(|a, b| {
         b.ready
             .cmp(&a.ready)

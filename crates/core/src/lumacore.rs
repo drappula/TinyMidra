@@ -244,7 +244,15 @@ fn now_unix_secs() -> f64 {
 fn parse_last_check(settings: &Settings) -> f64 {
     use rmpv::Value;
     match settings.raw_get(keys::LUMACORE_LAST_CHECK) {
-        Some(Value::String(s)) => s.as_str().and_then(|t| t.parse().ok()).unwrap_or(0.0),
+        Some(Value::String(s)) => match s.as_str().and_then(|t| t.parse::<f64>().ok()) {
+            Some(value) => value,
+            None => {
+                tracing::debug!(
+                    "LumaCore last-check timestamp {s:?} unparseable; treating as never checked"
+                );
+                0.0
+            }
+        },
         Some(Value::Integer(i)) => i.as_f64().unwrap_or(0.0),
         _ => 0.0,
     }
@@ -268,16 +276,36 @@ fn get_installed_version(settings: &Settings, steam_path: Option<&Path>) -> Stri
         }
     }
     let status_path = steam_path.join("lumacore/status.json");
-    if let Ok(text) = std::fs::read_to_string(&status_path) {
-        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(version) = payload
-                .get("lumacore_version")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-            {
-                return normalise_version(version);
+    match std::fs::read_to_string(&status_path) {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(payload) => {
+                if let Some(version) = payload
+                    .get("lumacore_version")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    return normalise_version(version);
+                }
+                tracing::debug!(
+                    "LumaCore status.json at {} carries no lumacore_version",
+                    status_path.display()
+                );
             }
+            Err(err) => {
+                tracing::debug!(
+                    "LumaCore status.json at {} unparseable: {err}",
+                    status_path.display()
+                );
+            }
+        },
+        // DLLs present without a status.json is a normal install shape.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::debug!(
+                "could not read LumaCore status.json {}: {err}",
+                status_path.display()
+            );
         }
     }
     String::new()
@@ -292,17 +320,41 @@ async fn fetch_latest_release_tag(timeout_secs: u64) -> Option<String> {
 }
 
 async fn fetch_latest_release_tag_inner(timeout_secs: u64) -> Option<String> {
-    let client = reqwest::Client::builder()
+    let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .build()
-        .ok()?;
-    let response = client
+    {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::debug!("LumaCore release-tag HTTP client failed to build: {err}");
+            return None;
+        }
+    };
+    let response = match client
         .get(RELEASE_API)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .ok()?;
-    let payload: serde_json::Value = response.error_for_status().ok()?.json().await.ok()?;
+    {
+        Ok(response) => response,
+        Err(err) => {
+            tracing::debug!("LumaCore release-tag request failed: {err}");
+            return None;
+        }
+    };
+    let payload: serde_json::Value = match response.error_for_status() {
+        Ok(response) => match response.json().await {
+            Ok(payload) => payload,
+            Err(err) => {
+                tracing::debug!("LumaCore release-tag payload not JSON: {err}");
+                return None;
+            }
+        },
+        Err(err) => {
+            tracing::debug!("LumaCore release-tag request not successful: {err}");
+            return None;
+        }
+    };
     let tag = release_tag(&payload);
     (!tag.is_empty()).then_some(tag)
 }
@@ -379,7 +431,10 @@ fn steam_running() -> bool {
         Ok(output) => String::from_utf8_lossy(&output.stdout)
             .to_lowercase()
             .contains("steam.exe"),
-        Err(_) => false,
+        Err(err) => {
+            tracing::debug!("steam_running probe (tasklist) failed: {err}");
+            false
+        }
     }
 }
 
@@ -468,11 +523,19 @@ fn migrate_legacy_marker(steam_path: &Path, progress: &(dyn Fn(String) + Sync)) 
     let legacy_dir = steam_path.join(LEGACY_MARKER_DIR);
     let empty = legacy_dir.is_dir()
         && std::fs::read_dir(&legacy_dir).is_ok_and(|mut entries| entries.next().is_none());
-    if empty && std::fs::remove_dir(&legacy_dir).is_ok() {
-        report(
-            progress,
-            "Removed empty legacy lumacore/ folder.".to_string(),
-        );
+    if empty {
+        match std::fs::remove_dir(&legacy_dir) {
+            Ok(()) => report(
+                progress,
+                "Removed empty legacy lumacore/ folder.".to_string(),
+            ),
+            Err(err) => {
+                tracing::debug!(
+                    "could not remove empty legacy lumacore/ dir {}: {err}",
+                    legacy_dir.display()
+                );
+            }
+        }
     }
 }
 
@@ -596,6 +659,7 @@ struct UreqPatternSource;
 impl PatternSource for UreqPatternSource {
     fn fetch(&self, subdir: &str, sha: &str, remote_dir: &str) -> PatternFetch {
         if remote_dir.is_empty() {
+            tracing::debug!("pattern fetch for {subdir}: no remote dir configured");
             return PatternFetch::Error;
         }
         let url = format!("{PATTERN_REPO_RAW}/{remote_dir}/{sha}.toml");
@@ -608,16 +672,32 @@ impl PatternSource for UreqPatternSource {
             Ok(response) => {
                 let status = response.status();
                 let mut bytes = Vec::new();
-                if response.into_reader().read_to_end(&mut bytes).is_err() {
+                if let Err(err) = response.into_reader().read_to_end(&mut bytes) {
+                    tracing::debug!("pattern fetch for {subdir} body read failed: {err}");
                     return PatternFetch::Error;
                 }
                 match String::from_utf8(bytes) {
-                    Ok(body) => pattern_fetch_from_status(status, &body, subdir),
-                    Err(_) => PatternFetch::Error,
+                    Ok(body) => {
+                        let result = pattern_fetch_from_status(status, &body, subdir);
+                        if result == PatternFetch::Error {
+                            tracing::debug!(
+                                "pattern fetch for {subdir} answered {status} \
+                                 without a usable pattern body"
+                            );
+                        }
+                        result
+                    }
+                    Err(err) => {
+                        tracing::debug!("pattern fetch for {subdir} body is not UTF-8: {err}");
+                        PatternFetch::Error
+                    }
                 }
             }
             Err(ureq::Error::Status(404, _)) => PatternFetch::Absent,
-            Err(_) => PatternFetch::Error,
+            Err(err) => {
+                tracing::debug!("pattern fetch for {subdir} failed: {err}");
+                PatternFetch::Error
+            }
         }
     }
 }
@@ -734,13 +814,28 @@ pub fn prewarm_pattern_cache(steam_path: &Path) -> PrewarmOutcome {
     let installed =
         steam_path.join("LumaCore.dll").is_file() || steam_path.join("xinput1_4.dll").is_file();
     if !installed {
+        tracing::debug!(
+            "pattern prewarm skipped: LumaCore not installed under {}",
+            steam_path.display()
+        );
         return PrewarmOutcome {
             complete: true,
             wrote: 0,
             absent: Vec::new(),
         };
     }
-    prewarm_core(steam_path, None, &UreqPatternSource)
+    tracing::debug!(
+        "pattern prewarm starting for Steam under {}",
+        steam_path.display()
+    );
+    let outcome = prewarm_core(steam_path, None, &UreqPatternSource);
+    tracing::debug!(
+        "pattern prewarm done (complete={}, wrote={}, absent={:?})",
+        outcome.complete,
+        outcome.wrote,
+        outcome.absent
+    );
+    outcome
 }
 
 // ── Release download and extraction ─────────────────────────────────────
@@ -853,6 +948,9 @@ fn select_release_asset(payload: &serde_json::Value, variant: LcVariant) -> Opti
             return Some(found(asset));
         }
     }
+    tracing::debug!(
+        "LumaCore release carries no matching asset for variant {variant:?} (tag={tag})"
+    );
     None
 }
 
@@ -860,18 +958,42 @@ fn select_release_asset(payload: &serde_json::Value, variant: LcVariant) -> Opti
 /// a single GET of `/releases/latest` yields both the asset to
 /// download and the [`release_tag`] to remember after installing.
 async fn fetch_release_asset(variant: LcVariant) -> Option<ReleaseInfo> {
-    let client = reqwest::Client::builder()
+    let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
-        .ok()?;
-    let response = client
+    {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::debug!("LumaCore release HTTP client failed to build: {err}");
+            return None;
+        }
+    };
+    let response = match client
         .get(RELEASE_API)
         .header("Accept", "application/vnd.github+json")
         .header("Cache-Control", "no-cache")
         .send()
         .await
-        .ok()?;
-    let payload: serde_json::Value = response.error_for_status().ok()?.json().await.ok()?;
+    {
+        Ok(response) => response,
+        Err(err) => {
+            tracing::debug!("LumaCore release request failed: {err}");
+            return None;
+        }
+    };
+    let payload: serde_json::Value = match response.error_for_status() {
+        Ok(response) => match response.json().await {
+            Ok(payload) => payload,
+            Err(err) => {
+                tracing::debug!("LumaCore release payload not JSON: {err}");
+                return None;
+            }
+        },
+        Err(err) => {
+            tracing::debug!("LumaCore release request not successful: {err}");
+            return None;
+        }
+    };
     let asset = select_release_asset(&payload, variant)?;
     Some(ReleaseInfo {
         tag: release_tag(&payload),
@@ -884,6 +1006,7 @@ async fn download_to_file(
     dest: &Path,
     progress: &(dyn Fn(String) + Sync),
 ) -> Result<(), LumacoreError> {
+    tracing::debug!("LumaCore download starting: {} -> {}", url, dest.display());
     fn failed(msg: String) -> LumacoreError {
         LumacoreError::Message(format!("Download failed: {msg}"))
     }
@@ -981,14 +1104,18 @@ fn run_with_timeout(
     let stdout_thread = child.stdout.take().map(|mut pipe| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
+            if let Err(err) = pipe.read_to_end(&mut buf) {
+                tracing::debug!("command stdout read failed: {err}");
+            }
             buf
         })
     });
     let stderr_thread = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
+            if let Err(err) = pipe.read_to_end(&mut buf) {
+                tracing::debug!("command stderr read failed: {err}");
+            }
             buf
         })
     });
@@ -999,23 +1126,37 @@ fn run_with_timeout(
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    if let Err(err) = child.kill() {
+                        tracing::debug!("could not kill timed-out command: {err}");
+                    }
+                    if let Err(err) = child.wait() {
+                        tracing::debug!("could not reap timed-out command: {err}");
+                    }
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(err) => {
-                let _ = child.kill();
+                if let Err(kill_err) = child.kill() {
+                    tracing::debug!("could not kill failed command: {kill_err}");
+                }
                 return Err(CmdError::Io(err));
             }
         }
     };
 
-    let _ = stdout_thread.map(|t| t.join().unwrap_or_default());
-    let stderr = stderr_thread
-        .map(|t| t.join().unwrap_or_default())
-        .unwrap_or_default();
+    if let Some(thread) = stdout_thread
+        && thread.join().is_err()
+    {
+        tracing::debug!("command stdout reader thread panicked");
+    }
+    let stderr = match stderr_thread {
+        Some(thread) => thread.join().unwrap_or_else(|_| {
+            tracing::debug!("command stderr reader thread panicked");
+            Vec::new()
+        }),
+        None => Vec::new(),
+    };
     match status {
         Some(status) => Ok(CmdOutput {
             code: status.code(),
@@ -1061,22 +1202,41 @@ fn find_extractor() -> (String, String) {
         if tool_type == "winrar" || tool_type == "unrar" {
             if Path::new(candidate).is_absolute() {
                 if Path::new(candidate).is_file() {
+                    tracing::debug!("extractor found: {candidate} ({tool_type})");
                     return (candidate.to_string(), tool_type.to_string());
                 }
             } else if let Some(found) = which_cmd(candidate) {
+                tracing::debug!("extractor found: {} ({tool_type})", found.display());
                 return (found.to_string_lossy().into_owned(), tool_type.to_string());
             }
+            tracing::debug!("extractor candidate {candidate} not available");
             continue;
         }
         let mut cmd = std::process::Command::new(candidate);
         cmd.arg("--help");
         no_window(&mut cmd);
-        if let Ok(output) = run_with_timeout(cmd, Duration::from_secs(5)) {
-            if matches!(output.code, Some(0) | Some(1)) {
+        match run_with_timeout(cmd, Duration::from_secs(5)) {
+            Ok(output) if matches!(output.code, Some(0) | Some(1)) => {
+                tracing::debug!("extractor found: {candidate} ({tool_type})");
                 return (candidate.to_string(), tool_type.to_string());
+            }
+            Ok(output) => {
+                tracing::debug!(
+                    "extractor probe {candidate} exited {:?}; trying next candidate",
+                    output.code
+                );
+            }
+            Err(CmdError::Timeout) => {
+                tracing::debug!("extractor probe {candidate} timed out; trying next candidate");
+            }
+            Err(CmdError::Io(err)) => {
+                tracing::debug!(
+                    "extractor probe {candidate} failed ({err}); trying next candidate"
+                );
             }
         }
     }
+    tracing::debug!("no external extractor (7z/WinRAR/unrar) found");
     (String::new(), String::new())
 }
 
@@ -1084,8 +1244,12 @@ fn collect_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                tracing::debug!("could not list extracted dir {}: {err}", dir.display());
+                continue;
+            }
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -1127,7 +1291,12 @@ fn extract_via_subprocess(
         return false;
     };
     let cleanup = |tmp: &Path| {
-        let _ = std::fs::remove_dir_all(tmp);
+        if let Err(err) = std::fs::remove_dir_all(tmp) {
+            tracing::debug!(
+                "could not remove extraction temp dir {}: {err}",
+                tmp.display()
+            );
+        }
     };
 
     let mut cmd = std::process::Command::new(&exe);
@@ -1331,6 +1500,10 @@ pub async fn install(
         tracing::error!("{msg}");
         return Err(LumacoreError::Message(msg));
     }
+    tracing::debug!(
+        "lumacore install starting (variant={variant:?}, steam={})",
+        steam_path.display()
+    );
 
     close_steam(progress)?;
 
@@ -1340,7 +1513,12 @@ pub async fn install(
     let marker = gl_marker_path(steam_path);
     if !marker.exists() {
         run_gl_cleanup(steam_path, progress);
-        let _ = std::fs::File::create(&marker);
+        if let Err(err) = std::fs::File::create(&marker) {
+            tracing::debug!(
+                "could not write GL-cleanup marker {}: {err}",
+                marker.display()
+            );
+        }
     } else {
         report(
             progress,
@@ -1366,7 +1544,12 @@ pub async fn install(
     let archive_path = tmp.join(&archive_name);
     let download_result = download_to_file(&asset.url, &archive_path, progress).await;
     if let Err(err) = download_result {
-        let _ = std::fs::remove_dir_all(&tmp);
+        if let Err(cleanup_err) = std::fs::remove_dir_all(&tmp) {
+            tracing::debug!(
+                "could not remove LumaCore temp dir {}: {cleanup_err}",
+                tmp.display()
+            );
+        }
         return Err(err);
     }
 
@@ -1376,7 +1559,12 @@ pub async fn install(
     } else {
         extract_zip(&archive_path, steam_path, progress)
     };
-    let _ = std::fs::remove_dir_all(&tmp);
+    if let Err(cleanup_err) = std::fs::remove_dir_all(&tmp) {
+        tracing::debug!(
+            "could not remove LumaCore temp dir {}: {cleanup_err}",
+            tmp.display()
+        );
+    }
 
     if !extracted {
         return Err(LumacoreError::Message(
@@ -1393,11 +1581,17 @@ pub async fn install(
     }
 
     report(progress, "Checking LumaCore pattern cache...".to_string());
-    let _ = prewarm_core(steam_path, Some(progress), &UreqPatternSource);
+    let prewarm = prewarm_core(steam_path, Some(progress), &UreqPatternSource);
+    tracing::debug!(
+        "pattern prewarm after install (complete={}, wrote={}, absent={:?})",
+        prewarm.complete,
+        prewarm.wrote,
+        prewarm.absent
+    );
 
     let synced = crate::provider_credentials::sync_provider_credentials(steam_path, settings);
-    if synced.is_err() {
-        tracing::warn!("LumaCore provider configuration could not be synchronized");
+    if let Err(err) = &synced {
+        tracing::warn!("LumaCore provider configuration could not be synchronized: {err}");
     }
     let msg = if synced.is_ok() {
         "LumaCore installed."
@@ -1413,7 +1607,9 @@ pub async fn install(
     // Python's `remember_installed_lumacore_version` call.
     if !release.tag.is_empty() {
         settings.set_string(keys::LUMACORE_INSTALLED_VERSION, &release.tag);
-        let _ = settings.save();
+        if let Err(err) = settings.save() {
+            tracing::warn!("could not save installed LumaCore version: {err}");
+        }
     }
     Ok(())
 }
