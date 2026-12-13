@@ -34,10 +34,10 @@
 //!   fields, and a hand-rolled walk avoids a new protobuf dependency
 //!   in core; the providers crate keeps the full parse for its
 //!   decrypt path.
-//! * A bundle member failing identity validation (or whose file name
-//!   differs from its embedded identity) rejects the whole flow with
-//!   an `Error` stage; Python's `_collect_manifests` skips such
-//!   members and continues.
+//! * Members are keyed by embedded identity regardless of file
+//!   name, and members failing inspect are skipped — Python's
+//!   `_collect_manifests` semantics (fix round 1 withdrew the
+//!   Task 11b whole-bundle rejection the brief had prescribed).
 //! * `_apply_pins`' steam-copy step (`install_lua_to_steam`,
 //!   providers-side) is not done: pins are written to the first
 //!   existing Lua candidate, which is the stplug-in file in the
@@ -559,6 +559,11 @@ fn manifest_varint(data: &[u8], pos: &mut usize) -> Result<u64, String> {
         }
         value |= ((byte & 127) as u64) << (i * 7);
         if byte & 128 == 0 {
+            // Python `_varint`: a terminal zero byte after the first
+            // is an overlong (non-canonical) encoding.
+            if i > 0 && byte == 0 {
+                return Err("Overlong manifest varint".to_string());
+            }
             return Ok(value);
         }
     }
@@ -676,32 +681,41 @@ fn inspect_manifest(raw: &[u8]) -> Result<(u64, u64), String> {
     Ok(identity)
 }
 
-/// Why a manifest collection stopped: cancellation (partial results
-/// discarded, as Python checks its cancel event after collecting) or
-/// a whole-bundle identity rejection (see module docs).
-enum CollectError {
-    Cancelled,
-    Rejected(String),
-}
-
 /// Python `_collect_manifests`: download each bundle, take its
 /// `.manifest` members (a non-zip bundle is one raw member), inspect
-/// each, and key the validated bytes by `(depot, gid)`. Unreachable
-/// bundles are skipped with a debug log, as in Python.
+/// each, and key the validated bytes by EMBEDDED `(depot, gid)`
+/// identity — member file names are ignored (publish canonicalizes
+/// by identity). A member failing inspect (including zero identity)
+/// or zip-read is SKIPPED with a debug log, exactly like Python's
+/// `except ValueError: continue`; unreachable bundles are likewise
+/// skipped. Cancellation returns the partial collection, as Python
+/// does (the caller then emits `Cancelled`). The result preserves
+/// bundle order with dict-style dedupe — a repeated `(depot, gid)`
+/// key keeps its first position with the latest bytes — so a depot
+/// appearing with two gids resolves deterministically last-wins in
+/// the fix/manifest maps built from it, as Python's dict-ordered
+/// construction does.
 async fn collect_manifests(
     urls: &[String],
     cancel: &CancellationToken,
-) -> Result<HashMap<(String, String), Vec<u8>>, CollectError> {
-    let mut raws: HashMap<(String, String), Vec<u8>> = HashMap::new();
+) -> Vec<((String, String), Vec<u8>)> {
+    fn insert(raws: &mut Vec<((String, String), Vec<u8>)>, key: (String, String), bytes: Vec<u8>) {
+        if let Some(existing) = raws.iter_mut().find(|(k, _)| *k == key) {
+            existing.1 = bytes;
+        } else {
+            raws.push((key, bytes));
+        }
+    }
+    let mut raws: Vec<((String, String), Vec<u8>)> = Vec::new();
     for url in urls {
         if cancel.is_cancelled() {
-            return Err(CollectError::Cancelled);
+            return raws;
         }
         let Some(data) = download_bytes(url, cancel, None).await else {
             tracing::debug!("fixes: manifest bundle unreachable: {url}");
             continue;
         };
-        let mut members: Vec<(Option<String>, Vec<u8>)> = Vec::new();
+        let mut members: Vec<Vec<u8>> = Vec::new();
         let mut is_zip = false;
         if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(&data)) {
             is_zip = true;
@@ -712,31 +726,29 @@ async fn collect_manifests(
                 if entry.is_dir() || !entry.name().to_lowercase().ends_with(".manifest") {
                     continue;
                 }
-                let basename = entry.name().rsplit('/').next().unwrap_or("").to_string();
                 let mut bytes = Vec::new();
                 if let Err(err) = entry.read_to_end(&mut bytes) {
-                    return Err(CollectError::Rejected(err.to_string()));
+                    tracing::debug!("fixes: skipping unreadable manifest member: {err}");
+                    continue;
                 }
-                members.push((Some(basename), bytes));
+                members.push(bytes);
             }
         }
         if !is_zip {
-            members.push((None, data));
+            members.push(data);
         }
-        for (name, bytes) in members {
-            let (depot, gid) = inspect_manifest(&bytes).map_err(CollectError::Rejected)?;
-            if let Some(name) = &name {
-                let canonical = format!("{depot}_{gid}.manifest");
-                if *name != canonical {
-                    return Err(CollectError::Rejected(
-                        "Manifest filename does not match embedded identity".to_string(),
-                    ));
+        for bytes in members {
+            match inspect_manifest(&bytes) {
+                Ok((depot, gid)) => {
+                    insert(&mut raws, (depot.to_string(), gid.to_string()), bytes);
+                }
+                Err(err) => {
+                    tracing::debug!("fixes: skipping invalid manifest member: {err}");
                 }
             }
-            raws.insert((depot.to_string(), gid.to_string()), bytes);
         }
     }
-    Ok(raws)
+    raws
 }
 
 /// Python `read_valid`: the target already holds a manifest with
@@ -804,7 +816,7 @@ fn publish_manifest(dir: &Path, raw: &[u8], depot: &str, gid: &str) -> bool {
 /// each target directory (primary depotcache, then the staging
 /// dir); the returned map holds only fully published depots.
 fn install_manifests(
-    raws: &HashMap<(String, String), Vec<u8>>,
+    raws: &[((String, String), Vec<u8>)],
     dirs: &[PathBuf],
 ) -> HashMap<String, String> {
     let mut manifest_map: HashMap<String, String> = HashMap::new();
@@ -860,10 +872,12 @@ fn active_pin_line(line: &str) -> Option<(usize, String)> {
     while line[i..].starts_with(|c: char| c.is_ascii_digit()) {
         i += 1;
     }
-    if i == start || line[i..].chars().next() != Some(quote) {
+    // Python's `['"]\d+['"]` lets either quote char close.
+    let close = line[i..].chars().next()?;
+    if i == start || (close != '"' && close != '\'') {
         return None;
     }
-    i += quote.len_utf8();
+    i += close.len_utf8();
     i = skip_ws(line, i);
     if line[i..].starts_with(',') {
         i = skip_ws(line, i + 1);
@@ -884,10 +898,26 @@ fn active_pin_line(line: &str) -> Option<(usize, String)> {
 }
 
 /// The depot of a keyed `addappid(<depot>,<digit>,"<key>")` call
-/// anywhere in the line (`_KEYED_ADDAPPID_LINE_REGEX`, searched).
+/// anywhere in the line (`_KEYED_ADDAPPID_LINE_REGEX`, searched
+/// case-insensitively over every occurrence, as Python's regex
+/// search advances past non-matching occurrences).
 fn keyed_addappid_depot(line: &str) -> Option<String> {
+    // ASCII-lowercasing preserves byte offsets, so positions found
+    // in `lower` index `line` correctly.
+    let lower = line.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("addappid") {
+        let at = search_from + rel;
+        if let Some(depot) = keyed_addappid_at(line, at) {
+            return Some(depot);
+        }
+        search_from = at + "addappid".len();
+    }
+    None
+}
+
+fn keyed_addappid_at(line: &str, at: usize) -> Option<String> {
     let skip_ws = crate::update_pins::skip_ws;
-    let at = line.find("addappid")?;
     let mut i = skip_ws(line, at + "addappid".len());
     if !line[i..].starts_with('(') {
         return None;
@@ -921,13 +951,29 @@ fn keyed_addappid_depot(line: &str) -> Option<String> {
         return None;
     }
     i += quote.len_utf8();
-    let rel = line[i..].find(quote)?;
-    let token = &line[i..i + rel];
-    if token.is_empty() || token.chars().any(char::is_whitespace) {
-        return None;
+    // Python's `['"]\S+['"]`: either quote char may close, and the
+    // greedy `\S+` backtracks from the last candidate, so try
+    // closing positions from last to first.
+    let mut candidates: Vec<usize> = Vec::new();
+    let mut j = i;
+    while j < line.len() {
+        let c = line[j..].chars().next()?;
+        if c == '"' || c == '\'' {
+            candidates.push(j);
+        }
+        j += c.len_utf8();
     }
-    i = skip_ws(line, i + rel + quote.len_utf8());
-    line[i..].starts_with(')').then_some(depot)
+    for cand in candidates.iter().rev() {
+        let token = &line[i..*cand];
+        if token.is_empty() || token.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let after = skip_ws(line, cand + 1);
+        if line[after..].starts_with(')') {
+            return Some(depot);
+        }
+    }
+    None
 }
 
 /// Transliteration of `write_manifest_pins_to_lua` in
@@ -1493,18 +1539,7 @@ pub async fn apply_fix(
             },
         )
         .await;
-        let raws = match collect_manifests(&entry.manifests, &cancel).await {
-            Ok(raws) => raws,
-            Err(CollectError::Cancelled) => return Err(cancelled(&events).await),
-            Err(CollectError::Rejected(detail)) => {
-                return Err(fail(
-                    &events,
-                    format!("Fix failed: {detail}"),
-                    FixError::Failed(detail),
-                )
-                .await);
-            }
-        };
+        let raws = collect_manifests(&entry.manifests, &cancel).await;
         if cancel.is_cancelled() {
             return Err(cancelled(&events).await);
         }
@@ -1515,8 +1550,14 @@ pub async fn apply_fix(
             }
             dirs.push(ctx.data_dir.join("manifests"));
             let installed = acf_installed_depots(&ctx.steam_paths, app_id);
-            let differ = raws
-                .keys()
+            // Python builds fix_map by iterating the collected dict
+            // (insertion order; a depot's last gid wins).
+            let mut fix_map: HashMap<String, String> = HashMap::new();
+            for ((depot, gid), _raw) in &raws {
+                fix_map.insert(depot.clone(), gid.clone());
+            }
+            let differ = fix_map
+                .iter()
                 .any(|(depot, gid)| installed.get(depot) != Some(gid));
             let manifest_map = if differ {
                 emit(
@@ -1885,10 +1926,16 @@ mod tests {
         varint(depot, &mut metadata);
         metadata.push(0x10);
         varint(gid, &mut metadata);
+        framed_manifest(&metadata)
+    }
+
+    /// Wrap raw metadata bytes in the payload/metadata/signature
+    /// section framing plus terminal magic.
+    fn framed_manifest(metadata: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         for (magic, section) in [
             (0x71F617D0u32, &[][..]),
-            (0x1F4812BE, &metadata[..]),
+            (0x1F4812BE, metadata),
             (0x1B81B817, &[][..]),
         ] {
             out.extend_from_slice(&magic.to_le_bytes());
@@ -1906,6 +1953,17 @@ mod tests {
     fn mismatch_manifest_zip() -> Vec<u8> {
         // Member name claims gid 999; the embedded identity is 123.
         zip_bytes(&[("4001_999.manifest", &manifest_bytes(4001, 123))])
+    }
+
+    fn mixed_manifest_zip() -> Vec<u8> {
+        zip_bytes(&[
+            ("junk.manifest", b"garbage-garbage-garbage-garbage"),
+            ("4001_123.manifest", &manifest_bytes(4001, 123)),
+        ])
+    }
+
+    fn garbage_manifest_zip() -> Vec<u8> {
+        zip_bytes(&[("junk.manifest", b"garbage-garbage-garbage-garbage")])
     }
 
     /// Minimal loopback HTTP server for the auto-download paths: serves
@@ -2538,6 +2596,13 @@ mod tests {
         assert!(inspect_manifest(&vec![0u8; 64]).is_err());
         assert!(inspect_manifest(&manifest_bytes(4001, 0)).is_err());
         assert!(inspect_manifest(&manifest_bytes(0, 123)).is_err());
+        // Overlong varint: depot 4001 padded with a terminal zero
+        // byte (Python "Overlong manifest varint").
+        let overlong = framed_manifest(&[0x08, 0xA1, 0x9F, 0x00, 0x10, 0x7B]);
+        assert_eq!(
+            inspect_manifest(&overlong),
+            Err("Overlong manifest varint".to_string())
+        );
     }
 
     #[tokio::test]
@@ -2625,11 +2690,19 @@ mod tests {
             fs::read(data.join("manifests/4001_123.manifest")).unwrap(),
             manifest_bytes(4001, 123)
         );
-        // Pins written (old commented pin dropped, fix pin active)
-        // and the update lock applied afterwards.
+        // Pins written (old commented pin dropped, fix pin inserted
+        // right after the keyed addappid line) and the update lock
+        // applied afterwards.
         let lua = fs::read_to_string(steam.join("config/stplug-in/400.lua")).unwrap();
-        assert!(lua.contains("setManifestid(4001, \"123\")"), "lua: {lua}");
-        assert!(lua_has_active_pin(&steam));
+        let lua_lines: Vec<&str> = lua.lines().collect();
+        assert_eq!(
+            lua_lines,
+            vec![
+                "addappid(400)",
+                "addappid(4001,1,\"key\")",
+                "setManifestid(4001, \"123\")"
+            ]
+        );
         assert!(
             steam
                 .join("config/stplug-in/00_LetUpdate_override.lua")
@@ -2654,6 +2727,11 @@ mod tests {
             manifest_bytes(4001, 123),
         )
         .unwrap();
+        let depotcache_mtime = fs::metadata(steam.join("depotcache/4001_123.manifest"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
         write_game_lua(&steam);
         seed_game_files(&steam);
         let server = TestServer::start(fix_zip(), manifest_zip(), Arc::new(|| {}));
@@ -2703,29 +2781,161 @@ mod tests {
                 .any(|stage| matches!(stage, FixStage::Done { .. })),
             "stages: {stages:?}"
         );
-        // Depotcache content untouched (already valid); staging got
-        // its canonical copy; pins end active with the fix gid.
+        // Depotcache target untouched — already valid, so publish
+        // is a no-op (content and mtime unchanged); staging got its
+        // canonical copy; pins end active with the fix gid.
         assert_eq!(
             fs::read(steam.join("depotcache/4001_123.manifest")).unwrap(),
             manifest_bytes(4001, 123)
         );
         assert_eq!(
+            fs::metadata(steam.join("depotcache/4001_123.manifest"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            depotcache_mtime
+        );
+        assert_eq!(
             fs::read(data.join("manifests/4001_123.manifest")).unwrap(),
             manifest_bytes(4001, 123)
         );
+        // Exact Lua sequence: commented pin dropped, fix pin appended
+        // (no keyed addappid line to insert after in this fixture).
         let lua = fs::read_to_string(steam.join("config/stplug-in/400.lua")).unwrap();
-        assert!(lua.contains("setManifestid(4001, \"123\")"), "lua: {lua}");
-        assert!(lua_has_active_pin(&steam));
+        let lua_lines: Vec<&str> = lua.lines().collect();
+        assert_eq!(
+            lua_lines,
+            vec!["addappid(400)", "setManifestid(4001, \"123\")"]
+        );
     }
 
     #[tokio::test]
-    async fn apply_fix_identity_mismatch_bundle_errors_before_lock() {
+    async fn apply_fix_mismatched_member_name_collects_by_embedded_identity() {
+        let (_dir, steam, data) = make_tree();
+        write_acf_depots(&steam, READY_FLAGS, 100, 100, &[("4001", "123")]);
+        write_game_lua(&steam);
+        seed_game_files(&steam);
+        // Member is named 4001_999.manifest but embeds gid 123:
+        // Python keys it by embedded identity and publishes it
+        // canonically as 4001_123.manifest.
+        let server = TestServer::start(fix_zip(), mismatch_manifest_zip(), Arc::new(|| {}));
+        seed_index(
+            &data,
+            json!({
+                "400": {
+                    "name": "Test Game",
+                    "fix": [server.url("catbox.moe/fix.zip")],
+                    "manifests": [server.url("manifests.zip")],
+                }
+            }),
+        );
+        let ctx = Arc::new(test_ctx(steam.clone(), data.clone()));
+        let (supply_tx, supply_rx) = tokio::sync::mpsc::channel(4);
+        let (events_tx, events_rx) = tokio::sync::mpsc::channel(256);
+        let spawned_ctx = Arc::clone(&ctx);
+        let handle = tokio::spawn(async move {
+            apply_fix(
+                &spawned_ctx,
+                "400",
+                CancellationToken::new(),
+                supply_rx,
+                events_tx,
+            )
+            .await
+        });
+        let stages = collect(events_rx).await;
+        let result = handle.await.unwrap();
+        drop(supply_tx);
+
+        assert!(result.is_ok(), "apply_fix failed: {result:?}");
+        assert!(
+            stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Done { .. })),
+            "stages: {stages:?}"
+        );
+        assert!(
+            !stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Error { .. })),
+            "stages: {stages:?}"
+        );
+        assert_eq!(
+            fs::read(steam.join("depotcache/4001_123.manifest")).unwrap(),
+            manifest_bytes(4001, 123)
+        );
+        assert!(!steam.join("depotcache/4001_999.manifest").exists());
+        assert_eq!(
+            fs::read(data.join("manifests/4001_123.manifest")).unwrap(),
+            manifest_bytes(4001, 123)
+        );
+        assert_eq!(
+            fs::read(steam.join("steamapps/common/Game400/fix.txt")).unwrap(),
+            b"FIXED"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_fix_garbage_member_alongside_valid_does_not_abort() {
+        let (_dir, steam, data) = make_tree();
+        write_acf_depots(&steam, READY_FLAGS, 100, 100, &[("4001", "123")]);
+        write_game_lua(&steam);
+        seed_game_files(&steam);
+        let server = TestServer::start(fix_zip(), mixed_manifest_zip(), Arc::new(|| {}));
+        seed_index(
+            &data,
+            json!({
+                "400": {
+                    "name": "Test Game",
+                    "fix": [server.url("catbox.moe/fix.zip")],
+                    "manifests": [server.url("manifests.zip")],
+                }
+            }),
+        );
+        let ctx = Arc::new(test_ctx(steam.clone(), data.clone()));
+        let (supply_tx, supply_rx) = tokio::sync::mpsc::channel(4);
+        let (events_tx, events_rx) = tokio::sync::mpsc::channel(256);
+        let spawned_ctx = Arc::clone(&ctx);
+        let handle = tokio::spawn(async move {
+            apply_fix(
+                &spawned_ctx,
+                "400",
+                CancellationToken::new(),
+                supply_rx,
+                events_tx,
+            )
+            .await
+        });
+        let stages = collect(events_rx).await;
+        let result = handle.await.unwrap();
+        drop(supply_tx);
+
+        assert!(result.is_ok(), "apply_fix failed: {result:?}");
+        assert!(
+            stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Done { .. })),
+            "stages: {stages:?}"
+        );
+        // The garbage member was skipped; the valid one published.
+        assert_eq!(
+            fs::read(steam.join("depotcache/4001_123.manifest")).unwrap(),
+            manifest_bytes(4001, 123)
+        );
+        assert_eq!(
+            fs::read(steam.join("steamapps/common/Game400/fix.txt")).unwrap(),
+            b"FIXED"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_fix_all_manifest_members_invalid_skips_manifests_handling() {
         let (_dir, steam, data) = make_tree();
         write_acf(&steam, READY_FLAGS, 100, 100);
         write_game_lua(&steam);
         seed_game_files(&steam);
         let lua_before = fs::read_to_string(steam.join("config/stplug-in/400.lua")).unwrap();
-        let server = TestServer::start(fix_zip(), mismatch_manifest_zip(), Arc::new(|| {}));
+        let server = TestServer::start(fix_zip(), garbage_manifest_zip(), Arc::new(|| {}));
         seed_index(
             &data,
             json!({
@@ -2754,28 +2964,22 @@ mod tests {
         let result = handle.await.unwrap();
         drop(supply_tx);
 
-        assert_eq!(
-            result,
-            Err(FixError::Failed(
-                "Manifest filename does not match embedded identity".to_string()
-            ))
-        );
+        // Every member failed inspect, so the collected set is empty
+        // and Python's no-manifests path runs: the fix still applies,
+        // but no pins are written and no lock is taken.
+        assert!(result.is_ok(), "apply_fix failed: {result:?}");
         assert!(
-            stages.contains(&FixStage::Error {
-                message: "Fix failed: Manifest filename does not match embedded identity"
-                    .to_string()
-            }),
+            stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Done { .. })),
             "stages: {stages:?}"
         );
-        assert!(
-            !stages
-                .iter()
-                .any(|stage| matches!(stage, FixStage::Extracting { .. }))
-        );
-        // Nothing extracted and the lock was never applied.
+        assert!(!stages.contains(&FixStage::Manifests {
+            message: "Installing the manifests this fix needs".to_string()
+        }));
         assert_eq!(
             fs::read(steam.join("steamapps/common/Game400/fix.txt")).unwrap(),
-            b"OLD"
+            b"FIXED"
         );
         assert_eq!(
             fs::read_to_string(steam.join("config/stplug-in/400.lua")).unwrap(),
@@ -2786,6 +2990,7 @@ mod tests {
                 .join("config/stplug-in/00_LetUpdate_override.lua")
                 .exists()
         );
+        assert!(!steam.join("depotcache/4001_123.manifest").exists());
     }
 
     #[tokio::test]

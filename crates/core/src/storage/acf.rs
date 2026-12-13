@@ -170,7 +170,8 @@ pub(crate) fn read_acf(path: &Path, library_root: &Path) -> Option<AcfInfo> {
                 continue;
             }
             if let Some(gid) = entry.get("manifest").and_then(VdfValue::as_str) {
-                let gid = gid.trim();
+                // Python `_installed_manifest_map` does not strip:
+                // the digit gate applies to the raw value.
                 if !gid.is_empty() && gid.bytes().all(|b| b.is_ascii_digit()) {
                     installed_depots.insert(depot.clone(), gid.to_string());
                 }

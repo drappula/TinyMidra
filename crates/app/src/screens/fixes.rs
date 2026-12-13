@@ -46,11 +46,13 @@
 //! - Core stages carry the bridge's `_message` strings (Task 11b):
 //!   `stage_message` prefers a non-empty carried message and keeps
 //!   the JS `_messageForStage` fallbacks for empty ones (the
-//!   panel-synthesized initial `Start`, and tests). Downloading
-//!   keeps its byte/speed suffixes on the carried base text, as JS
-//!   `_downloadingText` does. Note the bridge text now shows for
-//!   `download_required`/`manual_download` too, where JS ignores
-//!   `_message` — the brief-mandated preference (Task 11b).
+//!   panel-synthesized initial `Start`, and tests) — except
+//!   `download_required` and `manual_download`, which show the JS
+//!   constants ("Waiting for the game download" / "Waiting for the
+//!   fix file", fixes.js:282,285) exactly, ignoring the carried
+//!   bridge text (fix round 1). Downloading keeps its byte/speed
+//!   suffixes on the carried base text, as JS `_downloadingText`
+//!   does.
 //! - The step-2 `manual_reason_manifests` flag is armed by the
 //!   `Manifests` stage: in the differ flow the manifests
 //!   `download_required` and the manifests-pending wait follow it,
@@ -244,10 +246,11 @@ pub struct FixesState {
     pub picker_open: bool,
 }
 
-/// `_REASON_TEXT` in `fixes_bridge.py`, verbatim — the fallback for
-/// a carried-message-less `DownloadRequired` (core stages normally
-/// carry the bridge text since Task 11b). `Ready` never rides a
-/// `DownloadRequired`.
+/// `_REASON_TEXT` in `fixes_bridge.py`, verbatim. Retained for
+/// parity: since Task 11b the core carries these texts on
+/// `WaitingDownload` itself, and `stage_message` shows the JS
+/// constant for `DownloadRequired` (fixes.js:282) — this table is
+/// no longer routed through. `Ready` never rides a wait.
 pub fn reason_status_text(reason: Reason) -> &'static str {
     match reason {
         Reason::NotDownloaded => "Waiting for Steam to start the download",
@@ -278,18 +281,13 @@ fn stage_message(state: &FixesState) -> String {
         return "Working…".to_string();
     };
     match stage {
-        FixStage::DownloadRequired { reason, message } => {
-            if message.is_empty() {
-                reason_status_text(*reason).to_string()
-            } else {
-                message.clone()
-            }
-        }
+        // JS constants win here, exactly as `_messageForStage`
+        // (fixes.js:282,285) ignores the bridge `_message`.
+        FixStage::DownloadRequired { .. } => "Waiting for the game download".to_string(),
         FixStage::WaitingDownload { message, .. } => carried(message, "Waiting for Steam"),
         FixStage::Manifests { message } => carried(message, "Preparing manifests"),
-        FixStage::ManualDownload { message, .. } | FixStage::WaitingFile { message } => {
-            carried(message, "Waiting for the fix file")
-        }
+        FixStage::ManualDownload { .. } => "Waiting for the fix file".to_string(),
+        FixStage::WaitingFile { message } => carried(message, "Waiting for the fix file"),
         FixStage::Downloading { message, .. } => {
             let mut text = carried(message, "Downloading the fix");
             if state.dl_total > 0 {
@@ -1708,6 +1706,25 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(stage_message(&state), "Steam is working on the game files");
+        // The two JS-constant stages ignore carried bridge text.
+        state.stage = Some(FixStage::DownloadRequired {
+            reason: Reason::Busy,
+            message: "Download the game in Steam before applying a fix".to_string(),
+        });
+        assert_eq!(stage_message(&state), "Waiting for the game download");
+        state.stage = Some(FixStage::ManualDownload {
+            url: "https://example.invalid/fix.zip".to_string(),
+            name: "x".to_string(),
+            message: "Download the fix in your browser".to_string(),
+        });
+        assert_eq!(stage_message(&state), "Waiting for the fix file");
+        state.stage = Some(FixStage::WaitingFile {
+            message: "Waiting for the fix file to finish downloading".to_string(),
+        });
+        assert_eq!(
+            stage_message(&state),
+            "Waiting for the fix file to finish downloading"
+        );
         state.stage = Some(FixStage::WaitingDownload {
             pct: 10.0,
             message: String::new(),
@@ -2181,15 +2198,17 @@ mod tests {
             "Waiting for the game download"
         );
 
-        // A message-less DownloadRequired routes through the map.
+        // DownloadRequired always shows the JS constant
+        // (`_messageForStage`, fixes.js:282), whatever reason or
+        // carried message it rides.
         let state = FixesState {
             stage: Some(FixStage::DownloadRequired {
                 reason: Reason::Busy,
-                message: String::new(),
+                message: "Download the game in Steam before applying a fix".to_string(),
             }),
             ..Default::default()
         };
-        assert_eq!(stage_message(&state), "Steam is working on the game files");
+        assert_eq!(stage_message(&state), "Waiting for the game download");
         // A message-less WaitingDownload keeps its JS fallback;
         // core stages normally carry the bridge reason text (11b).
         let state = FixesState {
