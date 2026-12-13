@@ -1217,7 +1217,11 @@ fn searching_body(flow: &ProviderFlowState, kind: ProviderKind) -> Element<'_, M
         })
         .width(Length::Fill),
         status,
-        container(steps_card(flow.step)).padding(Padding {
+        container(steps_card(
+            flow.step,
+            ["Download manifests", "Register on Steam", "Download"],
+        ))
+        .padding(Padding {
             top: 22.0,
             right: 0.0,
             bottom: 0.0,
@@ -1230,14 +1234,13 @@ fn searching_body(flow: &ProviderFlowState, kind: ProviderKind) -> Element<'_, M
 
 /// `stepsMarkup(active)` + `setStep`: the three-row card. `active`
 /// past 3 (the ready screen's `setStep(4)`) marks every row done.
-fn steps_card(active: u8) -> Element<'static, Message> {
+/// Shared with the fixes flow (fix round 1), which passes its own
+/// labels over the identical row chrome.
+pub(crate) fn steps_card(active: u8, labels: [&'static str; 3]) -> Element<'static, Message> {
     let p = theme::palette();
     let mut rows = column![].spacing(0);
-    for (number, label) in [
-        (1u8, "Download manifests"),
-        (2, "Register on Steam"),
-        (3, "Download"),
-    ] {
+    for (index, label) in labels.iter().enumerate() {
+        let number = (index + 1) as u8;
         if number > 1 {
             rows = rows.push(home::separator());
         }
@@ -1749,7 +1752,11 @@ fn ready_body<'a>(app: &'a App, flow: &'a ProviderFlowState) -> Element<'a, Mess
     };
     column![
         message,
-        container(steps_card(if flow.steam_opened { 4 } else { 3 })).padding(Padding {
+        container(steps_card(
+            if flow.steam_opened { 4 } else { 3 },
+            ["Download manifests", "Register on Steam", "Download"],
+        ))
+        .padding(Padding {
             top: 22.0,
             right: 0.0,
             bottom: 0.0,

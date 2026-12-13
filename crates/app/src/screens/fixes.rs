@@ -33,17 +33,24 @@
 //! - Steam/browser links open through the app-wide `url_opener`
 //!   seam (the Task 23/25 ready-screen and library paths) instead of
 //!   the `open` crate; the observable handler call is the same.
-//! - "Download in Steam" always opens `steam_install_uri`
-//!   (`steam://install/{id}`), per this task's brief. Python's
-//!   `_bridge_fixes_open_download` opens `steam://validate/{id}`
-//!   when an ACF already exists; that branch is not mirrored.
+//! - "Download in Steam" mirrors `_bridge_fixes_open_download`:
+//!   `steam://validate/{id}` when an ACF exists for the game in any
+//!   library folder, `steam://install/{id}` (`steam_install_uri`)
+//!   only when it is new. (Fix round 1 corrected the original
+//!   brief's install-always instruction to Python parity.) The
+//!   validate URI is built panel-side (`steam_validate_uri`).
 //! - The file picker filters to zip only (the brief's zip-only
 //!   decision, matching the core engine's unsupported-format error
 //!   for `.rar`/`.7z`); Python's archive dialog also allowed those.
+//!   Accepted (controller ruling, fix round 1).
 //! - The core stages carry no message strings except `Error`, so
-//!   the status line uses the JS `_messageForStage` fallbacks
-//!   ("Waiting for Steam", "Extracting the fix", …) where Python's
-//!   bridge supplied richer text ("Extracting the fix into …").
+//!   states without a reason keep the JS `_messageForStage`
+//!   fallbacks ("Waiting for Steam", "Extracting the fix", …).
+//!   States carrying a `Reason` use the bridge's `_REASON_TEXT`
+//!   verbatim (fix round 1). The richer bridge strings that need
+//!   core stage enrichment (manifests-installing, extracting-into,
+//!   applied-to-N-files) are DEFERRED to Task 11b; their JS
+//!   fallbacks stand until then.
 //! - The step-2 `manual_reason_manifests` flag is armed by the
 //!   `Manifests` stage itself: the simplified core engine emits no
 //!   `download_required` with a manifests reason, and its
@@ -66,6 +73,7 @@ use iced::{Alignment, Color, Element, Length, Padding, Task};
 use neomidra_core::fixes::{
     FixGameRow, FixStage, FixesCtx, apply_fix, list_games, steam_install_uri,
 };
+use neomidra_core::library::Reason;
 use neomidra_core::settings::data_dir;
 use neomidra_core::steam_path;
 use std::path::PathBuf;
@@ -234,15 +242,32 @@ pub struct FixesState {
     pub picker_open: bool,
 }
 
-/// `_messageForStage` in `fixes.js`, over the panel state. The core
-/// stages carry no message except `Error`, so the JS fallbacks are
-/// the operative text (see the module docs).
+/// `_REASON_TEXT` in `fixes_bridge.py`, verbatim. The bridge's
+/// `manifests_pending` entry has no core `Reason` variant (the
+/// simplified engine folds that wait into `WaitingDownload`), and
+/// `Ready` never rides a `DownloadRequired`; both keep the JS
+/// fallback for `download_required`.
+pub fn reason_status_text(reason: Reason) -> &'static str {
+    match reason {
+        Reason::NotDownloaded => "Waiting for Steam to start the download",
+        Reason::Downloading => "Steam is downloading the game",
+        Reason::UpdateRequired => "Steam needs to update the game",
+        Reason::Busy => "Steam is working on the game files",
+        Reason::Incomplete => "The game files are incomplete",
+        Reason::Ready => "Waiting for the game download",
+    }
+}
+
+/// `_messageForStage` in `fixes.js`, over the panel state. States
+/// carrying a `Reason` read the bridge's `_REASON_TEXT` (fix round
+/// 1); the rest keep the JS fallbacks until Task 11b enriches the
+/// core stages (see the module docs).
 fn stage_message(state: &FixesState) -> String {
     let Some(stage) = &state.stage else {
         return "Working…".to_string();
     };
     match stage {
-        FixStage::DownloadRequired { .. } => "Waiting for the game download".to_string(),
+        FixStage::DownloadRequired { reason } => reason_status_text(*reason).to_string(),
         FixStage::WaitingDownload { .. } => "Waiting for Steam".to_string(),
         FixStage::Manifests => "Preparing manifests".to_string(),
         FixStage::ManualDownload { .. } | FixStage::WaitingFile => {
@@ -330,16 +355,21 @@ fn finished(state: &FixesState) -> bool {
 
 // ── Message handling ────────────────────────────────────────────────
 
-/// `FixesUI.open`: panel open, cached scan dropped, loading rows,
-/// then the list task. Reopening always rescans; a still-running
-/// flow from a previous visit is cancelled first so its writes do
-/// not continue behind the new panel.
+/// `FixesUI.open`: panel open, then `refresh()` — the cached scan
+/// renders immediately (stale rows) and the reload lands when it
+/// lands; only a never-loaded list shows the loading rows (the JS
+/// `_games` is null only until the first `fixes_list` arrives, and
+/// again after a terminal stage). Reopening always rescans; a
+/// still-running flow from a previous visit is cancelled first so
+/// its writes do not continue behind the new panel.
 pub(crate) fn opened(app: &mut App) -> Task<Message> {
     if let Some(token) = app.fixes.cancel.take() {
         token.cancel();
     }
     app.fixes_generation.fetch_add(1, Ordering::SeqCst);
+    let cached_games = app.fixes.games.take();
     app.fixes = FixesState::default();
+    app.fixes.games = cached_games;
     app.panel = Panel::Fixes;
     reset_focus(app);
     if app.steam_path.is_none() {
@@ -542,22 +572,30 @@ pub(crate) fn stage_received(app: &mut App, stage: FixStage) -> Task<Message> {
                 app.fixes.dl_last_bytes = 0;
                 app.fixes.dl_last_at = None;
             }
-            let now = Instant::now();
-            if let Some(last_at) = app.fixes.dl_last_at
-                && *bytes_done >= app.fixes.dl_last_bytes
-                && now > last_at
-            {
-                let instant =
-                    (*bytes_done - app.fixes.dl_last_bytes) as f64 / (now - last_at).as_secs_f64();
-                app.fixes.dl_speed = smooth_speed(app.fixes.dl_speed, instant);
-            } else if *bytes_done < app.fixes.dl_last_bytes {
-                app.fixes.dl_speed = 0.0;
+            // The core's synthetic `Downloading{0, 0}` prelude marker
+            // (emitted before each direct-link attempt) must not
+            // become the sampling baseline: Python's JS never
+            // samples on its pct=0 emit (no byte fields ride it), so
+            // the first real chunk takes no speed sample either.
+            // Only the reset above applies to the marker.
+            if *bytes_done > 0 || *bytes_total > 0 {
+                let now = Instant::now();
+                if let Some(last_at) = app.fixes.dl_last_at
+                    && *bytes_done >= app.fixes.dl_last_bytes
+                    && now > last_at
+                {
+                    let instant = (*bytes_done - app.fixes.dl_last_bytes) as f64
+                        / (now - last_at).as_secs_f64();
+                    app.fixes.dl_speed = smooth_speed(app.fixes.dl_speed, instant);
+                } else if *bytes_done < app.fixes.dl_last_bytes {
+                    app.fixes.dl_speed = 0.0;
+                }
+                app.fixes.dl_last_at = Some(now);
+                app.fixes.dl_last_bytes = *bytes_done;
+                app.fixes.dl_bytes = *bytes_done;
+                app.fixes.dl_total = *bytes_total;
+                app.fixes.progress = download_pct(*bytes_done, *bytes_total);
             }
-            app.fixes.dl_last_at = Some(now);
-            app.fixes.dl_last_bytes = *bytes_done;
-            app.fixes.dl_bytes = *bytes_done;
-            app.fixes.dl_total = *bytes_total;
-            app.fixes.progress = download_pct(*bytes_done, *bytes_total);
         }
         FixStage::WaitingDownload { pct } => {
             app.fixes.progress = pct.clamp(0.0, 100.0);
@@ -585,8 +623,29 @@ fn download_pct(done: u64, total: u64) -> f32 {
     }
 }
 
-/// "Download in Steam" (`fixes_open_download`): open the install
-/// URI, then the button disables itself as "Steam is open".
+/// `steam://validate/{id}` — built panel-side (fix round 1): the
+/// core exposes only `steam_install_uri`, and the validate verb is
+/// a one-line `steam://` construction like the rungame URI below.
+pub fn steam_validate_uri(app_id: &str) -> String {
+    format!("steam://validate/{app_id}")
+}
+
+/// Whether any library folder holds an `appmanifest_<id>.acf` for
+/// the game (the bridge's `_read_acf` existence half of
+/// `_bridge_fixes_open_download`).
+fn acf_exists(app: &App, app_id: &str) -> bool {
+    let Some(root) = &app.steam_path else {
+        return false;
+    };
+    let file = format!("appmanifest_{app_id}.acf");
+    steam_path::libraries(root)
+        .iter()
+        .any(|lib| lib.join("steamapps").join(&file).is_file())
+}
+
+/// "Download in Steam" (`fixes_open_download`): validate when an
+/// ACF already exists for the game, install when it is new; then
+/// the button disables itself as "Steam is open".
 pub(crate) fn open_steam_clicked(app: &mut App) -> Task<Message> {
     let Some(active) = app.fixes.active.clone() else {
         return Task::none();
@@ -594,8 +653,13 @@ pub(crate) fn open_steam_clicked(app: &mut App) -> Task<Message> {
     if app.fixes.steam_opened {
         return Task::none();
     }
+    let uri = if acf_exists(app, &active.app_id) {
+        steam_validate_uri(&active.app_id)
+    } else {
+        steam_install_uri(&active.app_id)
+    };
     let opener = app.url_opener.clone();
-    opener(&steam_install_uri(&active.app_id));
+    opener(&uri);
     app.fixes.steam_opened = true;
     Task::none()
 }
@@ -613,13 +677,19 @@ pub(crate) fn open_page_clicked(app: &mut App) -> Task<Message> {
 }
 
 /// "I have the file" (`open_archive_dialog`): spawn the zip picker;
-/// its choice returns as `FixFileSupplied`.
+/// its choice returns as `FixFileSupplied`, tagged with the current
+/// fixes generation so a result landing after the panel was
+/// closed/reopened or the flow was left via Back is dropped by
+/// `file_supplied` instead of feeding a newer flow.
 pub(crate) fn pick_file_clicked(app: &mut App) -> Task<Message> {
     if app.fixes.picker_open || app.fixes.active.is_none() {
         return Task::none();
     }
     app.fixes.picker_open = true;
-    Task::perform(pick_fix_file(), Message::FixFileSupplied)
+    let generation = app.fixes_generation.load(Ordering::SeqCst);
+    Task::perform(pick_fix_file(), move |path| {
+        Message::FixFileSupplied(generation, path)
+    })
 }
 
 /// The archive picker (blocking dialog on the task worker, like the
@@ -634,12 +704,28 @@ async fn pick_fix_file() -> PathBuf {
 }
 
 /// The picker's choice (`fixes_supply_file`): forward the path into
-/// the running flow's supply channel. An empty path is the
-/// cancelled-picker case and is ignored (the core wait also drops
-/// non-file paths and keeps waiting, like the bridge).
-pub(crate) fn file_supplied(app: &mut App, path: PathBuf) -> Task<Message> {
+/// the running flow's supply channel, gated on every side: the
+/// pick must belong to the current fixes generation (a stale dialog
+/// result after Back/close/reopen is dropped without touching the
+/// current picker's guard), a flow must be active, and its stage
+/// must still be waiting for the file (`ManualDownload` /
+/// `WaitingFile` — the only stages whose button opens the picker).
+/// An empty path is the cancelled-picker case and is ignored (the
+/// core wait also drops non-file paths and keeps waiting, like the
+/// bridge).
+pub(crate) fn file_supplied(app: &mut App, generation: u64, path: PathBuf) -> Task<Message> {
+    if generation != app.fixes_generation.load(Ordering::SeqCst) {
+        return Task::none();
+    }
     app.fixes.picker_open = false;
-    if path.as_os_str().is_empty() {
+    if path.as_os_str().is_empty() || app.fixes.active.is_none() {
+        return Task::none();
+    }
+    if !matches!(
+        app.fixes.stage,
+        Some(FixStage::ManualDownload { .. } | FixStage::WaitingFile)
+    ) {
+        tracing::debug!("fixes: ignoring supplied file outside manual-download wait");
         return Task::none();
     }
     if let Some(supply) = &app.fixes.supply {
@@ -691,7 +777,9 @@ pub(crate) fn back_pressed(app: &mut App) -> Task<Message> {
     // Orphan the spawn stream: its late stages drop at the guard.
     app.fixes_generation.fetch_add(1, Ordering::SeqCst);
     reset_flow(&mut app.fixes);
-    app.fixes.games = None;
+    // `refresh()` in the JS: the cached rows stay rendered while
+    // the reload runs. Only a terminal stage (which already set
+    // `games` to None) leaves the list in its loading state.
     reset_focus(app);
     load_task(app)
 }
@@ -995,7 +1083,13 @@ fn flow_body(app: &App) -> Element<'_, Message> {
     let state = &app.fixes;
     let stage = state.stage.clone().unwrap_or(FixStage::Start);
     let mut body = column![
-        steps_card(stage_step(&stage, state.manual_reason_manifests)),
+        // `stepsMarkup` over the provider flow's shared card
+        // chrome (fix round 1): Full download / Manifests /
+        // Apply fix rows, `active` > 3 marks every row done.
+        provider_flow::steps_card(
+            stage_step(&stage, state.manual_reason_manifests),
+            ["Full download", "Manifests", "Apply fix"],
+        ),
         // `.fixes-status { margin-top: 18px }`.
         container(
             text(stage_message(state))
@@ -1059,30 +1153,20 @@ fn flow_detail(state: &FixesState, stage: &FixStage) -> Option<Element<'static, 
             )
         }
         FixStage::ManualDownload { .. } | FixStage::WaitingFile => {
-            // Inline `<strong>{name}</strong>` runs, like the
-            // provider flow's name runs.
-            let mut runs = row![
-                text("The fix file has to be downloaded in your browser. Save it to your Downloads folder")
-                    .size(14)
-                    .color(p.muted),
-            ]
-            .align_y(Alignment::Center);
-            if let Some(manual) = &state.manual
-                && !manual.name.is_empty()
-            {
-                runs = runs.push(text(" as ").size(14).color(p.muted)).push(
-                    text(manual.name.clone())
-                        .size(14)
-                        .font(home::semibold())
-                        .color(p.fg),
-                );
-            }
-            runs = runs.push(
-                text(", or pick it yourself once it is ready.")
-                    .size(14)
-                    .color(p.muted),
-            );
-            Some(container(runs).width(Length::Fill).into())
+            // One wrapping paragraph (`renderFlow`'s detail markup):
+            // a `text::Rich` span list so the semibold
+            // `<strong>{name}</strong>` run flows with the muted
+            // text instead of sitting in a non-wrapping row.
+            let name = state
+                .manual
+                .as_ref()
+                .map(|manual| manual.name.clone())
+                .unwrap_or_default();
+            let paragraph = text::Rich::with_spans(manual_detail_spans(&name))
+                .size(14)
+                .width(Length::Fill)
+                .on_link_click(iced::never);
+            Some(container(paragraph).width(Length::Fill).into())
         }
         FixStage::Done => Some(
             text("Start the game from Steam to check that it runs.")
@@ -1093,6 +1177,31 @@ fn flow_detail(state: &FixesState, stage: &FixStage) -> Option<Element<'static, 
         ),
         _ => None,
     }
+}
+
+/// The manual detail paragraph's spans, copy verbatim from
+/// `renderFlow` (including the `<strong>{name}</strong>` emphasis,
+/// rendered as a semibold run): base sentence, optional
+/// " as {name}", then the pick-yourself tail.
+fn manual_detail_spans(name: &str) -> Vec<text::Span<'static, std::convert::Infallible>> {
+    let p = theme::palette();
+    let mut spans = vec![
+        text::Span::new(
+            "The fix file has to be downloaded in your browser. \
+         Save it to your Downloads folder",
+        )
+        .color(p.muted),
+    ];
+    if !name.is_empty() {
+        spans.push(text::Span::new(" as ").color(p.muted));
+        spans.push(
+            text::Span::new(name.to_string())
+                .font(home::semibold())
+                .color(p.fg),
+        );
+    }
+    spans.push(text::Span::new(", or pick it yourself once it is ready.").color(p.muted));
+    spans
 }
 
 /// `.fixes-progress`: 4 px track, accent fill at the percentage.
@@ -1238,98 +1347,6 @@ fn disabled_primary(label: &str) -> Element<'static, Message> {
             },
         )
         .into()
-}
-
-/// `stepsMarkup` + the card chrome: Full download / Manifests /
-/// Apply fix rows, `active` past the last step marks all done.
-fn steps_card(active: u8) -> Element<'static, Message> {
-    let p = theme::palette();
-    let mut rows = column![].spacing(0);
-    for (number, label) in [(1u8, "Full download"), (2, "Manifests"), (3, "Apply fix")] {
-        if number > 1 {
-            rows = rows.push(home::separator());
-        }
-        rows = rows.push(step_row(number, label, active));
-    }
-    container(rows)
-        .width(Length::Fill)
-        .clip(true)
-        .style(move |_theme: &iced::Theme| container::Style {
-            background: Some(iced::Background::Color(p.surface)),
-            border: iced::Border {
-                color: p.border,
-                width: 1.0,
-                radius: 12.0.into(),
-            },
-            ..container::Style::default()
-        })
-        .into()
-}
-
-fn step_row(number: u8, label: &str, active: u8) -> Element<'static, Message> {
-    let p = theme::palette();
-    let is_active = active == number;
-    let is_done = active > number;
-    let state_text = if is_done {
-        "Done"
-    } else if is_active {
-        "In progress"
-    } else {
-        ""
-    };
-    let num_color = if is_active || is_done {
-        p.accent
-    } else {
-        p.muted
-    };
-    let circle = container(
-        text(number.to_string())
-            .size(12)
-            .font(home::semibold())
-            .color(num_color),
-    )
-    .width(22.0)
-    .height(22.0)
-    .center_x(Length::Fixed(22.0))
-    .center_y(Length::Fixed(22.0))
-    .style(move |_theme: &iced::Theme| container::Style {
-        background: is_done.then_some(iced::Background::Color(p.accent_soft)),
-        border: iced::Border {
-            color: if is_active || is_done {
-                p.accent
-            } else {
-                p.border
-            },
-            width: 1.0,
-            radius: 11.0.into(),
-        },
-        ..container::Style::default()
-    });
-    container(
-        row![
-            circle,
-            text(label.to_string())
-                .size(14)
-                .width(Length::Fill)
-                .color(if is_active { p.fg } else { p.muted }),
-            text(state_text.to_string()).size(12).color(p.muted),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .width(Length::Fill),
-    )
-    .width(Length::Fill)
-    .padding(Padding {
-        top: 13.0,
-        right: 14.0,
-        bottom: 13.0,
-        left: 14.0,
-    })
-    .style(move |_theme: &iced::Theme| container::Style {
-        background: is_active.then_some(iced::Background::Color(p.accent_soft)),
-        ..container::Style::default()
-    })
-    .into()
 }
 
 // ── Icons ───────────────────────────────────────────────────────────
@@ -1589,10 +1606,17 @@ mod tests {
         let mut app = make_app();
         app.fixes.games = Some(vec![row("999", "Stale", true, Reason::Ready, true)]);
 
-        // Opening drops the cached rows back to loading (`open()`).
+        // Opening preserves the cached rows for immediate render
+        // (`open()` → `refresh()` renders `_games`, then reloads;
+        // fix round 1). Only a never-loaded list is in loading state.
         let _task = app.update(Message::FixesOpened);
         assert_eq!(app.panel, Panel::Fixes);
-        assert!(app.fixes.games.is_none(), "loading until the scan lands");
+        assert_eq!(
+            app.fixes.games.as_ref().map(|games| games.len()),
+            Some(1),
+            "cached rows stay rendered across reopen"
+        );
+        assert_eq!(app.fixes.games.as_ref().unwrap()[0].app_id, "999");
         assert!(app.fixes.active.is_none());
         drop(app.view());
 
@@ -1705,6 +1729,13 @@ mod tests {
         assert!(token.is_cancelled(), "unfinished flow is cancelled on Back");
         assert!(app.fixes.active.is_none());
         assert!(app.fixes.stage.is_none());
+        // …but the cached rows stay rendered while the reload runs
+        // (`refresh()` renders `_games` first; fix round 1).
+        assert_eq!(
+            app.fixes.games.as_ref().map(|games| games.len()),
+            Some(1),
+            "unfinished Back preserves the cached list"
+        );
 
         // A late stage from the orphaned stream is dropped.
         let _task = app.update(Message::FixStageReceived(FixStage::Done));
@@ -1744,8 +1775,9 @@ mod tests {
         )]));
         let _task = app.update(Message::FixGameClicked("400".to_string()));
 
-        // Download in Steam opens the install URI once, then the
-        // button disables itself as "Steam is open".
+        // Download in Steam opens the install URI once (no ACF in
+        // the temp root — the validate branch has its own test),
+        // then the button disables itself as "Steam is open".
         let _task = app.update(Message::FixStageReceived(FixStage::DownloadRequired {
             reason: Reason::NotDownloaded,
         }));
@@ -1777,15 +1809,42 @@ mod tests {
         drop(app.view());
 
         // Picking a file spawns the dialog (task dropped unexecuted);
-        // the supplied path is forwarded into the core supply channel.
+        // the supplied path is forwarded into the core supply
+        // channel. A stale-generation supply (a picker result from
+        // before a Back/close/reopen) is dropped without touching
+        // the current picker's guard (fix round 1).
         let _task = app.update(Message::FixPickFileClicked);
         assert!(app.fixes.picker_open);
+        let generation = app.fixes_generation.load(Ordering::SeqCst);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<PathBuf>(4);
         app.fixes.supply = Some(tx);
         let supplied = PathBuf::from("C:\\Downloads\\fix.zip");
-        let _task = app.update(Message::FixFileSupplied(supplied.clone()));
+        let _task = app.update(Message::FixFileSupplied(
+            generation.wrapping_add(99),
+            supplied.clone(),
+        ));
+        assert!(
+            app.fixes.picker_open,
+            "stale supply leaves the picker guard"
+        );
+        assert!(rx.try_recv().is_err(), "stale supply is not forwarded");
+        let _task = app.update(Message::FixFileSupplied(generation, supplied.clone()));
         assert!(!app.fixes.picker_open);
         assert_eq!(rx.try_recv().unwrap(), supplied);
+
+        // A supply outside the manual wait is gated even with the
+        // current generation (the picker button only exists there).
+        let _task = app.update(Message::FixStageReceived(FixStage::Downloading {
+            bytes_done: 1,
+            bytes_total: 2,
+        }));
+        app.fixes.picker_open = true;
+        let _task = app.update(Message::FixFileSupplied(generation, supplied.clone()));
+        assert!(!app.fixes.picker_open);
+        assert!(
+            rx.try_recv().is_err(),
+            "out-of-stage supply is not forwarded"
+        );
 
         // Cancel fires the token and stays on the flow screen.
         let token = app.fixes.cancel.clone().expect("cancel token");
@@ -1889,5 +1948,157 @@ mod tests {
             focus_targets(&app),
             vec![FocusTarget::PanelClose, FocusTarget::FixesBackToGames]
         );
+    }
+
+    #[test]
+    fn reason_status_text_matches_bridge() {
+        // `_REASON_TEXT` in `fixes_bridge.py`, verbatim.
+        assert_eq!(
+            reason_status_text(Reason::NotDownloaded),
+            "Waiting for Steam to start the download"
+        );
+        assert_eq!(
+            reason_status_text(Reason::Downloading),
+            "Steam is downloading the game"
+        );
+        assert_eq!(
+            reason_status_text(Reason::UpdateRequired),
+            "Steam needs to update the game"
+        );
+        assert_eq!(
+            reason_status_text(Reason::Busy),
+            "Steam is working on the game files"
+        );
+        assert_eq!(
+            reason_status_text(Reason::Incomplete),
+            "The game files are incomplete"
+        );
+        // `Ready` never rides a DownloadRequired; the JS fallback
+        // wording stands for it.
+        assert_eq!(
+            reason_status_text(Reason::Ready),
+            "Waiting for the game download"
+        );
+
+        // The status line routes DownloadRequired through the map.
+        let state = FixesState {
+            stage: Some(FixStage::DownloadRequired {
+                reason: Reason::Busy,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(stage_message(&state), "Steam is working on the game files");
+        // WaitingDownload carries no reason in the core, so its JS
+        // fallback stands (bridge reason text needs Task 11b).
+        let state = FixesState {
+            stage: Some(FixStage::WaitingDownload { pct: 40.0 }),
+            ..Default::default()
+        };
+        assert_eq!(stage_message(&state), "Waiting for Steam");
+    }
+
+    #[test]
+    fn open_steam_selects_validate_when_acf_exists() {
+        assert_eq!(steam_validate_uri("400"), "steam://validate/400");
+
+        // ACF present under the Steam root → validate (Python's
+        // `_bridge_fixes_open_download` verb selection).
+        let (mut app, opened) = recorder_app();
+        let _task = app.update(Message::FixesOpened);
+        let _task = app.update(Message::FixesListLoaded(vec![row(
+            "400",
+            "Portal",
+            true,
+            Reason::Ready,
+            true,
+        )]));
+        let _task = app.update(Message::FixGameClicked("400".to_string()));
+        let _task = app.update(Message::FixStageReceived(FixStage::DownloadRequired {
+            reason: Reason::Busy,
+        }));
+        let root = app.steam_path.clone().expect("steam root");
+        std::fs::write(
+            root.join("steamapps/appmanifest_400.acf"),
+            "\"AppState\"\n{\n}\n",
+        )
+        .unwrap();
+        let _task = app.update(Message::FixOpenSteamClicked);
+        assert_eq!(
+            opened.lock().unwrap().as_slice(),
+            ["steam://validate/400"],
+            "an existing ACF selects validate, not install"
+        );
+        assert!(app.fixes.steam_opened);
+        drop(app.view());
+    }
+
+    #[test]
+    fn synthetic_zero_download_prelude_does_not_seed_speed_baseline() {
+        let mut app = loaded_app(vec![row("400", "Portal", true, Reason::Ready, true)]);
+        let _task = app.update(Message::FixGameClicked("400".to_string()));
+
+        // The core's synthetic Downloading{0, 0} marker before a
+        // direct-link attempt: no baseline sample is taken from it,
+        // so the first real chunk computes no bogus instant speed.
+        let _task = app.update(Message::FixStageReceived(FixStage::Downloading {
+            bytes_done: 0,
+            bytes_total: 0,
+        }));
+        assert_eq!(app.fixes.dl_speed, 0.0);
+        assert!(app.fixes.dl_last_at.is_none(), "prelude sets no baseline");
+        assert_eq!(app.fixes.dl_last_bytes, 0);
+
+        let _task = app.update(Message::FixStageReceived(FixStage::Downloading {
+            bytes_done: 1_048_576,
+            bytes_total: 2_097_152,
+        }));
+        assert_eq!(app.fixes.dl_speed, 0.0, "first real chunk takes no sample");
+        assert!(
+            app.fixes.dl_last_at.is_some(),
+            "real chunk seeds the baseline"
+        );
+        assert_eq!(app.fixes.progress, 50.0);
+
+        // The next chunk samples against that baseline.
+        let _task = app.update(Message::FixStageReceived(FixStage::Downloading {
+            bytes_done: 2_097_152,
+            bytes_total: 2_097_152,
+        }));
+        assert!(app.fixes.dl_speed > 0.0, "second real chunk samples speed");
+    }
+
+    #[test]
+    fn manual_detail_spans_form_one_wrapping_paragraph() {
+        // With a name: base + " as " + semibold name + tail, one
+        // span list for a single wrapping Rich paragraph.
+        let with_name = manual_detail_spans("Portal Fix");
+        assert_eq!(with_name.len(), 4);
+        assert!(
+            with_name[0].font.is_none(),
+            "base run is regular muted text"
+        );
+        assert!(
+            with_name[2].font.is_some(),
+            "name run is the <strong> emphasis"
+        );
+        let joined = with_name
+            .iter()
+            .map(|span| format!("{span:?}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("Downloads folder"), "spans: {joined}");
+        assert!(joined.contains("Portal Fix"), "spans: {joined}");
+        assert!(joined.contains("pick it yourself"), "spans: {joined}");
+
+        // Without a name the emphasis and its lead-in are omitted
+        // (the JS conditional), leaving base + tail.
+        let without = manual_detail_spans("");
+        assert_eq!(without.len(), 2);
+        let joined = without
+            .iter()
+            .map(|span| format!("{span:?}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!joined.contains(" as "), "spans: {joined}");
     }
 }

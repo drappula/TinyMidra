@@ -278,7 +278,11 @@ pub enum Message {
     LibraryRemoveFinished(String, Result<String, String>),
     // Task 26 additions (fixes panel). An empty `FixFileSupplied`
     // path is the picker-cancelled case (the brief's variant carries
-    // no Option); the handler treats it as a no-op.
+    // no Option); the handler treats it as a no-op. Fix round 1:
+    // the variant also carries the `fixes_generation` captured when
+    // the picker was opened, so a stale picker result (panel
+    // closed/reopened, or Back + a new flow meanwhile) is dropped
+    // instead of feeding the wrong flow.
     /// The Fixes corner button: open the panel and (re)load the list
     /// (`FixesUI.open` in `fixes.js`).
     FixesOpened,
@@ -295,9 +299,10 @@ pub enum Message {
     /// The ManualDownload stage's "I have the file" button: opens
     /// the archive picker.
     FixPickFileClicked,
-    /// The archive picker returned a path (empty = cancelled); the
+    /// The archive picker returned a path (empty = cancelled),
+    /// tagged with the fixes generation captured at pick time; the
     /// path is forwarded into the core flow's supply channel.
-    FixFileSupplied(PathBuf),
+    FixFileSupplied(u64, PathBuf),
     /// The flow's Cancel button: fires the cancellation token.
     FixCancelClicked,
     /// The Done stage's "Start game" button.
@@ -855,7 +860,9 @@ impl App {
             Message::FixOpenSteamClicked => fixes_screen::open_steam_clicked(self),
             Message::FixOpenPageClicked => fixes_screen::open_page_clicked(self),
             Message::FixPickFileClicked => fixes_screen::pick_file_clicked(self),
-            Message::FixFileSupplied(path) => fixes_screen::file_supplied(self, path),
+            Message::FixFileSupplied(generation, path) => {
+                fixes_screen::file_supplied(self, generation, path)
+            }
             Message::FixCancelClicked => fixes_screen::cancel_clicked(self),
             Message::FixStartGameClicked => fixes_screen::start_game_clicked(self),
             Message::FixBackToGames => fixes_screen::back_pressed(self),
