@@ -10,7 +10,7 @@ description.workspace = true
 workspace = true
 
 [dependencies]
-iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "image", "tokio", "svg"] }
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "image", "tokio", "svg", "advanced"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 neomidra-core.workspace = true
 neomidra-providers.workspace = true

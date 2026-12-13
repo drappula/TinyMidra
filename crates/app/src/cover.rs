@@ -29,6 +29,12 @@
 //! is a pure function of the app id.
 
 use std::sync::OnceLock;
+use std::time::Duration;
+
+/// Per-request deadline for one chain hop, so a hanging CDN host
+/// cannot stall the row's cover (and its siblings) indefinitely;
+/// the next URL in the chain is tried after it.
+const COVER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Steamworks `_HEADERS` User-Agent (see `steam_search.rs`): the CDN
 /// is fetched with a browser UA like the web UI's `<img>` loads.
@@ -83,16 +89,31 @@ pub fn cover_urls(app_id: &str) -> Vec<String> {
     urls
 }
 
+/// Whether `bytes` starts with a known raster-image magic header
+/// (JPEG/PNG/GIF/WebP). A CDN error page served with a 200 (or an
+/// HTML interstitial) must not be cached as a cover and then fail
+/// decoding in the renderer; the chain walk continues instead —
+/// the decode-side analogue of the browser rejecting a bad `src`.
+fn looks_like_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8, 0xFF]) // JPEG
+        || bytes.starts_with(&[0x89, b'P', b'N', b'G']) // PNG
+        || bytes.starts_with(b"GIF8") // GIF87a/89a
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
 /// Fetch the first cover in the [`cover_urls`] chain that answers
 /// successfully, mirroring the JS `img.onerror = next` walk: stop at
-/// the first 200, `Err(())` once the chain is exhausted (the row then
-/// hides the image, like `img.style.visibility = 'hidden'`).
+/// the first 200 carrying image bytes, `Err(())` once the chain is
+/// exhausted (the row then hides the image, like
+/// `img.style.visibility = 'hidden'`). Each hop has a
+/// [`COVER_TIMEOUT`] deadline.
 pub(crate) async fn fetch_cover(app_id: &str) -> Result<Vec<u8>, ()> {
     let client = shared_client();
     for url in cover_urls(app_id) {
         let response = match client
             .get(&url)
             .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .timeout(COVER_TIMEOUT)
             .send()
             .await
         {
@@ -100,9 +121,27 @@ pub(crate) async fn fetch_cover(app_id: &str) -> Result<Vec<u8>, ()> {
             _ => continue,
         };
         match response.bytes().await {
-            Ok(bytes) if !bytes.is_empty() => return Ok(bytes.to_vec()),
+            Ok(bytes) if looks_like_image(&bytes) => return Ok(bytes.to_vec()),
             _ => continue,
         }
     }
     Err(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_image;
+
+    #[test]
+    fn image_magic_headers_accepted_and_rest_rejected() {
+        assert!(looks_like_image(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]));
+        assert!(looks_like_image(&[0x89, b'P', b'N', b'G', 0x0D]));
+        assert!(looks_like_image(b"GIF89a...."));
+        assert!(looks_like_image(b"RIFF\x00\x00\x00\x00WEBPVP8 "));
+        // CDN error pages and truncated bodies are not covers.
+        assert!(!looks_like_image(b"<html>404 Not Found</html>"));
+        assert!(!looks_like_image(b""));
+        assert!(!looks_like_image(&[0xFF, 0xD8]));
+        assert!(!looks_like_image(b"RIFF\x00\x00\x00\x00WAVE...."));
+    }
 }

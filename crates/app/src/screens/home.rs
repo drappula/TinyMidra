@@ -24,16 +24,19 @@
 //! Layout deviations forced by iced, recorded in the task report:
 //! native scrolling replaces the JS rAF wheel easing, the rotating
 //! CSS spinners render as a static "…", the bottom-only row
-//! separators are 1 px containers (iced borders are uniform), and
-//! the dropdown flows under the field instead of overlapping its
-//! bottom 16 px (a stack layer would clamp it to the field height).
+//! separators are 1 px containers (iced borders are uniform), the
+//! dropdown flows under the field instead of overlapping its
+//! bottom 16 px (a stack layer would clamp it to the field height),
+//! and the `:focus-visible` ring is a tracked border (iced buttons
+//! expose no focused style status; see `focus_ring`).
 
 use crate::cover;
-use crate::state::{App, Message, Panel, RemoveFlow, RemoveStage, Screen, SearchKind};
+use crate::state::{App, FocusTarget, Message, Panel, RemoveFlow, RemoveStage, Screen, SearchKind};
 use crate::theme;
 use iced::widget::image::Handle as ImageHandle;
 use iced::widget::{
-    Space, button, column, container, image, row, scrollable, stack, svg, text, text_input,
+    Space, button, column, container, image, mouse_area, row, scrollable, stack, svg, text,
+    text_input,
 };
 use iced::{Alignment, Color, Element, Font, Length, Padding, Task};
 use neomidra_core::library::{InstalledInfo, installed_games_for};
@@ -58,8 +61,7 @@ const SEARCH_LIMIT: usize = 10;
 /// The shell column width (`width: min(640px, 100%)`).
 const SHELL_WIDTH: f32 = 640.0;
 /// Dropdown cap height (`max-height: min(52vh, 460px)`); the vh half
-/// needs a window-size subscription, so the px cap is applied
-/// whenever the rows would overflow it.
+/// comes from the tracked window size (see `dropdown_cap`).
 const DROPDOWN_MAX_HEIGHT: f32 = 460.0;
 /// Discord corner button target (Python's `simple-discord` handler).
 const DISCORD_URL: &str = "https://discord.gg/steamidra";
@@ -92,20 +94,29 @@ fn hide_store_images(app: &App) -> bool {
 /// query has moved on by the time it lands.
 pub(crate) fn query_changed(app: &mut App, value: String) -> Task<Message> {
     app.home.query = value.clone();
+    // Text only arrives here from the input itself, so the box owns
+    // the keyboard right now (0.14 text inputs have no focus
+    // callbacks to tell us; clicks set the same flag via mouse_area).
+    app.search_input_focused = true;
+    // Every keystroke starts a new search generation; debounce,
+    // finish, and timeout messages from older ones are dropped,
+    // mirroring Python clearing its timers per search.
+    app.home.search_generation += 1;
+    let generation = app.home.search_generation;
     Task::perform(
         async move {
             tokio::time::sleep(SEARCH_DEBOUNCE).await;
-            value
+            (generation, value)
         },
-        Message::SearchDebounceElapsed,
+        |(generation, value)| Message::SearchDebounceElapsed(generation, value),
     )
 }
 
 /// The debounce fired (`runSearch` in `simple.js`): empty queries
 /// clear and close; otherwise the dropdown opens on the loading row,
 /// the 30 s deadline arms, and the search + timeout tasks spawn.
-pub(crate) fn debounce_elapsed(app: &mut App, tag: String) -> Task<Message> {
-    if tag.trim() != app.home.query.trim() {
+pub(crate) fn debounce_elapsed(app: &mut App, generation: u64, tag: String) -> Task<Message> {
+    if generation != app.home.search_generation || tag.trim() != app.home.query.trim() {
         return Task::none();
     }
     let query = tag.trim().to_string();
@@ -125,22 +136,29 @@ pub(crate) fn debounce_elapsed(app: &mut App, tag: String) -> Task<Message> {
     app.home.clicked_app_id = None;
     app.home.search_deadline = Some(std::time::Instant::now() + SEARCH_TIMEOUT);
     app.home.last_search_kind = Some(search_kind_for(&query));
+    // The rows the ring pointed at are being replaced.
+    if matches!(
+        app.focus_target,
+        Some(FocusTarget::ResultRow(_) | FocusTarget::SearchRemove(_))
+    ) {
+        app.focus_target = None;
+    }
 
     let metadata = app.metadata.clone();
     let search_query = query.clone();
     let search_task = Task::perform(
         async move {
             let results = run_search_query(&search_query, metadata).await;
-            (search_query, results)
+            (generation, search_query, results)
         },
-        |(query, results)| Message::SearchFinished(query, results),
+        |(generation, query, results)| Message::SearchFinished(generation, query, results),
     );
     let timeout_task = Task::perform(
         async move {
             tokio::time::sleep(SEARCH_TIMEOUT).await;
-            query
+            (generation, query)
         },
-        Message::SearchTimedOut,
+        |(generation, query)| Message::SearchTimedOut(generation, query),
     );
     Task::batch([search_task, timeout_task])
 }
@@ -168,10 +186,14 @@ async fn run_search_query(
 /// refresh and the covers.
 pub(crate) fn search_finished(
     app: &mut App,
+    generation: u64,
     tag: String,
     results: Vec<SearchResult>,
 ) -> Task<Message> {
-    if tag.trim() != app.home.query.trim() || app.home.query.trim().is_empty() {
+    if generation != app.home.search_generation
+        || tag.trim() != app.home.query.trim()
+        || app.home.query.trim().is_empty()
+    {
         return Task::none();
     }
     app.home.searching = false;
@@ -230,8 +252,11 @@ pub(crate) fn search_finished(
 
 /// The 30 s timer in `runSearch`: only the live query's timeout
 /// lands; the dropdown stays open on the timeout copy.
-pub(crate) fn search_timed_out(app: &mut App, tag: String) -> Task<Message> {
-    if tag.trim() != app.home.query.trim() || !app.home.searching {
+pub(crate) fn search_timed_out(app: &mut App, generation: u64, tag: String) -> Task<Message> {
+    if generation != app.home.search_generation
+        || tag.trim() != app.home.query.trim()
+        || !app.home.searching
+    {
         return Task::none();
     }
     app.home.searching = false;
@@ -278,6 +303,7 @@ pub(crate) fn result_clicked(app: &mut App, result: SearchResult) -> Task<Messag
     app.home.clicked_app_id = Some(result.app_id.clone());
     app.home.pending_search_result = Some(result);
     app.home.dropdown_open = false;
+    app.focus_target = None;
     app.screen = Screen::ProviderFlow;
     Task::none()
 }
@@ -305,7 +331,10 @@ pub(crate) fn remove_from_search(app: &mut App, app_id: String) -> Task<Message>
         path,
         stage: RemoveStage::ModeChoice,
     });
-    app.home.dropdown_open = false;
+    // The dropdown stays open underneath (Python never closes it on
+    // provider-flow open/close), so returning Home shows the rows
+    // again; only the focus ring moves with the screen change.
+    app.focus_target = None;
     app.screen = Screen::ProviderFlow;
     Task::none()
 }
@@ -318,23 +347,32 @@ pub(crate) fn remove_mode_chosen(app: &mut App, mode: RemoveMode) -> Task<Messag
     Task::none()
 }
 
+/// Head Back button (and Esc on either stage): close the whole
+/// flow. Python's provider Back runs `goBackScreen`, whose stack is
+/// empty here, so it lands in `closeProviderFlow` — both stages end
+/// at Home, unlike the confirm page's Cancel (fix round 1).
+pub(crate) fn remove_back(app: &mut App) -> Task<Message> {
+    app.home.remove = None;
+    app.focus_target = None;
+    app.screen = Screen::Home;
+    Task::none()
+}
+
 /// Cancel buttons: on the confirm page, back to the mode page; on
 /// the mode page, close the flow. Mirrors the two Cancel handlers in
-/// `showRemoveConfirm`/`showRemovePage`.
+/// `showRemoveConfirm`/`showRemovePage` (`simple.js:823-825` sends
+/// the confirm Cancel back to `showRemovePage`, not home).
 pub(crate) fn remove_cancelled(app: &mut App) -> Task<Message> {
     match app.home.remove.as_ref().map(|flow| flow.stage) {
         Some(RemoveStage::Confirm(_)) => {
             if let Some(flow) = &mut app.home.remove {
                 flow.stage = RemoveStage::ModeChoice;
             }
+            Task::none()
         }
-        Some(RemoveStage::ModeChoice) => {
-            app.home.remove = None;
-            app.screen = Screen::Home;
-        }
-        None => {}
+        Some(RemoveStage::ModeChoice) => remove_back(app),
+        None => Task::none(),
     }
-    Task::none()
 }
 
 /// "Yes, remove it": drop the installed entry and close the flow at
@@ -350,8 +388,19 @@ pub(crate) fn remove_confirmed(app: &mut App) -> Task<Message> {
         return Task::none();
     };
     app.home.installed.remove(&flow.app_id);
+    app.focus_target = None;
     app.screen = Screen::Home;
-    let steam_root = app.steam_path.clone().unwrap_or_default();
+    // No Steam path (first-run state): bail with a warning instead
+    // of running the deletion against an empty path. The flow still
+    // closes and the installed entry is dropped, like the JS yes
+    // handler, which never waits on the bridge result.
+    let Some(steam_root) = app.steam_path.clone() else {
+        tracing::warn!(
+            "remove from search aborted for {}: no Steam path resolved",
+            flow.app_id
+        );
+        return Task::none();
+    };
     Task::perform(
         async move {
             perform_delete(&steam_root, &flow.app_id, &flow.path, mode);
@@ -369,20 +418,185 @@ pub(crate) fn perform_delete(steam_path: &Path, app_id: &str, game_path: &Path, 
     }
 }
 
-/// Esc chain from `simple.js`: dropdown first, then the remove flow
-/// (the provider Back button), then the open panel.
+/// Esc chain: the remove flow's Back button first (closes the
+/// whole flow from either stage, unlike the confirm Cancel), then
+/// the dropdown, then the open panel. The flow outranks the
+/// dropdown because the dropdown intentionally stays open beneath
+/// the flow (fix round 1, ruling 5) — Python's literal handler
+/// would spend the first Esc on that invisible dropdown; the
+/// ruling mandates the one-press close instead.
 pub(crate) fn escape_pressed(app: &mut App) -> Task<Message> {
+    if app.home.remove.is_some() {
+        return remove_back(app);
+    }
     if app.home.dropdown_open {
         app.home.dropdown_open = false;
         return Task::none();
-    }
-    if app.home.remove.is_some() {
-        return remove_cancelled(app);
     }
     if app.panel != Panel::None {
         app.panel = Panel::None;
     }
     Task::none()
+}
+
+// ── Keyboard focus ring ────────────────────────────────────────────
+// iced 0.14 buttons carry no focus state in their style status, so
+// Tab order and the 2 px accent ring (`.simple-*:focus-visible`) are
+// tracked in `App.focus_target`. The search input keeps its real
+// widget focus in sync via focus operations, so typing, Tab, and
+// Enter/Space behave like the browser's: Space types in the box,
+// activates a ringed row/button elsewhere.
+
+/// The search input's widget id (shared by the view and focus ops).
+fn search_input_id() -> iced::widget::Id {
+    iced::widget::Id::new("simple-search-input")
+}
+
+/// Focusable elements in DOM order for the current screen, mirroring
+/// Python's tab order (hidden dropdown rows are not focusable).
+fn focus_targets(app: &App) -> Vec<FocusTarget> {
+    if app.panel != Panel::None {
+        return vec![FocusTarget::PanelClose];
+    }
+    match app.screen {
+        Screen::Home => {
+            let mut targets = vec![FocusTarget::SearchInput];
+            if app.home.dropdown_open {
+                for result in &app.home.results {
+                    targets.push(FocusTarget::ResultRow(result.app_id.clone()));
+                    let removable = app
+                        .home
+                        .installed
+                        .get(&result.app_id)
+                        .is_some_and(|info| info.installed || info.managed);
+                    if removable {
+                        targets.push(FocusTarget::SearchRemove(result.app_id.clone()));
+                    }
+                }
+            }
+            targets.extend([
+                FocusTarget::CornerDiscord,
+                FocusTarget::CornerLibrary,
+                FocusTarget::CornerFixes,
+                FocusTarget::CornerSettings,
+            ]);
+            targets
+        }
+        Screen::ProviderFlow => {
+            let Some(flow) = &app.home.remove else {
+                return Vec::new();
+            };
+            match flow.stage {
+                RemoveStage::ModeChoice => vec![
+                    FocusTarget::RemoveBack,
+                    FocusTarget::RemoveChoice(RemoveMode::Full),
+                    FocusTarget::RemoveChoice(RemoveMode::AppList),
+                    FocusTarget::RemoveCancel,
+                ],
+                RemoveStage::Confirm(_) => vec![
+                    FocusTarget::RemoveBack,
+                    FocusTarget::RemoveYes,
+                    FocusTarget::RemoveCancel,
+                ],
+            }
+        }
+        Screen::FirstRun => Vec::new(),
+    }
+}
+
+/// Tab / Shift+Tab: move the ring, keeping the search input's real
+/// widget focus in sync (focus op when landing on it, unfocus op
+/// when the ring leaves it while it owns the keyboard).
+pub(crate) fn focus_step(app: &mut App, forward: bool) -> Task<Message> {
+    let targets = focus_targets(app);
+    if targets.is_empty() {
+        app.focus_target = None;
+        return Task::none();
+    }
+    // A mouse-clicked input counts as the current stop even if the
+    // ring was never engaged.
+    let current = app.focus_target.clone().or(if app.search_input_focused {
+        Some(FocusTarget::SearchInput)
+    } else {
+        None
+    });
+    let index = current
+        .as_ref()
+        .and_then(|current| targets.iter().position(|target| target == current));
+    let next_index = match (index, forward) {
+        (Some(i), true) => (i + 1) % targets.len(),
+        (Some(i), false) => (i + targets.len() - 1) % targets.len(),
+        (None, true) => 0,
+        (None, false) => targets.len() - 1,
+    };
+    let target = targets[next_index].clone();
+    // Keep the tracked input-focus flag in sync with the op we are
+    // about to issue (0.14 text inputs expose no focus callbacks;
+    // mouse clicks on the field set the flag via `SearchInputFocusChanged`).
+    let entering_input = target == FocusTarget::SearchInput;
+    let leaving_input = !entering_input && app.search_input_focused;
+    app.focus_target = Some(target);
+    app.search_input_focused = entering_input;
+    if entering_input {
+        iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::focus::<()>(
+            search_input_id(),
+        ))
+        .map(|_| Message::FocusOperationDone)
+    } else if leaving_input {
+        iced::advanced::widget::operate(
+            iced::advanced::widget::operation::focusable::unfocus::<()>(),
+        )
+        .map(|_| Message::FocusOperationDone)
+    } else {
+        Task::none()
+    }
+}
+
+/// Enter/Space on the ringed element (`row.click()` in `simple.js`).
+/// No-ops while the search box owns the keyboard (typing wins) and
+/// on the input target itself.
+pub(crate) fn activate_focused(app: &mut App) -> Task<Message> {
+    if app.search_input_focused {
+        return Task::none();
+    }
+    let Some(target) = app.focus_target.clone() else {
+        return Task::none();
+    };
+    match target {
+        FocusTarget::SearchInput => Task::none(),
+        FocusTarget::ResultRow(app_id) => match app
+            .home
+            .results
+            .iter()
+            .find(|result| result.app_id == app_id)
+            .cloned()
+        {
+            Some(result) => result_clicked(app, result),
+            None => Task::none(),
+        },
+        FocusTarget::SearchRemove(app_id) => remove_from_search(app, app_id),
+        FocusTarget::CornerDiscord => open_url(DISCORD_URL),
+        FocusTarget::CornerLibrary => {
+            app.panel = Panel::Library;
+            Task::none()
+        }
+        FocusTarget::CornerFixes => {
+            app.panel = Panel::Fixes;
+            Task::none()
+        }
+        FocusTarget::CornerSettings => {
+            app.panel = Panel::Settings;
+            Task::none()
+        }
+        FocusTarget::RemoveBack => remove_back(app),
+        FocusTarget::RemoveChoice(mode) => remove_mode_chosen(app, mode),
+        FocusTarget::RemoveYes => remove_confirmed(app),
+        FocusTarget::RemoveCancel => remove_cancelled(app),
+        FocusTarget::PanelClose => {
+            app.panel = Panel::None;
+            Task::none()
+        }
+    }
 }
 
 /// Open a URL in the default browser (the Discord corner button's
@@ -488,9 +702,9 @@ fn separator() -> Element<'static, Message> {
         .into()
 }
 
-fn bold() -> Font {
+fn semibold() -> Font {
     Font {
-        weight: iced::font::Weight::Bold,
+        weight: iced::font::Weight::Semibold,
         ..Font::default()
     }
 }
@@ -500,12 +714,34 @@ fn bold() -> Font {
 /// The Simple shell: 640 px column (title, search field with its
 /// dropdown), plus the corner buttons — Discord top-right, Library /
 /// Fixes / Settings stacked bottom-right, in Python's DOM/CSS order.
+/// `.simple-title { font-size: clamp(40px, 7vw, 64px) }` from the
+/// tracked window width (64 px until the first resize event —
+/// already the clamped value at desktop widths).
+fn title_size(app: &App) -> f32 {
+    app.window_size
+        .map(|size| (size.width * 0.07).clamp(40.0, 64.0))
+        .unwrap_or(64.0)
+}
+
+/// `.simple-dropdown { max-height: min(52vh, 460px) }` from the
+/// tracked window height.
+fn dropdown_cap(app: &App) -> f32 {
+    app.window_size
+        .map(|size| (size.height * 0.52).min(DROPDOWN_MAX_HEIGHT))
+        .unwrap_or(DROPDOWN_MAX_HEIGHT)
+}
+
 pub fn view(app: &App) -> Element<'_, Message> {
     let p = theme::palette();
     let shell = column![
-        container(text("NeoMidra").size(34).color(p.accent))
-            .width(Length::Fill)
-            .align_x(Alignment::Center),
+        container(
+            text("NeoMidra")
+                .size(title_size(app))
+                .font(semibold())
+                .color(p.accent),
+        )
+        .width(Length::Fill)
+        .align_x(Alignment::Center),
         search_field(app),
     ]
     .spacing(28)
@@ -523,13 +759,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
         });
     // `.simple-ui` padding is clamp(72px, 18vh, 168px) top; 140 px is
     // that clamp at the default 780 px window height.
-    stack![body, corner_buttons()].into()
+    stack![body, corner_buttons(app)].into()
 }
 
 /// The search field with its dropdown stacked below it (the CSS
 /// dropdown is absolutely positioned at `top: calc(100% - 16px)`).
 fn search_field(app: &App) -> Element<'_, Message> {
     let input = text_input("Search for a game", &app.home.query)
+        .id(search_input_id())
         .on_input(Message::SearchQueryChanged)
         .width(Length::Fill)
         .padding(Padding {
@@ -563,7 +800,11 @@ fn search_field(app: &App) -> Element<'_, Message> {
         bottom: 0.0,
         left: 18.0,
     });
-    let field = stack![input, icon_overlay].width(Length::Fill);
+    // 0.14 text inputs have no focus callbacks; a press anywhere on
+    // the field records that the box owns the keyboard (the click
+    // itself still lands in the input natively).
+    let field = mouse_area(stack![input, icon_overlay].width(Length::Fill))
+        .on_press(Message::SearchInputFocusChanged(true));
     if !app.home.dropdown_open {
         return field.into();
     }
@@ -645,15 +886,44 @@ fn dropdown_content(app: &App) -> Element<'_, Message> {
             },
             ..container::Style::default()
         });
-    // Cap tall result lists at the CSS max-height and scroll inside;
-    // short content (loading/empty/few rows) keeps its natural height.
-    if !home.searching && home.results.len() > 8 {
+    // Cap tall result lists at the CSS max-height (min(52vh, 460px)
+    // from the tracked window size) and scroll inside; short content
+    // (loading/empty/few rows) keeps its natural height. Row height
+    // is the fixed 54 px from `result_row`, plus 1 px separators and
+    // the box's 16 px top padding.
+    let cap = dropdown_cap(app);
+    let rows = home.results.len() as f32;
+    let content_height = 16.0 + rows * 54.0 + (rows - 1.0).max(0.0);
+    if !home.searching && content_height > cap {
         scrollable(boxed)
-            .height(Length::Fixed(DROPDOWN_MAX_HEIGHT))
+            .height(Length::Fixed(cap))
             .width(Length::Fill)
             .into()
     } else {
         boxed.into()
+    }
+}
+
+/// Whether a button status counts as the CSS `:hover` state.
+fn is_hovered(status: button::Status) -> bool {
+    matches!(status, button::Status::Hovered | button::Status::Pressed)
+}
+
+/// The `:focus-visible` ring (`simple.css:271-283`: 2 px accent
+/// outline; iced has no outline offset, so the border takes the
+/// ring's place, keeping the fallback's radius). iced 0.14 buttons
+/// expose no focused status, so `focused` comes from the tracked
+/// `App.focus_target`.
+fn focus_ring(focused: bool, fallback: iced::Border) -> iced::Border {
+    if focused {
+        let p = theme::palette();
+        iced::Border {
+            color: p.accent,
+            width: 2.0,
+            radius: fallback.radius,
+        }
+    } else {
+        fallback
     }
 }
 
@@ -697,7 +967,7 @@ fn result_row<'a>(app: &'a App, result: &SearchResult) -> Element<'a, Message> {
         result.name.clone()
     };
     let text_column = column![
-        text(name).size(13).font(bold()).color(p.fg),
+        text(name).size(13).font(semibold()).color(p.fg),
         text(result.app_id.clone()).size(12).color(p.muted),
     ]
     .spacing(3)
@@ -710,8 +980,11 @@ fn result_row<'a>(app: &'a App, result: &SearchResult) -> Element<'a, Message> {
     .on_press(Message::ResultClicked(result.clone()))
     .width(Length::Fill)
     .style(
-        move |_theme: &iced::Theme, _status: button::Status| button::Style {
-            background: None,
+        move |_theme: &iced::Theme, status: button::Status| button::Style {
+            // `.simple-result:hover` (glass override): a faint white
+            // wash. The focus ring sits on the outer row container.
+            background: is_hovered(status)
+                .then(|| iced::Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.06))),
             border: iced::Border::default(),
             shadow: iced::Shadow::default(),
             text_color: p.fg,
@@ -721,7 +994,7 @@ fn result_row<'a>(app: &'a App, result: &SearchResult) -> Element<'a, Message> {
     let mut trailing = row![].spacing(10).align_y(Alignment::Center);
     if result.drm {
         trailing = trailing.push(
-            container(text("DRM").size(11).font(bold()).color(p.accent))
+            container(text("DRM").size(11).font(semibold()).color(p.accent))
                 .padding(Padding {
                     top: 3.0,
                     right: 7.0,
@@ -745,8 +1018,10 @@ fn result_row<'a>(app: &'a App, result: &SearchResult) -> Element<'a, Message> {
         .get(&result.app_id)
         .is_some_and(|info| info.installed || info.managed);
     if installed {
+        let remove_focused =
+            app.focus_target == Some(FocusTarget::SearchRemove(result.app_id.clone()));
         trailing = trailing.push(
-            button(text("Remove").size(12).font(bold()))
+            button(text("Remove").size(12).font(semibold()))
                 .on_press(Message::RemoveFromSearch(result.app_id.clone()))
                 .padding(Padding {
                     top: 7.0,
@@ -754,30 +1029,38 @@ fn result_row<'a>(app: &'a App, result: &SearchResult) -> Element<'a, Message> {
                     bottom: 7.0,
                     left: 12.0,
                 })
-                .style(
-                    move |_theme: &iced::Theme, _status: button::Status| button::Style {
-                        background: Some(iced::Background::Color(Color::from_rgba(
-                            1.0,
-                            77.0 / 255.0,
-                            79.0 / 255.0,
-                            0.12,
-                        ))),
-                        border: iced::Border {
-                            color: p.danger,
-                            width: 1.0,
-                            radius: 999.0.into(),
-                        },
+                .style(move |_theme: &iced::Theme, status: button::Status| {
+                    // `.simple-remove:hover`: solid danger fill,
+                    // white text (the -1px lift has no analogue).
+                    let hovered = is_hovered(status);
+                    button::Style {
+                        background: Some(iced::Background::Color(if hovered {
+                            p.danger
+                        } else {
+                            Color::from_rgba(1.0, 77.0 / 255.0, 79.0 / 255.0, 0.12)
+                        })),
+                        border: focus_ring(
+                            remove_focused,
+                            iced::Border {
+                                color: p.danger,
+                                width: 1.0,
+                                radius: 999.0.into(),
+                            },
+                        ),
                         shadow: iced::Shadow::default(),
-                        text_color: p.danger,
+                        text_color: if hovered { Color::WHITE } else { p.danger },
                         ..button::Style::default()
-                    },
-                ),
+                    }
+                }),
         );
     }
     if app.home.clicked_app_id.as_deref() == Some(result.app_id.as_str()) {
         // The row spinner (`simple-result-spinner`), static as above.
         trailing = trailing.push(text("…").color(p.accent).size(16));
     }
+    // The ring wraps the whole row (Python's row outline), so it
+    // lives on this container rather than the inner row button.
+    let row_focused = app.focus_target == Some(FocusTarget::ResultRow(result.app_id.clone()));
     container(
         row![row_button, trailing]
             .padding(Padding {
@@ -792,6 +1075,10 @@ fn result_row<'a>(app: &'a App, result: &SearchResult) -> Element<'a, Message> {
     .width(Length::Fill)
     .height(Length::Fixed(54.0))
     .center_y(Length::Fixed(54.0))
+    .style(move |_theme: &iced::Theme| container::Style {
+        border: focus_ring(row_focused, iced::Border::default()),
+        ..container::Style::default()
+    })
     .into()
 }
 
@@ -799,14 +1086,27 @@ fn result_row<'a>(app: &'a App, result: &SearchResult) -> Element<'a, Message> {
 /// stacked bottom-right (`.simple-cog*` positions: bottoms 130/76/22
 /// with 44 px circles, i.e. 10 px gaps). Discord opens its invite;
 /// the others open their (still scaffolded) panels.
-fn corner_buttons() -> Element<'static, Message> {
+fn corner_buttons(app: &App) -> Element<'static, Message> {
     let discord = corner_button(
         discord_icon(20.0),
         Message::OpenUrl(DISCORD_URL.to_string()),
+        app.focus_target == Some(FocusTarget::CornerDiscord),
     );
-    let library = corner_button(library_icon(20.0), Message::OpenPanel(Panel::Library));
-    let fixes = corner_button(fixes_icon(20.0), Message::OpenPanel(Panel::Fixes));
-    let settings = corner_button(settings_icon(20.0), Message::OpenPanel(Panel::Settings));
+    let library = corner_button(
+        library_icon(20.0),
+        Message::OpenPanel(Panel::Library),
+        app.focus_target == Some(FocusTarget::CornerLibrary),
+    );
+    let fixes = corner_button(
+        fixes_icon(20.0),
+        Message::OpenPanel(Panel::Fixes),
+        app.focus_target == Some(FocusTarget::CornerFixes),
+    );
+    let settings = corner_button(
+        settings_icon(20.0),
+        Message::OpenPanel(Panel::Settings),
+        app.focus_target == Some(FocusTarget::CornerSettings),
+    );
     let bottom_stack = container(column![library, fixes, settings].spacing(10))
         .width(Length::Fill)
         .align_x(Alignment::End)
@@ -837,25 +1137,34 @@ fn corner_buttons() -> Element<'static, Message> {
     .into()
 }
 
-fn corner_button(icon: svg::Svg<'static>, message: Message) -> Element<'static, Message> {
+fn corner_button(
+    icon: svg::Svg<'static>,
+    message: Message,
+    focused: bool,
+) -> Element<'static, Message> {
     let p = theme::palette();
     button(icon)
         .width(44.0)
         .height(44.0)
         .on_press(message)
         .style(move |_theme: &iced::Theme, status: button::Status| {
-            let background = if status == button::Status::Hovered {
+            // `.simple-cog:hover`: lighter glass + accent border.
+            let hovered = is_hovered(status);
+            let background = if hovered {
                 Color::from_rgba(1.0, 1.0, 1.0, 0.14)
             } else {
                 Color::from_rgba(1.0, 1.0, 1.0, 0.08)
             };
             button::Style {
                 background: Some(iced::Background::Color(background)),
-                border: iced::Border {
-                    color: p.border,
-                    width: 1.0,
-                    radius: 22.0.into(),
-                },
+                border: focus_ring(
+                    focused,
+                    iced::Border {
+                        color: if hovered { p.accent } else { p.border },
+                        width: 1.0,
+                        radius: 22.0.into(),
+                    },
+                ),
                 shadow: iced::Shadow::default(),
                 text_color: p.muted,
                 ..button::Style::default()
@@ -873,10 +1182,10 @@ pub fn remove_view(app: &App) -> Element<'_, Message> {
         return container(Space::new()).into();
     };
     let body = match flow.stage {
-        RemoveStage::ModeChoice => remove_mode_body(flow),
-        RemoveStage::Confirm(mode) => remove_confirm_body(flow, mode),
+        RemoveStage::ModeChoice => remove_mode_body(app, flow),
+        RemoveStage::Confirm(mode) => remove_confirm_body(app, flow, mode),
     };
-    let shell = column![remove_head(), body]
+    let shell = column![remove_head(app), body]
         .spacing(0)
         .width(SHELL_WIDTH)
         .align_x(Alignment::Start);
@@ -893,55 +1202,74 @@ pub fn remove_view(app: &App) -> Element<'_, Message> {
         .into()
 }
 
-/// `providerHead('Remove game')`: Back button + title.
-fn remove_head() -> Element<'static, Message> {
+/// `providerHead('Remove game')`: Back button + title. Back closes
+/// the whole flow from either stage (`goBackScreen` → empty stack →
+/// `closeProviderFlow`); only the confirm page's Cancel stages back.
+fn remove_head(app: &App) -> Element<'static, Message> {
     let p = theme::palette();
+    let back_focused = app.focus_target == Some(FocusTarget::RemoveBack);
     let back = button(
-        row![back_icon(14.0), text("Back").size(13).color(p.muted)]
+        row![back_icon(14.0), text("Back").size(13)]
             .spacing(6)
             .align_y(Alignment::Center),
     )
-    .on_press(Message::RemoveCancelled)
+    .on_press(Message::RemoveBack)
     .padding(Padding {
         top: 8.0,
         right: 10.0,
         bottom: 8.0,
         left: 10.0,
     })
-    .style(
-        move |_theme: &iced::Theme, _status: button::Status| button::Style {
+    .style(move |_theme: &iced::Theme, status: button::Status| {
+        // `.simple-back:hover`: fg text, lightened border (the
+        // glass override's rgba(255,255,255,.18) wins over accent).
+        let hovered = is_hovered(status);
+        button::Style {
             background: Some(iced::Background::Color(p.surface)),
-            border: iced::Border {
-                color: p.border,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
+            border: focus_ring(
+                back_focused,
+                iced::Border {
+                    color: if hovered {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                    } else {
+                        p.border
+                    },
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+            ),
             shadow: iced::Shadow::default(),
-            text_color: p.muted,
+            text_color: if hovered { p.fg } else { p.muted },
             ..button::Style::default()
-        },
-    );
+        }
+    });
     container(
-        row![back, text("Remove game").size(22).font(bold()).color(p.fg)]
-            .spacing(18)
-            .align_y(Alignment::Center)
-            .padding(Padding {
-                top: 0.0,
-                right: 0.0,
-                bottom: 28.0,
-                left: 0.0,
-            }),
+        row![
+            back,
+            text("Remove game").size(22).font(semibold()).color(p.fg)
+        ]
+        .spacing(18)
+        .align_y(Alignment::Center)
+        .padding(Padding {
+            top: 0.0,
+            right: 0.0,
+            bottom: 28.0,
+            left: 0.0,
+        }),
     )
     .width(Length::Fill)
     .into()
 }
 
 /// `showRemovePage`'s two mode choices and their exact copy.
-fn remove_mode_body(flow: &RemoveFlow) -> Element<'_, Message> {
+fn remove_mode_body<'a>(app: &'a App, flow: &'a RemoveFlow) -> Element<'a, Message> {
     let p = theme::palette();
     let question = row![
         text("How do you want to remove ").size(14).color(p.muted),
-        text(flow.name.clone()).size(14).font(bold()).color(p.fg),
+        text(flow.name.clone())
+            .size(14)
+            .font(semibold())
+            .color(p.fg),
         text("?").size(14).color(p.muted),
     ]
     .align_y(Alignment::Center);
@@ -950,12 +1278,14 @@ fn remove_mode_body(flow: &RemoveFlow) -> Element<'_, Message> {
         "Remove all files",
         "Permanently deletes the game files and its library entry. Cannot be undone.",
         RemoveMode::Full,
+        app.focus_target == Some(FocusTarget::RemoveChoice(RemoveMode::Full)),
     );
     let applist = remove_choice(
         link_icon(22.0),
         "Unregister from Steam",
         "Removes the game from your Steam library. The files stay on disk.",
         RemoveMode::AppList,
+        app.focus_target == Some(FocusTarget::RemoveChoice(RemoveMode::AppList)),
     );
     let choices = container(column![full, separator(), applist].spacing(0))
         .width(Length::Fill)
@@ -976,7 +1306,11 @@ fn remove_mode_body(flow: &RemoveFlow) -> Element<'_, Message> {
             bottom: 0.0,
             left: 0.0,
         }),
-        remove_actions(vec![secondary_button("Cancel", Message::RemoveCancelled)]),
+        remove_actions(vec![secondary_button(
+            "Cancel",
+            Message::RemoveCancelled,
+            app.focus_target == Some(FocusTarget::RemoveCancel),
+        )]),
     ]
     .width(Length::Fill)
     .into()
@@ -985,7 +1319,11 @@ fn remove_mode_body(flow: &RemoveFlow) -> Element<'_, Message> {
 /// `showRemoveConfirm`: question, the chosen mode's title + blurb,
 /// and Yes/Cancel. Cancel returns to the mode page (the update
 /// handler owns that staging).
-fn remove_confirm_body(flow: &RemoveFlow, mode: RemoveMode) -> Element<'_, Message> {
+fn remove_confirm_body<'a>(
+    app: &'a App,
+    flow: &'a RemoveFlow,
+    mode: RemoveMode,
+) -> Element<'a, Message> {
     let p = theme::palette();
     let (title, desc) = match mode {
         RemoveMode::Full => (
@@ -1004,7 +1342,10 @@ fn remove_confirm_body(flow: &RemoveFlow, mode: RemoveMode) -> Element<'_, Messa
         text("Are you sure you want to remove ")
             .size(14)
             .color(p.muted),
-        text(flow.name.clone()).size(14).font(bold()).color(p.fg),
+        text(flow.name.clone())
+            .size(14)
+            .font(semibold())
+            .color(p.fg),
         text("?").size(14).color(p.muted),
     ]
     .align_y(Alignment::Center);
@@ -1013,6 +1354,7 @@ fn remove_confirm_body(flow: &RemoveFlow, mode: RemoveMode) -> Element<'_, Messa
     } else {
         format!("{title}. {desc}")
     };
+    let yes_focused = app.focus_target == Some(FocusTarget::RemoveYes);
     let yes: Element<'static, Message> = {
         let p = theme::palette();
         button(text("Yes, remove it").size(14))
@@ -1025,13 +1367,22 @@ fn remove_confirm_body(flow: &RemoveFlow, mode: RemoveMode) -> Element<'_, Messa
             })
             .height(44.0)
             .style(
-                move |_theme: &iced::Theme, _status: button::Status| button::Style {
-                    background: Some(iced::Background::Color(p.danger)),
-                    border: iced::Border {
-                        color: p.danger,
-                        width: 1.0,
-                        radius: 10.0.into(),
-                    },
+                move |_theme: &iced::Theme, status: button::Status| button::Style {
+                    // `.simple-primary:hover`: brightness(1.08) —
+                    // approximated by the lifted danger rgb.
+                    background: Some(iced::Background::Color(if is_hovered(status) {
+                        Color::from_rgb8(255, 83, 85)
+                    } else {
+                        p.danger
+                    })),
+                    border: focus_ring(
+                        yes_focused,
+                        iced::Border {
+                            color: p.danger,
+                            width: 1.0,
+                            radius: 10.0.into(),
+                        },
+                    ),
                     shadow: iced::Shadow::default(),
                     text_color: Color::WHITE,
                     ..button::Style::default()
@@ -1049,7 +1400,11 @@ fn remove_confirm_body(flow: &RemoveFlow, mode: RemoveMode) -> Element<'_, Messa
         }),
         remove_actions(vec![
             yes,
-            secondary_button("Cancel", Message::RemoveCancelled)
+            secondary_button(
+                "Cancel",
+                Message::RemoveCancelled,
+                app.focus_target == Some(FocusTarget::RemoveCancel),
+            ),
         ]),
     ]
     .width(Length::Fill)
@@ -1063,6 +1418,7 @@ fn remove_choice(
     title: &'static str,
     desc: &'static str,
     mode: RemoveMode,
+    focused: bool,
 ) -> Element<'static, Message> {
     let p = theme::palette();
     let icon_box = container(icon)
@@ -1098,15 +1454,29 @@ fn remove_choice(
     )
     .width(Length::Fill)
     .on_press(Message::RemoveModeChosen(mode))
-    .style(
-        move |_theme: &iced::Theme, _status: button::Status| button::Style {
-            background: None,
-            border: iced::Border::default(),
+    .style(move |_theme: &iced::Theme, status: button::Status| {
+        // `.simple-action:hover`: surface-hover fill; the glass
+        // override's light border replaces the accent one.
+        let hovered = is_hovered(status);
+        button::Style {
+            background: hovered.then_some(iced::Background::Color(p.surface_hover)),
+            border: focus_ring(
+                focused,
+                if hovered {
+                    iced::Border {
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+                        width: 1.0,
+                        radius: 0.0.into(),
+                    }
+                } else {
+                    iced::Border::default()
+                },
+            ),
             shadow: iced::Shadow::default(),
             text_color: p.fg,
             ..button::Style::default()
-        },
-    )
+        }
+    })
     .into()
 }
 
@@ -1125,7 +1495,11 @@ fn remove_actions(actions: Vec<Element<'_, Message>>) -> Element<'_, Message> {
 }
 
 /// `.simple-secondary`: the quiet bordered button.
-fn secondary_button(label: &'static str, message: Message) -> Element<'static, Message> {
+fn secondary_button(
+    label: &'static str,
+    message: Message,
+    focused: bool,
+) -> Element<'static, Message> {
     let p = theme::palette();
     button(text(label).size(14))
         .on_press(message)
@@ -1136,26 +1510,40 @@ fn secondary_button(label: &'static str, message: Message) -> Element<'static, M
             left: 18.0,
         })
         .height(44.0)
-        .style(
-            move |_theme: &iced::Theme, _status: button::Status| button::Style {
-                background: Some(iced::Background::Color(p.surface)),
-                border: iced::Border {
-                    color: p.border,
-                    width: 1.0,
-                    radius: 10.0.into(),
-                },
+        .style(move |_theme: &iced::Theme, status: button::Status| {
+            // `.simple-secondary:hover`: surface-hover fill,
+            // accent text, glass-override light border.
+            let hovered = is_hovered(status);
+            button::Style {
+                background: Some(iced::Background::Color(if hovered {
+                    p.surface_hover
+                } else {
+                    p.surface
+                })),
+                border: focus_ring(
+                    focused,
+                    iced::Border {
+                        color: if hovered {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                        } else {
+                            p.border
+                        },
+                        width: 1.0,
+                        radius: 10.0.into(),
+                    },
+                ),
                 shadow: iced::Shadow::default(),
-                text_color: p.fg,
+                text_color: if hovered { p.accent } else { p.fg },
                 ..button::Style::default()
-            },
-        )
+            }
+        })
         .into()
 }
 
 #[cfg(test)]
 mod tests {
     use crate::cover::cover_urls;
-    use crate::state::{App, Message, RemoveStage, Screen, SearchKind};
+    use crate::state::{App, FocusTarget, Message, RemoveStage, Screen, SearchKind};
     use neomidra_core::library::InstalledInfo;
     use neomidra_core::remove::RemoveMode;
     use neomidra_core::settings::Settings;
@@ -1214,22 +1602,40 @@ mod tests {
         let mut app = home_app(valid_path);
 
         let _task = app.update(Message::SearchQueryChanged("portal".to_string()));
+        let generation = app.home.search_generation;
         // A finish tagged for an older query is discarded, mirroring
         // `renderResults`' trimmed-query comparison in `simple.js`.
-        let _task = app.update(Message::SearchFinished("porta".to_string(), vec![portal()]));
+        let _task = app.update(Message::SearchFinished(
+            generation,
+            "porta".to_string(),
+            vec![portal()],
+        ));
         assert!(app.home.results.is_empty());
 
         let _task = app.update(Message::SearchFinished(
+            generation,
             "portal".to_string(),
             vec![portal()],
         ));
         assert_eq!(app.home.results.len(), 1);
         assert_eq!(app.home.results[0].name, "Portal");
 
+        // A finish from an older generation is discarded even when
+        // the query text matches again (fix round 1: the generation
+        // counter supersedes the trimmed-text check alone).
+        let _task = app.update(Message::SearchQueryChanged("portal".to_string()));
+        let _task = app.update(Message::SearchFinished(
+            generation,
+            "portal".to_string(),
+            vec![result("570", "Dota 2", false)],
+        ));
+        assert_eq!(app.home.results[0].name, "Portal");
+
         // The comparison trims both sides, like Python's
         // `String(data.query || '').trim() !== input.value.trim()`.
         let _task = app.update(Message::SearchQueryChanged("  portal  ".to_string()));
         let _task = app.update(Message::SearchFinished(
+            app.home.search_generation,
             "portal".to_string(),
             vec![result("570", "Dota 2", false)],
         ));
@@ -1238,7 +1644,10 @@ mod tests {
         // Clearing the query closes the dropdown and drops the rows,
         // mirroring `runSearch`'s empty-query branch.
         let _task = app.update(Message::SearchQueryChanged(String::new()));
-        let _task = app.update(Message::SearchDebounceElapsed(String::new()));
+        let _task = app.update(Message::SearchDebounceElapsed(
+            app.home.search_generation,
+            String::new(),
+        ));
         assert!(app.home.results.is_empty());
         assert!(!app.home.searching);
         assert!(!app.home.dropdown_open);
@@ -1252,24 +1661,35 @@ mod tests {
         // All-digit, ≤10 chars: the resolve path is selected first
         // (recorded for this test), and the search starts.
         let _task = app.update(Message::SearchQueryChanged("400".to_string()));
-        let _task = app.update(Message::SearchDebounceElapsed("400".to_string()));
+        let _task = app.update(Message::SearchDebounceElapsed(
+            app.home.search_generation,
+            "400".to_string(),
+        ));
         assert_eq!(app.home.last_search_kind, Some(SearchKind::Resolve));
         assert!(app.home.searching);
         assert!(app.home.search_deadline.is_some());
 
-        // A held-over debounce for a superseded query starts nothing.
-        let _task = app.update(Message::SearchDebounceElapsed("40".to_string()));
+        // A held-over debounce for a superseded generation starts
+        // nothing (generation 0 predates every keystroke).
+        let _task = app.update(Message::SearchDebounceElapsed(0, "40".to_string()));
         assert_eq!(app.home.last_search_kind, Some(SearchKind::Resolve));
+        assert!(app.home.searching);
 
         // Non-numeric queries go straight to suggestions.
         let _task = app.update(Message::SearchQueryChanged("portal".to_string()));
-        let _task = app.update(Message::SearchDebounceElapsed("portal".to_string()));
+        let _task = app.update(Message::SearchDebounceElapsed(
+            app.home.search_generation,
+            "portal".to_string(),
+        ));
         assert_eq!(app.home.last_search_kind, Some(SearchKind::Suggestions));
 
         // More than 10 digits, or digits mixed with letters: suggestions.
         for query in ["12345678901", "12a3"] {
             let _task = app.update(Message::SearchQueryChanged(query.to_string()));
-            let _task = app.update(Message::SearchDebounceElapsed(query.to_string()));
+            let _task = app.update(Message::SearchDebounceElapsed(
+                app.home.search_generation,
+                query.to_string(),
+            ));
             assert_eq!(
                 app.home.last_search_kind,
                 Some(SearchKind::Suggestions),
@@ -1280,7 +1700,10 @@ mod tests {
         // Leading zeros still count as a numeric AppID (the bridge
         // normalizes via `str(int(query))` in `resolve_app_id`).
         let _task = app.update(Message::SearchQueryChanged("0400".to_string()));
-        let _task = app.update(Message::SearchDebounceElapsed("0400".to_string()));
+        let _task = app.update(Message::SearchDebounceElapsed(
+            app.home.search_generation,
+            "0400".to_string(),
+        ));
         assert_eq!(app.home.last_search_kind, Some(SearchKind::Resolve));
     }
 
@@ -1381,7 +1804,10 @@ mod tests {
         let (_steam_dir, valid_path) = valid_steam_root();
         let mut app = home_app(valid_path);
         let _task = app.update(Message::SearchQueryChanged("portal".to_string()));
-        let _task = app.update(Message::SearchDebounceElapsed("portal".to_string()));
+        let _task = app.update(Message::SearchDebounceElapsed(
+            app.home.search_generation,
+            "portal".to_string(),
+        ));
         assert!(app.home.dropdown_open);
 
         let _task = app.update(Message::ResultClicked(portal()));
@@ -1395,25 +1821,41 @@ mod tests {
         let (_steam_dir, valid_path) = valid_steam_root();
         let mut app = home_app(valid_path);
         let _task = app.update(Message::SearchQueryChanged("portal".to_string()));
-        let _task = app.update(Message::SearchDebounceElapsed("portal".to_string()));
+        let generation = app.home.search_generation;
+        let _task = app.update(Message::SearchDebounceElapsed(
+            generation,
+            "portal".to_string(),
+        ));
         assert!(app.home.searching);
         assert!(app.home.search_deadline.is_some());
 
-        // A stale timeout (older query) changes nothing.
-        let _task = app.update(Message::SearchTimedOut("porta".to_string()));
+        // A stale timeout (older generation or older query) changes
+        // nothing.
+        let _task = app.update(Message::SearchTimedOut(0, "portal".to_string()));
+        let _task = app.update(Message::SearchTimedOut(generation, "porta".to_string()));
         assert!(app.home.searching);
         assert!(!app.home.timed_out);
 
         // The live timeout lands on "Steam did not respond. Try again."
         // (the `timed_out` flag drives that copy in the view).
-        let _task = app.update(Message::SearchTimedOut("portal".to_string()));
+        let _task = app.update(Message::SearchTimedOut(generation, "portal".to_string()));
         assert!(!app.home.searching);
         assert!(app.home.timed_out);
         assert!(app.home.search_deadline.is_none());
 
-        // A late finish still applies and clears the timeout, matching
-        // `renderResults` clearing `_searchTimeout` on arrival.
+        // A late finish from an older generation is still dropped…
         let _task = app.update(Message::SearchFinished(
+            0,
+            "portal".to_string(),
+            vec![portal()],
+        ));
+        assert!(app.home.results.is_empty());
+
+        // …while the live generation's late finish applies and
+        // clears the timeout, matching `renderResults` clearing
+        // `_searchTimeout` on arrival.
+        let _task = app.update(Message::SearchFinished(
+            generation,
             "portal".to_string(),
             vec![portal()],
         ));
@@ -1439,5 +1881,211 @@ mod tests {
         let _task = app.update(Message::CoverLoaded("570".to_string(), Err(())));
         assert!(!app.covers.contains_key("570"));
         assert!(!app.covers_pending.contains("570"));
+    }
+
+    #[test]
+    fn installed_loaded_merges_and_drops() {
+        let (_steam_dir, valid_path) = valid_steam_root();
+        let mut app = home_app(valid_path);
+        let info = |installed: bool, managed: bool| InstalledInfo {
+            installed,
+            managed,
+            path: PathBuf::from("/games/x"),
+        };
+        app.home
+            .installed
+            .insert("400".to_string(), info(true, false));
+        app.home
+            .installed
+            .insert("570".to_string(), info(true, true));
+        app.home.installed_pending = true;
+
+        // installed||managed entries are kept (and refreshed), the
+        // rest are dropped — `refreshInstalledGames`' merge rule.
+        let mut map = std::collections::HashMap::new();
+        map.insert("400".to_string(), info(false, false));
+        map.insert("570".to_string(), info(false, true));
+        map.insert("620".to_string(), info(true, false));
+        map.insert("730".to_string(), info(false, false));
+        let _task = app.update(Message::InstalledLoaded(map));
+
+        assert!(!app.home.installed_pending);
+        assert!(!app.home.installed.contains_key("400"), "neither: dropped");
+        assert_eq!(
+            app.home.installed["570"],
+            info(false, true),
+            "managed: kept"
+        );
+        assert_eq!(
+            app.home.installed["620"],
+            info(true, false),
+            "installed: kept"
+        );
+        assert!(
+            !app.home.installed.contains_key("730"),
+            "neither: never added"
+        );
+    }
+
+    #[test]
+    fn hide_store_images_skips_cover_spawns() {
+        let (_steam_dir, valid_path) = valid_steam_root();
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut settings = test_settings(data_dir.path());
+        settings.set_bool(neomidra_core::settings::keys::HIDE_STORE_IMAGES, true);
+        std::mem::forget(data_dir);
+        let mut app = App::with_settings_for_test(settings, Some(valid_path));
+
+        let _task = app.update(Message::SearchQueryChanged("portal".to_string()));
+        let generation = app.home.search_generation;
+        let _task = app.update(Message::SearchFinished(
+            generation,
+            "portal".to_string(),
+            vec![portal()],
+        ));
+        assert_eq!(app.home.results.len(), 1);
+        assert!(
+            app.covers_pending.is_empty(),
+            "no cover fetch spawns while store images are hidden"
+        );
+        assert!(app.covers.is_empty());
+    }
+
+    #[test]
+    fn remove_name_fallback_is_app_id() {
+        let (_steam_dir, valid_path) = valid_steam_root();
+        let mut app = home_app(valid_path);
+        // Empty stored name falls back to `App {id}`, like
+        // `game.name || ('App ' + game.app_id)` in `simple.js`.
+        app.home.results = vec![result("999", "", false)];
+        let _task = app.update(Message::RemoveFromSearch("999".to_string()));
+        assert_eq!(app.home.remove.as_ref().unwrap().name, "App 999");
+
+        // An app id with no row at all gets the same fallback
+        // instead of panicking.
+        let _task = app.update(Message::RemoveBack);
+        let _task = app.update(Message::RemoveFromSearch("12345".to_string()));
+        assert_eq!(app.home.remove.as_ref().unwrap().name, "App 12345");
+    }
+
+    #[test]
+    fn remove_confirm_without_steam_path_bails() {
+        let (_steam_dir, _valid_path) = valid_steam_root();
+        let data_dir = tempfile::tempdir().unwrap();
+        let settings = test_settings(data_dir.path());
+        std::mem::forget(data_dir);
+        // First-run state: no resolved Steam path, yet the remove
+        // flow is driven anyway (defensive path).
+        let mut app = App::with_settings_for_test(settings, None);
+        app.home.results = vec![portal()];
+        app.home.installed.insert(
+            "400".to_string(),
+            InstalledInfo {
+                installed: true,
+                managed: true,
+                path: PathBuf::from("/games/Portal"),
+            },
+        );
+
+        let _task = app.update(Message::RemoveFromSearch("400".to_string()));
+        let _task = app.update(Message::RemoveModeChosen(RemoveMode::AppList));
+        // Must bail with a warning, not delete against an empty
+        // path — but still close the flow like the JS yes handler.
+        let _task = app.update(Message::RemoveConfirmed);
+        assert_eq!(app.screen, Screen::Home);
+        assert!(app.home.remove.is_none());
+        assert!(!app.home.installed.contains_key("400"));
+    }
+
+    #[test]
+    fn remove_back_closes_from_either_stage() {
+        let (_steam_dir, valid_path) = valid_steam_root();
+        let mut app = home_app(valid_path);
+        app.home.results = vec![portal()];
+        app.home.installed.insert(
+            "400".to_string(),
+            InstalledInfo {
+                installed: true,
+                managed: true,
+                path: PathBuf::from("/games/Portal"),
+            },
+        );
+
+        // Mode stage: Back closes the flow (unlike mode Cancel,
+        // which is the same outcome here — the difference is the
+        // confirm stage below).
+        let _task = app.update(Message::RemoveFromSearch("400".to_string()));
+        let _task = app.update(Message::RemoveBack);
+        assert_eq!(app.screen, Screen::Home);
+        assert!(app.home.remove.is_none());
+
+        // Confirm stage: Back also closes the whole flow, while
+        // Cancel only stages back to the mode page.
+        let _task = app.update(Message::RemoveFromSearch("400".to_string()));
+        let _task = app.update(Message::RemoveModeChosen(RemoveMode::Full));
+        let _task = app.update(Message::RemoveCancelled);
+        assert_eq!(
+            app.home.remove.as_ref().unwrap().stage,
+            RemoveStage::ModeChoice
+        );
+        let _task = app.update(Message::RemoveModeChosen(RemoveMode::Full));
+        let _task = app.update(Message::RemoveBack);
+        assert_eq!(app.screen, Screen::Home);
+        assert!(app.home.remove.is_none());
+
+        // Esc on the confirm stage is the Back button too — even
+        // with the dropdown still open underneath the flow (ruling
+        // 5 leaves it open; Esc must still close the flow first).
+        let _task = app.update(Message::RemoveFromSearch("400".to_string()));
+        let _task = app.update(Message::RemoveModeChosen(RemoveMode::AppList));
+        app.home.dropdown_open = true;
+        let _task = app.update(Message::EscapePressed);
+        assert_eq!(app.screen, Screen::Home);
+        assert!(app.home.remove.is_none());
+        assert!(app.home.dropdown_open, "dropdown survives under the flow");
+    }
+
+    #[test]
+    fn focus_ring_cycles_and_activates() {
+        let (_steam_dir, valid_path) = valid_steam_root();
+        let mut app = home_app(valid_path);
+        app.home.results = vec![portal()];
+        app.home.installed.insert(
+            "400".to_string(),
+            InstalledInfo {
+                installed: true,
+                managed: true,
+                path: PathBuf::from("/games/Portal"),
+            },
+        );
+        app.home.dropdown_open = true;
+        assert_eq!(app.focus_target, None);
+
+        // Tab order: search input, row, its Remove pill, then the
+        // corner buttons (DOM order).
+        let _task = app.update(Message::FocusNext);
+        assert_eq!(app.focus_target, Some(FocusTarget::SearchInput));
+        let _task = app.update(Message::FocusNext);
+        assert_eq!(
+            app.focus_target,
+            Some(FocusTarget::ResultRow("400".to_string()))
+        );
+        let _task = app.update(Message::FocusNext);
+        assert_eq!(
+            app.focus_target,
+            Some(FocusTarget::SearchRemove("400".to_string()))
+        );
+        // Shift+Tab walks back.
+        let _task = app.update(Message::FocusPrevious);
+        assert_eq!(
+            app.focus_target,
+            Some(FocusTarget::ResultRow("400".to_string()))
+        );
+
+        // Enter on the ringed row runs the same path as a click.
+        let _task = app.update(Message::ActivateFocused);
+        assert_eq!(app.home.pending_search_result, Some(portal()));
+        assert_eq!(app.screen, Screen::ProviderFlow);
+        assert_eq!(app.focus_target, None);
     }
 }

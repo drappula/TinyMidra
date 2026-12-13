@@ -104,13 +104,18 @@ pub enum Message {
     // Task 22 additions (home/search screen):
     /// The search box text changed; arms the 120 ms debounce task.
     SearchQueryChanged(String),
-    /// A debounce sleep elapsed, tagged with the query it was armed
-    /// for; stale tags (the query has moved on) are ignored.
-    SearchDebounceElapsed(String),
-    /// A search finished, tagged with the (trimmed) query it ran for.
-    SearchFinished(String, Vec<SearchResult>),
-    /// The 30 s search deadline elapsed for the tagged query.
-    SearchTimedOut(String),
+    /// A debounce sleep elapsed, tagged with the search generation
+    /// (incremented per keystroke) and the query it was armed for;
+    /// stale generations/tags are ignored. The generation extends
+    /// the brief's `(String)` shape per the fix-round-1 ruling: one
+    /// counter tags debounce, finish, and timeout alike, mirroring
+    /// Python clearing both timers on every new search.
+    SearchDebounceElapsed(u64, String),
+    /// A search finished, tagged with its generation and (trimmed)
+    /// query.
+    SearchFinished(u64, String, Vec<SearchResult>),
+    /// The 30 s search deadline elapsed for the tagged generation.
+    SearchTimedOut(u64, String),
     /// A cover fetch finished for an app id (`Err` = chain exhausted,
     /// the row hides the image).
     CoverLoaded(String, Result<Vec<u8>, ()>),
@@ -139,6 +144,46 @@ pub enum Message {
     /// Task 22 addition beyond the brief: open a URL in the browser
     /// (the Discord corner button).
     OpenUrl(String),
+    // Fix-round-1 additions:
+    /// The window was resized; drives the title clamp and the
+    /// dropdown height cap from the live window size.
+    WindowResized(iced::Size),
+    /// The remove-flow head Back button (and Esc on the flow):
+    /// closes the whole flow, unlike `RemoveCancelled`'s staging.
+    RemoveBack,
+    /// Tab moved keyboard focus forward (focus-visible ring).
+    FocusNext,
+    /// Shift+Tab moved keyboard focus backward.
+    FocusPrevious,
+    /// Enter/Space pressed; activates the ringed element when the
+    /// search input does not own the keyboard.
+    ActivateFocused,
+    /// Sink for focus-operation tasks (they run as side effects and
+    /// normally never yield a value).
+    FocusOperationDone,
+    /// The search input gained/lost real widget focus.
+    SearchInputFocusChanged(bool),
+}
+
+/// A keyboard-focusable element for the custom focus-visible ring.
+/// iced 0.14 buttons expose no focus state in their style status, so
+/// the ring is tracked here and rendered from this identity
+/// (fix round 1, ruling 2); the search input additionally keeps its
+/// real widget focus in sync via focus operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FocusTarget {
+    SearchInput,
+    ResultRow(String),
+    SearchRemove(String),
+    CornerDiscord,
+    CornerLibrary,
+    CornerFixes,
+    CornerSettings,
+    RemoveBack,
+    RemoveChoice(RemoveMode),
+    RemoveYes,
+    RemoveCancel,
+    PanelClose,
 }
 
 /// Which network path a search takes first, mirroring the bridge's
@@ -199,6 +244,10 @@ pub struct HomeState {
     pub last_search_kind: Option<SearchKind>,
     /// The open remove-from-search flow, if any.
     pub remove: Option<RemoveFlow>,
+    /// Per-search generation, incremented on every keystroke (a new
+    /// debounce arm); debounce/finish/timeout messages carry the
+    /// generation they were spawned with and stale ones are dropped.
+    pub search_generation: u64,
 }
 
 /// Whether closing the window should hide to the tray instead of
@@ -254,6 +303,15 @@ pub struct App {
     /// App ids with a cover fetch in flight, so a redraw never spawns
     /// a duplicate fetch for the same row.
     pub covers_pending: HashSet<String>,
+    /// Last known window size (resize subscription); drives the
+    /// title clamp and dropdown cap. `None` until the first resize
+    /// event, which falls back to desktop-width values.
+    pub window_size: Option<iced::Size>,
+    /// The search input holds real widget focus right now.
+    pub search_input_focused: bool,
+    /// The keyboard-focus ring target (fix round 1); `None` until
+    /// the user tabs.
+    pub focus_target: Option<FocusTarget>,
 }
 
 impl App {
@@ -301,6 +359,9 @@ impl App {
             home: HomeState::default(),
             covers: HashMap::new(),
             covers_pending: HashSet::new(),
+            window_size: None,
+            search_input_focused: false,
+            focus_target: None,
         }
     }
 
@@ -415,9 +476,15 @@ impl App {
             // Task 22 additions: home/search handling lives in
             // `screens::home`; these arms only route.
             Message::SearchQueryChanged(value) => home::query_changed(self, value),
-            Message::SearchDebounceElapsed(tag) => home::debounce_elapsed(self, tag),
-            Message::SearchFinished(tag, results) => home::search_finished(self, tag, results),
-            Message::SearchTimedOut(tag) => home::search_timed_out(self, tag),
+            Message::SearchDebounceElapsed(generation, tag) => {
+                home::debounce_elapsed(self, generation, tag)
+            }
+            Message::SearchFinished(generation, tag, results) => {
+                home::search_finished(self, generation, tag, results)
+            }
+            Message::SearchTimedOut(generation, tag) => {
+                home::search_timed_out(self, generation, tag)
+            }
             Message::CoverLoaded(app_id, result) => home::cover_loaded(self, app_id, result),
             Message::ResultClicked(result) => home::result_clicked(self, result),
             Message::RemoveFromSearch(app_id) => home::remove_from_search(self, app_id),
@@ -428,6 +495,19 @@ impl App {
             Message::RemoveFinished => Task::none(),
             Message::EscapePressed => home::escape_pressed(self),
             Message::OpenUrl(url) => home::open_url(&url),
+            Message::WindowResized(size) => {
+                self.window_size = Some(size);
+                Task::none()
+            }
+            Message::RemoveBack => home::remove_back(self),
+            Message::FocusNext => home::focus_step(self, true),
+            Message::FocusPrevious => home::focus_step(self, false),
+            Message::ActivateFocused => home::activate_focused(self),
+            Message::FocusOperationDone => Task::none(),
+            Message::SearchInputFocusChanged(focused) => {
+                self.search_input_focused = focused;
+                Task::none()
+            }
         }
     }
 
@@ -474,15 +554,34 @@ impl App {
         if self.tray.is_some() {
             subscriptions.push(iced::time::every(TRAY_POLL_INTERVAL).map(|_| Message::TrayPoll));
         }
+        // Window size drives the title clamp and dropdown cap.
+        subscriptions.push(window::resize_events().map(|(_id, size)| Message::WindowResized(size)));
         // Esc acts as the visible Back button (`simple.js` keydown
-        // chain); the home handler decides what it closes.
+        // chain); Tab/Shift+Tab move the focus ring and Enter/Space
+        // activate it (the home handlers decide what each does).
         subscriptions.push(iced::event::listen_with(|event, _status, _window| {
-            if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. }) = event
-                && key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
-            {
-                return Some(Message::EscapePressed);
+            let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) =
+                event
+            else {
+                return None;
+            };
+            match key {
+                iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => {
+                    Some(Message::EscapePressed)
+                }
+                iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab) => {
+                    Some(if modifiers.shift() {
+                        Message::FocusPrevious
+                    } else {
+                        Message::FocusNext
+                    })
+                }
+                iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
+                | iced::keyboard::Key::Named(iced::keyboard::key::Named::Space) => {
+                    Some(Message::ActivateFocused)
+                }
+                _ => None,
             }
-            None
         }));
         Subscription::batch(subscriptions)
     }
@@ -559,11 +658,27 @@ impl App {
         }
         if self.panel != Panel::None {
             // Scaffold placeholder; panel bodies land in later tasks.
+            let close_focused = self.focus_target == Some(FocusTarget::PanelClose);
             main_column = main_column.push(
                 container(
                     column![
                         text(panel_title(self.panel)).size(22).color(p.fg),
-                        button("Close").on_press(Message::ClosePanel),
+                        button("Close").on_press(Message::ClosePanel).style(
+                            move |_theme: &iced::Theme, _status: button::Status| {
+                                button::Style {
+                                    border: if close_focused {
+                                        iced::Border {
+                                            color: p.accent,
+                                            width: 2.0,
+                                            radius: 10.0.into(),
+                                        }
+                                    } else {
+                                        iced::Border::default()
+                                    },
+                                    ..button::Style::default()
+                                }
+                            }
+                        ),
                     ]
                     .spacing(12)
                     .align_x(iced::Alignment::Center),
