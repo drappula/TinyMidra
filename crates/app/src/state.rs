@@ -16,17 +16,23 @@
 // You should have received a copy of the GNU General Public License
 // along with NeoMidra.  If not, see <https://www.gnu.org/licenses/>.
 
+use crate::screens::home;
 use crate::theme;
 use crate::tray::{Tray, TrayCommand};
+use iced::widget::image::Handle;
 use iced::widget::{button, column, container, text};
 use iced::{Element, Length, Subscription, Task, window};
+use neomidra_core::library::InstalledInfo;
 use neomidra_core::preserver::PreserverHandle;
+use neomidra_core::remove::RemoveMode;
 use neomidra_core::settings::{Settings, data_dir, keys};
 use neomidra_core::steam_path;
 use neomidra_providers::datasets::Metadata;
+use neomidra_providers::steam_search::SearchResult;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Warning shown in-app when the picked folder is not a Steam root.
 /// Python shows it as a modal ("Invalid path" title + this body) and
@@ -95,6 +101,104 @@ pub enum Message {
     WindowCloseRequested(window::Id),
     /// Periodic tray-event drain tick (only subscribed with a tray).
     TrayPoll,
+    // Task 22 additions (home/search screen):
+    /// The search box text changed; arms the 120 ms debounce task.
+    SearchQueryChanged(String),
+    /// A debounce sleep elapsed, tagged with the query it was armed
+    /// for; stale tags (the query has moved on) are ignored.
+    SearchDebounceElapsed(String),
+    /// A search finished, tagged with the (trimmed) query it ran for.
+    SearchFinished(String, Vec<SearchResult>),
+    /// The 30 s search deadline elapsed for the tagged query.
+    SearchTimedOut(String),
+    /// A cover fetch finished for an app id (`Err` = chain exhausted,
+    /// the row hides the image).
+    CoverLoaded(String, Result<Vec<u8>, ()>),
+    /// A search result row was clicked; opens the provider flow.
+    ResultClicked(SearchResult),
+    /// The row's Remove button was clicked (carries the app id).
+    RemoveFromSearch(String),
+    /// A remove mode was chosen on the mode page.
+    RemoveModeChosen(RemoveMode),
+    /// The remove confirmation was accepted.
+    RemoveConfirmed,
+    /// Cancel: confirm page returns to the mode page; mode page
+    /// leaves the flow (mirrors `showRemoveConfirm`/`showRemovePage`).
+    RemoveCancelled,
+    /// Task 22 addition beyond the brief: the `installed_games_for`
+    /// refresh task finished (`refreshInstalledGames` in `simple.js`
+    /// needs a completion message of its own).
+    InstalledLoaded(HashMap<String, InstalledInfo>),
+    /// Task 22 addition beyond the brief: the fire-and-forget delete
+    /// task finished (mirrors the bridge call returning in Python).
+    RemoveFinished,
+    /// Task 22 addition beyond the brief: Esc pressed — closes the
+    /// dropdown, steps back in the remove flow, or closes a panel,
+    /// in that order (the `simple.js` keydown chain).
+    EscapePressed,
+    /// Task 22 addition beyond the brief: open a URL in the browser
+    /// (the Discord corner button).
+    OpenUrl(String),
+}
+
+/// Which network path a search takes first, mirroring the bridge's
+/// `_bridge_simple_search` composition: a numeric AppID query tries
+/// `resolve_app_id` first (falling back to suggestions when it
+/// resolves nothing); anything else goes straight to suggestions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchKind {
+    Resolve,
+    Suggestions,
+}
+
+/// One step of the remove-from-search flow (Python's
+/// `showRemovePage` → `showRemoveConfirm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoveStage {
+    ModeChoice,
+    Confirm(RemoveMode),
+}
+
+/// The game being removed from search, captured when its row's
+/// Remove button is clicked (Python's `showRemovePage(game,
+/// installed)` arguments).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoveFlow {
+    pub app_id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub stage: RemoveStage,
+}
+
+/// Home/search screen state. The first six fields are the Task 22
+/// brief's; the rest are the dropdown/timeout bookkeeping and
+/// remove-flow state the brief's behaviour needs.
+#[derive(Clone, Debug, Default)]
+pub struct HomeState {
+    pub query: String,
+    pub results: Vec<SearchResult>,
+    pub searching: bool,
+    pub installed: HashMap<String, InstalledInfo>,
+    pub search_deadline: Option<Instant>,
+    pub pending_search_result: Option<SearchResult>,
+    /// Whether the results dropdown is shown (`setDropdown` in
+    /// `simple.js`); Esc closes it without dropping the results.
+    pub dropdown_open: bool,
+    /// The 30 s deadline elapsed with no reply; the empty row then
+    /// reads "Steam did not respond. Try again." instead of
+    /// "No games found.".
+    pub timed_out: bool,
+    /// An `installed_games_for` refresh is in flight (`_installPending`
+    /// in `simple.js`); further refreshes are skipped while set.
+    pub installed_pending: bool,
+    /// The result row whose click started the provider flow; its
+    /// spinner shows while the flow starts.
+    pub clicked_app_id: Option<String>,
+    /// The path the most recent search start selected (recorded for
+    /// tests and diagnostics).
+    pub last_search_kind: Option<SearchKind>,
+    /// The open remove-from-search flow, if any.
+    pub remove: Option<RemoveFlow>,
 }
 
 /// Whether closing the window should hide to the tray instead of
@@ -141,6 +245,15 @@ pub struct App {
     /// "Choose Steam folder" button from doing the same here. Set when
     /// the picker spawns, cleared when its choice comes back.
     pub picker_open: bool,
+    /// Home/search screen state (Task 22).
+    pub home: HomeState,
+    /// Fetched store covers by app id (`_installedGames`-style cache
+    /// for images); failures are not cached, so the next search for
+    /// the same title retries the chain.
+    pub covers: HashMap<String, Handle>,
+    /// App ids with a cover fetch in flight, so a redraw never spawns
+    /// a duplicate fetch for the same row.
+    pub covers_pending: HashSet<String>,
 }
 
 impl App {
@@ -185,6 +298,9 @@ impl App {
             quit_requested: false,
             first_run_error: None,
             picker_open: false,
+            home: HomeState::default(),
+            covers: HashMap::new(),
+            covers_pending: HashSet::new(),
         }
     }
 
@@ -296,6 +412,22 @@ impl App {
                 }
                 task
             }
+            // Task 22 additions: home/search handling lives in
+            // `screens::home`; these arms only route.
+            Message::SearchQueryChanged(value) => home::query_changed(self, value),
+            Message::SearchDebounceElapsed(tag) => home::debounce_elapsed(self, tag),
+            Message::SearchFinished(tag, results) => home::search_finished(self, tag, results),
+            Message::SearchTimedOut(tag) => home::search_timed_out(self, tag),
+            Message::CoverLoaded(app_id, result) => home::cover_loaded(self, app_id, result),
+            Message::ResultClicked(result) => home::result_clicked(self, result),
+            Message::RemoveFromSearch(app_id) => home::remove_from_search(self, app_id),
+            Message::RemoveModeChosen(mode) => home::remove_mode_chosen(self, mode),
+            Message::RemoveConfirmed => home::remove_confirmed(self),
+            Message::RemoveCancelled => home::remove_cancelled(self),
+            Message::InstalledLoaded(map) => home::installed_loaded(self, map),
+            Message::RemoveFinished => Task::none(),
+            Message::EscapePressed => home::escape_pressed(self),
+            Message::OpenUrl(url) => home::open_url(&url),
         }
     }
 
@@ -342,6 +474,16 @@ impl App {
         if self.tray.is_some() {
             subscriptions.push(iced::time::every(TRAY_POLL_INTERVAL).map(|_| Message::TrayPoll));
         }
+        // Esc acts as the visible Back button (`simple.js` keydown
+        // chain); the home handler decides what it closes.
+        subscriptions.push(iced::event::listen_with(|event, _status, _window| {
+            if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. }) = event
+                && key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
+            {
+                return Some(Message::EscapePressed);
+            }
+            None
+        }));
         Subscription::batch(subscriptions)
     }
 
@@ -370,15 +512,22 @@ impl App {
                     .center_y(Length::Fill)
                     .into()
             }
-            Screen::Home | Screen::ProviderFlow => {
-                // Scaffold placeholder (wordmark only); later tasks
-                // build the real home/provider screens here.
-                container(text("NeoMidra").size(34).color(p.fg))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill)
-                    .into()
+            Screen::Home => home::view(self),
+            Screen::ProviderFlow => {
+                if self.home.remove.is_some() {
+                    // Remove-from-search pages (Task 22); the rest of
+                    // the provider flow lands in Task 23.
+                    home::remove_view(self)
+                } else {
+                    // Scaffold placeholder (wordmark only), replaced
+                    // by the real provider flow in Task 23.
+                    container(text("NeoMidra").size(34).color(p.fg))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill)
+                        .into()
+                }
             }
         };
 

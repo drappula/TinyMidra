@@ -23,6 +23,8 @@
 //! Steam-path gate itself lives in the first-run screen (`state.rs`);
 //! heavier startup jobs land there on `WindowOpened`.
 
+mod cover;
+mod screens;
 mod single_instance;
 mod state;
 mod theme;

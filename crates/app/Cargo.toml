@@ -10,10 +10,12 @@ description.workspace = true
 workspace = true
 
 [dependencies]
-iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "image", "tokio"] }
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "image", "tokio", "svg"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 neomidra-core.workspace = true
 neomidra-providers.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["time"] }
 rfd = "0.15"
 tracing.workspace = true
 tracing-appender = "0.2"
