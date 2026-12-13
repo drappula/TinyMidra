@@ -1,0 +1,1349 @@
+// NeoMidra - Steam game setup and manifest tool
+// Copyright (c) 2025-2026 drappula (https://github.com/drappula)
+//
+// This file is part of NeoMidra.
+//
+// NeoMidra is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// NeoMidra is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with NeoMidra.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Settings panel: transliteration of `#simple-panel-settings` in
+//! `index.html` with behaviour from `simple.js` (`loadSettings`, the
+//! `.simple-toggle-row` click handler, and `refreshKeyStates`).
+//!
+//! Deliberate deviations, recorded here and in the task report:
+//! - Toggle flips write real bools via `Settings::set_bool`; the JS
+//!   wrote the strings `"True"`/`"False"`. The accessors accept both,
+//!   so mixed files behave identically.
+//! - Save-key goes through the brief-mandated `check_key` task and
+//!   persists only on an `Ok` verdict (the Hubcap bridge save did the
+//!   same validation; the Ryuu bridge save stored unchecked — the
+//!   brief unifies both behind the check, matching the key-guide
+//!   flow). `Unknown` (network/server) never persists and never
+//!   blames the key; its toast copy is new because Task 15's verdict
+//!   collapses Python's separate server/network reasons.
+//! - The "All settings in Advanced UI" footer row is dropped: this
+//!   port has no Advanced UI (brief-sanctioned, like the home link).
+//! - The brief's `ProviderKeySaved(ProviderKind, String)` message is
+//!   named `SettingsKeySaved` here because Task 23 already owns
+//!   `ProviderKeySaved(String)` for the provider-flow key prompt.
+//! - URLs open through the existing `Message::OpenUrl` spawn
+//!   (`cmd /C start`, as the Discord corner button does) instead of
+//!   adding the `open` crate the brief lists as consumed.
+
+use crate::cover;
+use crate::screens::home::{self, SHELL_WIDTH};
+use crate::screens::key_guide;
+use crate::screens::provider_flow::{self, provider_label};
+use crate::state::{App, FocusTarget, Message, Panel, Toast};
+use crate::theme;
+use iced::widget::{
+    Space, button, column, container, mouse_area, row, scrollable, text, text_input,
+};
+use iced::{Alignment, Color, Element, Length, Padding, Task};
+use neomidra_core::provider_credentials::{sync_onlinefix_presence, sync_provider_credentials};
+use neomidra_core::settings::{Settings, keys};
+use neomidra_providers::hubcap::HubcapClient;
+use neomidra_providers::ryuu::RyuuClient;
+use neomidra_providers::{KeyVerdict, ProviderKind};
+
+/// The masked placeholder shown in a saved key's input
+/// (`SAVED_KEY_MASK` in `simple.js`: ten bullet characters).
+pub const SAVED_KEY_MASK: &str = "••••••••••";
+
+/// One Behaviour toggle row (`data-setting` / `data-default-on` /
+/// `data-invert` on the `.simple-switch` in `index.html`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToggleDef {
+    pub label: &'static str,
+    pub desc: &'static str,
+    pub key: &'static str,
+    pub default_on: bool,
+    pub invert: bool,
+}
+
+/// The five toggle rows, in `index.html` order, copy verbatim.
+pub fn toggle_defs() -> Vec<ToggleDef> {
+    vec![
+        ToggleDef {
+            label: "Check for updates on startup",
+            desc: "Look for a newer NeoMidra build when the app opens.",
+            key: keys::AUTO_UPDATE_CHECK,
+            default_on: true,
+            invert: false,
+        },
+        ToggleDef {
+            label: "Close to system tray",
+            desc: "Closing the window keeps downloads running in the background.",
+            key: keys::CLOSE_TO_TRAY,
+            default_on: true,
+            invert: false,
+        },
+        ToggleDef {
+            label: "Hide store cover images",
+            desc: "Search results show text only, which loads faster.",
+            key: keys::HIDE_STORE_IMAGES,
+            default_on: false,
+            invert: false,
+        },
+        ToggleDef {
+            label: "Show adult games in search",
+            desc: "Adult-only titles appear in store and search results.",
+            key: keys::STORE_BLOCK_NSFW,
+            default_on: true,
+            invert: true,
+        },
+        ToggleDef {
+            label: "Show real game name with online fix",
+            desc: "While an online-fix game runs, friends see its real name instead of \u{201c}Spacewar\u{201d}.",
+            key: keys::ONLINEFIX_SHOW_PRESENCE,
+            default_on: true,
+            invert: false,
+        },
+    ]
+}
+
+/// Whether the row's switch displays on: the stored bool (absent →
+/// the row default), flipped for inverted rows — exactly
+/// `loadSettings`' `setSwitchState(sw, invert ? !on : on)`.
+pub fn displayed_on(settings: &Settings, def: &ToggleDef) -> bool {
+    let stored = settings.get_bool(def.key, def.default_on);
+    if def.invert { !stored } else { stored }
+}
+
+/// The stored bool to write for a desired display state (the row
+/// handler: `value = on; if (invert) value = !value`).
+fn stored_for_display(def: &ToggleDef, displayed: bool) -> bool {
+    if def.invert { !displayed } else { displayed }
+}
+
+/// Where a pending key check was initiated: the settings panel save
+/// persists straight on `Ok`; the key guide requires the extra Done
+/// click (`onKeyCheck` in `simple.js`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyCheckOrigin {
+    Settings,
+    Guide,
+}
+
+/// A key whose `check_key` verdict is still in flight. The result
+/// message (`KeyCheckFinished`) carries no key, so the pending key
+/// lives here until the verdict lands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingKeyCheck {
+    pub kind: ProviderKind,
+    pub key: String,
+    pub origin: KeyCheckOrigin,
+}
+
+/// One provider-key row's input state. `mask_active` mirrors the JS
+/// input holding `SAVED_KEY_MASK`: shown while a key is saved and
+/// the draft is untouched, cleared on focus (the JS focus handler).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderKeyRowState {
+    pub draft: String,
+    pub mask_active: bool,
+    pub checking: bool,
+}
+
+impl Default for ProviderKeyRowState {
+    fn default() -> Self {
+        Self {
+            draft: String::new(),
+            mask_active: true,
+            checking: false,
+        }
+    }
+}
+
+/// Settings panel state: the two provider-key rows' drafts.
+#[derive(Clone, Debug, Default)]
+pub struct SettingsPanelState {
+    pub hubcap: ProviderKeyRowState,
+    pub ryuu: ProviderKeyRowState,
+}
+
+impl SettingsPanelState {
+    fn row_mut(&mut self, kind: ProviderKind) -> Option<&mut ProviderKeyRowState> {
+        match kind {
+            ProviderKind::Hubcap => Some(&mut self.hubcap),
+            ProviderKind::Ryuu => Some(&mut self.ryuu),
+            _ => None,
+        }
+    }
+
+    fn row_ref(&self, kind: ProviderKind) -> Option<&ProviderKeyRowState> {
+        match kind {
+            ProviderKind::Hubcap => Some(&self.hubcap),
+            ProviderKind::Ryuu => Some(&self.ryuu),
+            _ => None,
+        }
+    }
+
+    /// What the row's input displays: the mask while saved and
+    /// untouched, otherwise the draft (`refreshKeyStates`).
+    pub fn input_value(&self, settings: &Settings, kind: ProviderKind) -> &str {
+        match self.row_ref(kind) {
+            Some(row) if row.mask_active && saved_key_present(settings, kind) => SAVED_KEY_MASK,
+            Some(row) => &row.draft,
+            None => "",
+        }
+    }
+}
+
+/// Whether a non-empty secret is saved for the provider (Hubcap via
+/// `morrenus_key`, Ryuu via `ryuu_key()` with its legacy fallback).
+pub fn saved_key_present(settings: &Settings, kind: ProviderKind) -> bool {
+    let secret = match kind {
+        ProviderKind::Hubcap => settings.get_secret(keys::MORRENUS_KEY),
+        ProviderKind::Ryuu => settings.ryuu_key(),
+        _ => None,
+    };
+    secret.is_some_and(|value| !value.trim().is_empty())
+}
+
+/// The settings secrets a save writes and clears, mirroring the
+/// bridge saves (`connect_store` clears the disabled + dead flags;
+/// `save_ryuu_key` clears the legacy slot + dead flag).
+fn persist_secret(app: &mut App, kind: ProviderKind, key: &str) {
+    match kind {
+        ProviderKind::Hubcap => {
+            app.settings.set_secret(keys::MORRENUS_KEY, key);
+            app.settings.clear(keys::HUBCAP_KEY_DEAD);
+            app.settings.clear(keys::HUBCAP_DISABLED);
+        }
+        ProviderKind::Ryuu => {
+            app.settings.set_secret(keys::RYUU_API_KEY, key);
+            app.settings.clear(keys::RYUU_KEY);
+            app.settings.clear(keys::RYUU_KEY_DEAD);
+        }
+        _ => {}
+    }
+}
+
+/// Persist a verified key, save settings, and re-sync the exported
+/// provider credentials (Python's `setting_changed` hook). Shared by
+/// the settings save and the key guide's Done click.
+pub(crate) fn persist_key(app: &mut App, kind: ProviderKind, key: &str) {
+    let key = key.trim();
+    if key.is_empty() {
+        return;
+    }
+    persist_secret(app, kind, key);
+    if let Err(err) = app.settings.save() {
+        tracing::warn!("failed to save provider key: {err}");
+    }
+    if let Some(root) = app.steam_path.clone()
+        && let Err(err) = sync_provider_credentials(&root, &app.settings)
+    {
+        tracing::warn!("failed to sync provider credentials: {err}");
+    }
+}
+
+/// Clear a provider's secret(s) + dead flag, save, and re-sync —
+/// `_bridge_simple_remove_provider_key` in the Python bridge.
+fn remove_secret(app: &mut App, kind: ProviderKind) {
+    match kind {
+        ProviderKind::Hubcap => {
+            app.settings.clear(keys::MORRENUS_KEY);
+            app.settings.clear(keys::HUBCAP_KEY_DEAD);
+        }
+        ProviderKind::Ryuu => {
+            app.settings.clear(keys::RYUU_API_KEY);
+            app.settings.clear(keys::RYUU_KEY);
+            app.settings.clear(keys::RYUU_KEY_DEAD);
+        }
+        _ => {}
+    }
+    if let Err(err) = app.settings.save() {
+        tracing::warn!("failed to save settings after removing provider key: {err}");
+    }
+    if let Some(root) = app.steam_path.clone()
+        && let Err(err) = sync_provider_credentials(&root, &app.settings)
+    {
+        tracing::warn!("failed to sync provider credentials: {err}");
+    }
+}
+
+fn push_toast(app: &mut App, text: String) {
+    app.toasts.push(Toast { text });
+}
+
+fn saved_toast(kind: ProviderKind) -> String {
+    format!("{} key saved.", provider_label(kind))
+}
+
+/// The Hubcap wording is Python's `connect_store` invalid-key message
+/// verbatim; Ryuu follows the same sentence shape.
+fn rejected_toast(kind: ProviderKind) -> String {
+    format!(
+        "API key rejected by {}. Check your key or try again.",
+        provider_label(kind)
+    )
+}
+
+/// `Unknown` (network/server failure): the key was not checked, so
+/// the copy says so instead of blaming it.
+fn unknown_toast(kind: ProviderKind) -> String {
+    format!(
+        "Could not verify the {} key. Try again.",
+        provider_label(kind)
+    )
+}
+
+// ── Message handling ────────────────────────────────────────────────
+
+/// A toggle row click (the whole row is the hit target in the JS):
+/// flip the displayed state, write the (possibly inverted) stored
+/// bool, save, and sync the online-fix presence file when that row
+/// flipped.
+pub(crate) fn toggle_flipped(app: &mut App, key: &'static str) -> Task<Message> {
+    let Some(def) = toggle_defs().into_iter().find(|def| def.key == key) else {
+        return Task::none();
+    };
+    let stored = stored_for_display(&def, !displayed_on(&app.settings, &def));
+    app.settings.set_bool(def.key, stored);
+    if let Err(err) = app.settings.save() {
+        tracing::warn!("failed to save setting {key}: {err}");
+    }
+    if def.key == keys::ONLINEFIX_SHOW_PRESENCE
+        && let Some(root) = app.steam_path.clone()
+        && let Err(err) = sync_onlinefix_presence(&root, stored)
+    {
+        tracing::warn!("failed to sync online-fix presence: {err}");
+    }
+    Task::none()
+}
+
+/// The key input's text changed. A shown mask is part of the widget
+/// value (secure inputs append), so it is stripped and the mask
+/// deactivates on the first edit.
+pub(crate) fn settings_key_input_changed(
+    app: &mut App,
+    kind: ProviderKind,
+    value: String,
+) -> Task<Message> {
+    let Some(row) = app.settings_panel.row_mut(kind) else {
+        return Task::none();
+    };
+    let value = if row.mask_active {
+        value
+            .strip_prefix(SAVED_KEY_MASK)
+            .map(str::to_string)
+            .unwrap_or(value)
+    } else {
+        value
+    };
+    row.draft = value;
+    row.mask_active = false;
+    app.settings_key_focused = Some(kind);
+    app.search_input_focused = false;
+    app.provider_key_focused = false;
+    app.guide_key_focused = false;
+    Task::none()
+}
+
+/// Focus entered/left a settings key input. 0.14 text inputs expose
+/// no focus callbacks, so the view's mouse press sends this; focus
+/// clears a shown mask, like the JS focus handler.
+pub(crate) fn settings_key_input_focus_changed(
+    app: &mut App,
+    kind: ProviderKind,
+    focused: bool,
+) -> Task<Message> {
+    app.settings_key_focused = if focused {
+        Some(kind)
+    } else if app.settings_key_focused == Some(kind) {
+        None
+    } else {
+        app.settings_key_focused
+    };
+    if focused {
+        app.search_input_focused = false;
+        app.provider_key_focused = false;
+        app.guide_key_focused = false;
+        if let Some(row) = app.settings_panel.row_mut(kind)
+            && row.mask_active
+        {
+            row.mask_active = false;
+            row.draft.clear();
+        }
+    }
+    Task::none()
+}
+
+/// The settings key input's widget id (mirrors the HTML ids).
+pub(crate) fn settings_key_input_id(kind: ProviderKind) -> iced::widget::Id {
+    iced::widget::Id::new(match kind {
+        ProviderKind::Ryuu => "simple-ryuu-key-input",
+        _ => "simple-hubcap-key-input",
+    })
+}
+
+/// Focus a settings key input (the empty-save refocus).
+fn focus_settings_input(app: &mut App, kind: ProviderKind) -> Task<Message> {
+    app.settings_key_focused = Some(kind);
+    app.search_input_focused = false;
+    app.provider_key_focused = false;
+    app.guide_key_focused = false;
+    iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::focus::<()>(
+        settings_key_input_id(kind),
+    ))
+    .map(|_| Message::FocusOperationDone)
+}
+
+/// Settings "Save key": trim, ignore the mask/empty (refocusing the
+/// input like the JS), otherwise start the `check_key` task. The
+/// verdict lands later as `KeyCheckFinished`.
+pub(crate) fn settings_key_saved(
+    app: &mut App,
+    kind: ProviderKind,
+    value: String,
+) -> Task<Message> {
+    let Some(row) = app.settings_panel.row_mut(kind) else {
+        return Task::none();
+    };
+    if row.checking {
+        return Task::none();
+    }
+    let value = value.trim().to_string();
+    if value.is_empty() || value == SAVED_KEY_MASK {
+        return focus_settings_input(app, kind);
+    }
+    app.pending_key_check = Some(PendingKeyCheck {
+        kind,
+        key: value.clone(),
+        origin: KeyCheckOrigin::Settings,
+    });
+    if let Some(row) = app.settings_panel.row_mut(kind) {
+        row.checking = true;
+        row.mask_active = false;
+    }
+    key_check_task(kind, value)
+}
+
+/// Spawn the provider `check_key` probe (Task 15 clients over the
+/// shared HTTP client).
+pub(crate) fn key_check_task(kind: ProviderKind, key: String) -> Task<Message> {
+    let http = cover::shared_client();
+    Task::perform(
+        async move {
+            let verdict = match kind {
+                ProviderKind::Hubcap => HubcapClient { http: &http }.check_key(&key).await,
+                ProviderKind::Ryuu => RyuuClient { http: &http }.check_key(&key).await,
+                _ => KeyVerdict::Unknown,
+            };
+            (kind, verdict)
+        },
+        |(kind, verdict)| Message::KeyCheckFinished(kind, verdict),
+    )
+}
+
+/// A `check_key` verdict landed. Settings-origin: `Ok` persists
+/// (+ sync + toast), `Rejected`/`Unknown` store nothing and toast.
+/// Guide-origin: `Ok` only marks the guide verified (the Done click
+/// persists); rejections set the guide status text. Verdicts for a
+/// closed/mismatched guide are dropped, like `onKeyCheck`.
+pub(crate) fn key_check_finished(
+    app: &mut App,
+    kind: ProviderKind,
+    verdict: KeyVerdict,
+) -> Task<Message> {
+    let Some(pending) = app.pending_key_check.take() else {
+        return Task::none();
+    };
+    if pending.kind != kind {
+        // A verdict for a different provider than the one in flight:
+        // drop it, keep waiting for the pending one.
+        app.pending_key_check = Some(pending);
+        return Task::none();
+    }
+    match pending.origin {
+        KeyCheckOrigin::Settings => {
+            if let Some(row) = app.settings_panel.row_mut(kind) {
+                row.checking = false;
+            }
+            match verdict {
+                KeyVerdict::Ok => {
+                    persist_key(app, kind, &pending.key);
+                    if let Some(row) = app.settings_panel.row_mut(kind) {
+                        row.draft.clear();
+                        row.mask_active = true;
+                    }
+                    push_toast(app, saved_toast(kind));
+                }
+                KeyVerdict::Rejected => push_toast(app, rejected_toast(kind)),
+                KeyVerdict::Unknown => push_toast(app, unknown_toast(kind)),
+            }
+        }
+        KeyCheckOrigin::Guide => {
+            let guide_open = matches!(app.panel, Panel::KeyGuide(open) if open == kind)
+                && app
+                    .key_guide_state
+                    .as_ref()
+                    .is_some_and(|guide| guide.kind == kind);
+            if !guide_open {
+                return Task::none();
+            }
+            if let Some(guide) = &mut app.key_guide_state {
+                guide.checking = false;
+                match verdict {
+                    KeyVerdict::Ok => {
+                        guide.verified_key = Some(pending.key.clone());
+                        guide.status = Some(key_guide::VERIFIED_STATUS.to_string());
+                    }
+                    KeyVerdict::Rejected => {
+                        guide.verified_key = None;
+                        guide.status = Some(key_guide::REJECTED_STATUS.to_string());
+                    }
+                    KeyVerdict::Unknown => {
+                        guide.verified_key = None;
+                        guide.status = Some(key_guide::UNKNOWN_STATUS.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Task::none()
+}
+
+/// "Remove" on a provider key row: clear the secret + dead flag,
+/// reset the row, re-sync credentials, and cancel any in-flight
+/// check for that provider.
+pub(crate) fn provider_key_removed(app: &mut App, kind: ProviderKind) -> Task<Message> {
+    if !matches!(kind, ProviderKind::Hubcap | ProviderKind::Ryuu) {
+        return Task::none();
+    }
+    remove_secret(app, kind);
+    if let Some(row) = app.settings_panel.row_mut(kind) {
+        row.draft.clear();
+        row.mask_active = true;
+        row.checking = false;
+    }
+    if app
+        .pending_key_check
+        .as_ref()
+        .is_some_and(|pending| pending.kind == kind)
+    {
+        app.pending_key_check = None;
+    }
+    Task::none()
+}
+
+/// Tab order on the settings panel (DOM order): head Back, the five
+/// toggle rows, then per provider Get key, input, Save, Remove.
+pub(crate) fn focus_targets(app: &App) -> Vec<FocusTarget> {
+    let _ = app;
+    let mut targets = vec![FocusTarget::PanelClose];
+    for def in toggle_defs() {
+        targets.push(FocusTarget::SettingsToggle(def.key));
+    }
+    for kind in [ProviderKind::Hubcap, ProviderKind::Ryuu] {
+        targets.push(FocusTarget::SettingsGetKey(kind));
+        targets.push(FocusTarget::SettingsKeyInput(kind));
+        targets.push(FocusTarget::SettingsKeySave(kind));
+        targets.push(FocusTarget::SettingsKeyRemove(kind));
+    }
+    targets
+}
+
+// ── Views ───────────────────────────────────────────────────────────
+
+/// The panel head (`providerHead` shape): Back button + 22 px title.
+pub(crate) fn panel_head(
+    title: &str,
+    message: Message,
+    focused: bool,
+) -> Element<'static, Message> {
+    let p = theme::palette();
+    let back = button(
+        row![home::back_icon(14.0), text("Back").size(13)]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    )
+    .on_press(message)
+    .padding(Padding {
+        top: 8.0,
+        right: 10.0,
+        bottom: 8.0,
+        left: 10.0,
+    })
+    .style(move |_theme: &iced::Theme, status: button::Status| {
+        let hovered = home::is_hovered(status);
+        button::Style {
+            background: Some(iced::Background::Color(p.surface)),
+            border: home::focus_ring(
+                focused,
+                iced::Border {
+                    color: if hovered {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                    } else {
+                        p.border
+                    },
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+            ),
+            shadow: iced::Shadow::default(),
+            text_color: if hovered { p.fg } else { p.muted },
+            ..button::Style::default()
+        }
+    });
+    container(
+        row![
+            back,
+            text(title.to_string())
+                .size(22)
+                .font(home::semibold())
+                .color(p.fg)
+        ]
+        .spacing(18)
+        .align_y(Alignment::Center)
+        .padding(Padding {
+            top: 0.0,
+            right: 0.0,
+            bottom: 28.0,
+            left: 0.0,
+        }),
+    )
+    .width(Length::Fill)
+    .into()
+}
+
+pub fn view(app: &App) -> Element<'_, Message> {
+    let head = panel_head(
+        "Settings",
+        Message::ClosePanel,
+        app.focus_target == Some(FocusTarget::PanelClose),
+    );
+    let mut toggles = column![].spacing(0);
+    for (index, def) in toggle_defs().iter().enumerate() {
+        if index > 0 {
+            toggles = toggles.push(home::separator());
+        }
+        toggles = toggles.push(toggle_row(app, def));
+    }
+    let p = theme::palette();
+    let toggle_card =
+        container(toggles)
+            .width(Length::Fill)
+            .clip(true)
+            .style(move |_theme: &iced::Theme| container::Style {
+                background: Some(iced::Background::Color(p.surface)),
+                border: iced::Border {
+                    color: p.border,
+                    width: 1.0,
+                    radius: 14.0.into(),
+                },
+                ..container::Style::default()
+            });
+    let key_card = container(column![
+        provider_key_row(app, ProviderKind::Hubcap),
+        home::separator(),
+        provider_key_row(app, ProviderKind::Ryuu),
+    ])
+    .width(Length::Fill)
+    .clip(true)
+    .style(move |_theme: &iced::Theme| container::Style {
+        background: Some(iced::Background::Color(p.surface)),
+        border: iced::Border {
+            color: p.border,
+            width: 1.0,
+            radius: 14.0.into(),
+        },
+        ..container::Style::default()
+    });
+    let shell = column![
+        head,
+        section_title("BEHAVIOUR"),
+        toggle_card,
+        container(section_title("PROVIDER KEYS")).padding(Padding {
+            top: 26.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }),
+        key_card,
+    ]
+    .spacing(0)
+    .width(SHELL_WIDTH)
+    .align_x(Alignment::Start);
+    let centered = container(shell)
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .padding(Padding {
+            top: 140.0,
+            right: 24.0,
+            bottom: 88.0,
+            left: 24.0,
+        });
+    scrollable(centered)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// `.simple-section-title`: 11 px semibold uppercase muted, 10 px
+/// below, 2 px left inset.
+fn section_title(label: &str) -> Element<'static, Message> {
+    let p = theme::palette();
+    container(
+        text(label.to_string())
+            .size(11)
+            .font(home::semibold())
+            .color(p.muted),
+    )
+    .padding(Padding {
+        top: 0.0,
+        right: 0.0,
+        bottom: 10.0,
+        left: 2.0,
+    })
+    .into()
+}
+
+/// One `.simple-toggle-row`: label + description, switch on the
+/// right; the whole row is the click target (one tall button).
+fn toggle_row(app: &App, def: &ToggleDef) -> Element<'static, Message> {
+    let p = theme::palette();
+    let on = displayed_on(&app.settings, def);
+    let row_button = button(
+        row![
+            column![
+                text(def.label).size(14).color(p.fg),
+                text(def.desc).size(12).color(p.muted),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+            switch(on),
+        ]
+        .spacing(18)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .on_press(Message::ToggleFlipped(def.key))
+    .width(Length::Fill)
+    .padding(Padding {
+        top: 14.0,
+        right: 18.0,
+        bottom: 14.0,
+        left: 18.0,
+    })
+    .style(
+        move |_theme: &iced::Theme, status: button::Status| button::Style {
+            // `.simple-toggle-row:hover`: a faint white wash.
+            background: home::is_hovered(status)
+                .then(|| iced::Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.035))),
+            border: iced::Border::default(),
+            shadow: iced::Shadow::default(),
+            text_color: p.fg,
+            ..button::Style::default()
+        },
+    );
+    let focused = app.focus_target == Some(FocusTarget::SettingsToggle(def.key));
+    container(row_button)
+        .width(Length::Fill)
+        .style(move |_theme: &iced::Theme| container::Style {
+            border: home::focus_ring(focused, iced::Border::default()),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// `.simple-switch`: the 42×24 pill with an 18 px knob; on-state is
+/// the accent fill with the knob slid right (`#f4ead9` on, `#d3dade`
+/// off). The slide is static here (iced has no transition).
+fn switch(on: bool) -> Element<'static, Message> {
+    let p = theme::palette();
+    let knob_color = if on {
+        Color::from_rgb8(0xf4, 0xea, 0xd9)
+    } else {
+        Color::from_rgb8(0xd3, 0xda, 0xde)
+    };
+    let knob =
+        container(Space::new())
+            .width(18.0)
+            .height(18.0)
+            .style(move |_theme: &iced::Theme| container::Style {
+                background: Some(iced::Background::Color(knob_color)),
+                border: iced::Border {
+                    radius: 9.0.into(),
+                    ..iced::Border::default()
+                },
+                ..container::Style::default()
+            });
+    container(knob)
+        .width(42.0)
+        .height(24.0)
+        .padding(2.0)
+        .align_x(if on { Alignment::End } else { Alignment::Start })
+        .align_y(Alignment::Center)
+        .style(move |_theme: &iced::Theme| container::Style {
+            background: Some(iced::Background::Color(if on {
+                p.accent
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+            })),
+            border: iced::Border {
+                color: if on {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.38)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                },
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// The shared key-input well style (`.simple-api-key-input`), also
+/// used by the key guide's final-step input.
+pub(crate) fn api_key_input_style(status: text_input::Status) -> text_input::Style {
+    let p = theme::palette();
+    let border_color = match status {
+        text_input::Status::Focused { .. } => p.accent,
+        _ => p.border,
+    };
+    text_input::Style {
+        background: iced::Background::Color(p.surface_hover),
+        border: iced::Border {
+            color: border_color,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        icon: Color::TRANSPARENT,
+        placeholder: p.muted,
+        value: p.fg,
+        selection: p.accent_soft,
+    }
+}
+
+/// `.simple-key-action`: the compact (36 px, 13 px) secondary button
+/// under each key input.
+fn key_action_button(label: String, message: Message, focused: bool) -> Element<'static, Message> {
+    let p = theme::palette();
+    button(text(label).size(13))
+        .on_press(message)
+        .padding(Padding {
+            top: 6.0,
+            right: 14.0,
+            bottom: 6.0,
+            left: 14.0,
+        })
+        .height(36.0)
+        .style(move |_theme: &iced::Theme, status: button::Status| {
+            let hovered = home::is_hovered(status);
+            button::Style {
+                background: Some(iced::Background::Color(if hovered {
+                    p.surface_hover
+                } else {
+                    p.surface
+                })),
+                border: home::focus_ring(
+                    focused,
+                    iced::Border {
+                        color: if hovered {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                        } else {
+                            p.border
+                        },
+                        width: 1.0,
+                        radius: 9.0.into(),
+                    },
+                ),
+                shadow: iced::Shadow::default(),
+                text_color: if hovered { p.accent } else { p.fg },
+                ..button::Style::default()
+            }
+        })
+        .into()
+}
+
+/// One `.simple-api-key-row`: name + Saved/Not set + Get key head,
+/// the masked password input, and Save/Remove actions.
+fn provider_key_row(app: &App, kind: ProviderKind) -> Element<'_, Message> {
+    let p = theme::palette();
+    let label = provider_label(kind);
+    let saved = saved_key_present(&app.settings, kind);
+    let state_text = if saved { "Saved" } else { "Not set" };
+    let state_color = if saved {
+        provider_flow::success_color()
+    } else {
+        p.muted
+    };
+    let row_state = app.settings_panel.row_ref(kind);
+    let draft = row_state.map(|row| row.draft.clone()).unwrap_or_default();
+    let checking = row_state.is_some_and(|row| row.checking);
+    let head = row![
+        text(label.to_string())
+            .size(14)
+            .font(home::semibold())
+            .color(p.fg)
+            .width(Length::Fill),
+        text(state_text).size(12).color(state_color),
+        provider_flow::get_key_button(
+            kind,
+            app.focus_target == Some(FocusTarget::SettingsGetKey(kind)),
+        ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let placeholder = match kind {
+        ProviderKind::Ryuu => "Paste your Ryuu key",
+        _ => "Paste your Hubcap key",
+    };
+    let input = text_input(
+        placeholder,
+        app.settings_panel.input_value(&app.settings, kind),
+    )
+    .id(settings_key_input_id(kind))
+    .secure(true)
+    .on_input(move |value| Message::SettingsKeyInputChanged(kind, value))
+    .width(Length::Fill)
+    .padding(Padding {
+        top: 12.0,
+        right: 14.0,
+        bottom: 12.0,
+        left: 14.0,
+    })
+    .style(move |_theme, status| api_key_input_style(status));
+    // 0.14 text inputs have no focus callbacks; a press anywhere on
+    // the field records focus (and clears a shown mask).
+    let field = mouse_area(input).on_press(Message::SettingsKeyInputFocusChanged(kind, true));
+    let actions = row![
+        Space::new().width(Length::Fill),
+        key_action_button(
+            if checking {
+                "Checking…".to_string()
+            } else {
+                "Save key".to_string()
+            },
+            Message::SettingsKeySaved(kind, draft),
+            app.focus_target == Some(FocusTarget::SettingsKeySave(kind)),
+        ),
+        key_action_button(
+            "Remove".to_string(),
+            Message::ProviderKeyRemoved(kind),
+            app.focus_target == Some(FocusTarget::SettingsKeyRemove(kind)),
+        ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    container(
+        column![
+            container(head).padding(Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 10.0,
+                left: 0.0,
+            }),
+            field,
+            container(actions).padding(Padding {
+                top: 12.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            }),
+        ]
+        .spacing(0)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding(Padding {
+        top: 16.0,
+        right: 18.0,
+        bottom: 16.0,
+        left: 18.0,
+    })
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screens::key_guide::key_guide;
+    use crate::state::{App, FocusTarget, Message, Panel, Screen};
+    use neomidra_core::settings::{Settings, keys};
+    use neomidra_providers::ProviderKind::{Hubcap, Ryuu};
+    use neomidra_providers::steam_search::SearchResult;
+    use neomidra_providers::{KeyVerdict, ProviderError, ProviderKind};
+    use std::path::{Path, PathBuf};
+    use std::sync::Once;
+
+    static MOCK_KEYRING: Once = Once::new();
+
+    fn force_mock_keyring() {
+        MOCK_KEYRING.call_once(|| {
+            keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+        });
+    }
+
+    fn test_settings(dir: &Path) -> Settings {
+        force_mock_keyring();
+        Settings::load(dir)
+    }
+
+    fn steam_root() -> PathBuf {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("steamapps")).unwrap();
+        let root = dir.path().to_path_buf();
+        std::mem::forget(dir);
+        root
+    }
+
+    fn home_app(configure: impl FnOnce(&mut Settings)) -> App {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut settings = test_settings(data_dir.path());
+        configure(&mut settings);
+        std::mem::forget(data_dir);
+        App::with_settings_for_test(settings, Some(steam_root()))
+    }
+
+    fn def_for<'a>(defs: &'a [ToggleDef], key: &str) -> &'a ToggleDef {
+        defs.iter().find(|def| def.key == key).expect("toggle def")
+    }
+
+    #[test]
+    fn toggle_invert_semantics() {
+        // Exact rows from index.html `#simple-panel-settings` (label,
+        // description, data-default-on, data-invert).
+        let defs = toggle_defs();
+        assert_eq!(defs.len(), 5);
+        let auto = def_for(&defs, "auto_update_check");
+        assert_eq!(auto.label, "Check for updates on startup");
+        assert_eq!(
+            auto.desc,
+            "Look for a newer NeoMidra build when the app opens."
+        );
+        assert!(auto.default_on);
+        assert!(!auto.invert);
+        let tray = def_for(&defs, "close_to_tray");
+        assert_eq!(tray.label, "Close to system tray");
+        assert_eq!(
+            tray.desc,
+            "Closing the window keeps downloads running in the background."
+        );
+        assert!(tray.default_on);
+        assert!(!tray.invert);
+        let hide = def_for(&defs, "hide_store_images");
+        assert_eq!(hide.label, "Hide store cover images");
+        assert_eq!(
+            hide.desc,
+            "Search results show text only, which loads faster."
+        );
+        assert!(!hide.default_on);
+        assert!(!hide.invert);
+        let adult = def_for(&defs, keys::STORE_BLOCK_NSFW);
+        assert_eq!(adult.label, "Show adult games in search");
+        assert_eq!(
+            adult.desc,
+            "Adult-only titles appear in store and search results."
+        );
+        assert!(adult.default_on);
+        assert!(adult.invert);
+        let presence = def_for(&defs, keys::ONLINEFIX_SHOW_PRESENCE);
+        assert_eq!(presence.label, "Show real game name with online fix");
+        assert_eq!(
+            presence.desc,
+            "While an online-fix game runs, friends see its real name instead of \u{201c}Spacewar\u{201d}."
+        );
+        assert!(presence.default_on);
+        assert!(!presence.invert);
+
+        // Python `loadSettings`: absent stored value displays as the
+        // row's default-on, then invert flips the display. So the
+        // inverted adult row (default_on=true) displays OFF while
+        // absent (stored meaning: block NSFW = true), and a flip
+        // writes stored false; the next flip writes true.
+        let mut app = home_app(|_| {});
+        assert!(displayed_on(&app.settings, auto), "absent auto_update → on");
+        assert!(
+            !displayed_on(&app.settings, adult),
+            "absent inverted adult row → off (Python loadSettings)"
+        );
+        assert!(!displayed_on(&app.settings, hide), "absent hide → off");
+
+        let _task = app.update(Message::ToggleFlipped(auto.key));
+        assert_eq!(app.settings.get_bool(keys::AUTO_UPDATE_CHECK, true), false);
+        assert!(!displayed_on(&app.settings, auto));
+
+        let _task = app.update(Message::ToggleFlipped(adult.key));
+        assert_eq!(app.settings.get_bool(keys::STORE_BLOCK_NSFW, true), false);
+        assert!(displayed_on(&app.settings, adult));
+        let _task = app.update(Message::ToggleFlipped(adult.key));
+        assert_eq!(app.settings.get_bool(keys::STORE_BLOCK_NSFW, true), true);
+        assert!(!displayed_on(&app.settings, adult));
+    }
+
+    #[test]
+    fn key_guide_content_matches_simple_js() {
+        let (title, steps) = key_guide(Hubcap);
+        assert_eq!(title, "Get a Hubcap key");
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0].url, Some("https://discord.gg/hubcapsmanifest"));
+        assert_eq!(
+            steps[1].url,
+            Some("https://hubcapmanifest.com/auth/discord")
+        );
+        assert_eq!(
+            steps[2].url,
+            Some("https://hubcapmanifest.com/api-keys/stats")
+        );
+        assert_eq!(steps[3].url, None);
+        assert!(
+            steps[0]
+                .text_html
+                .contains("<strong>Hubcap Manifests</strong>")
+        );
+        assert!(!steps[0].has_input);
+        assert!(!steps[0].show_auth_key_mock);
+        assert!(steps[4].has_input, "Hubcap final step carries the input");
+        assert!(!steps[4].show_auth_key_mock);
+
+        let (rtitle, rsteps) = key_guide(Ryuu);
+        assert_eq!(rtitle, "Get a Ryuu key");
+        assert_eq!(rsteps.len(), 4);
+        assert_eq!(rsteps[0].url, Some("https://discord.gg/manifests"));
+        assert_eq!(rsteps[1].url, Some("https://generator.ryuu.lol/"));
+        assert_eq!(rsteps[2].url, Some("https://generator.ryuu.lol/api"));
+        assert!(rsteps[3].has_input);
+        assert!(
+            rsteps[3].show_auth_key_mock,
+            "Ryuu final step shows the auth_key mock"
+        );
+        assert!(rsteps[3].text_html.contains("<strong>auth_key</strong>"));
+    }
+
+    #[test]
+    fn key_save_persists_only_on_ok() {
+        // Ok verdict persists the pasted key.
+        let mut app = home_app(|_| {});
+        let _task = app.update(Message::SettingsKeySaved(Hubcap, "pasted-key".to_string()));
+        assert_eq!(
+            app.settings.get_secret(keys::MORRENUS_KEY),
+            None,
+            "not saved before verdict"
+        );
+        let _task = app.update(Message::KeyCheckFinished(Hubcap, KeyVerdict::Ok));
+        assert_eq!(
+            app.settings.get_secret(keys::MORRENUS_KEY).as_deref(),
+            Some("pasted-key")
+        );
+        assert!(
+            app.toasts.iter().any(|t| t.text.contains("Hubcap")),
+            "Ok shows a saved toast: {:?}",
+            app.toasts
+        );
+
+        // Rejected leaves settings unchanged and surfaces an error toast.
+        let mut app = home_app(|_| {});
+        let _task = app.update(Message::SettingsKeySaved(Hubcap, "bad-key".to_string()));
+        let _task = app.update(Message::KeyCheckFinished(Hubcap, KeyVerdict::Rejected));
+        assert_eq!(app.settings.get_secret(keys::MORRENUS_KEY), None);
+        assert!(!app.toasts.is_empty(), "Rejected sets an error toast");
+
+        // Unknown (network/server) never persists and never blames the key.
+        let mut app = home_app(|_| {});
+        let _task = app.update(Message::SettingsKeySaved(Ryuu, "ryuu-key".to_string()));
+        let _task = app.update(Message::KeyCheckFinished(Ryuu, KeyVerdict::Unknown));
+        assert_eq!(app.settings.ryuu_key(), None);
+        assert!(!app.toasts.is_empty(), "Unknown surfaces a toast");
+    }
+
+    #[test]
+    fn key_remove_clears_secret_and_dead_flag() {
+        let mut app = home_app(|s| {
+            s.set_secret(keys::MORRENUS_KEY, "hub-key");
+            s.set_bool(keys::HUBCAP_KEY_DEAD, true);
+            s.set_secret(keys::RYUU_API_KEY, "ryuu-key");
+            s.set_secret(keys::RYUU_KEY, "legacy-key");
+            s.set_bool(keys::RYUU_KEY_DEAD, true);
+        });
+        let _task = app.update(Message::ProviderKeyRemoved(Hubcap));
+        assert_eq!(app.settings.get_secret(keys::MORRENUS_KEY), None);
+        assert!(!app.settings.is_key_dead(keys::HUBCAP_KEY_DEAD));
+
+        let _task = app.update(Message::ProviderKeyRemoved(Ryuu));
+        assert_eq!(app.settings.get_secret(keys::RYUU_API_KEY), None);
+        assert_eq!(app.settings.get_secret(keys::RYUU_KEY), None);
+        assert!(!app.settings.is_key_dead(keys::RYUU_KEY_DEAD));
+    }
+
+    #[test]
+    fn settings_key_mask_clears_on_focus_and_typing() {
+        let mut app = home_app(|s| {
+            s.set_secret(keys::MORRENUS_KEY, "saved-key");
+        });
+        let _task = app.update(Message::OpenPanel(Panel::Settings));
+        assert_eq!(
+            app.settings_panel.input_value(&app.settings, Hubcap),
+            SAVED_KEY_MASK
+        );
+        // Typing over the mask strips it (secure input appends to it).
+        let _task = app.update(Message::SettingsKeyInputChanged(
+            Hubcap,
+            format!("{SAVED_KEY_MASK}abc"),
+        ));
+        assert_eq!(app.settings_panel.hubcap.draft, "abc");
+
+        // Focus clears a shown mask entirely (Python focus handler).
+        let mut app = home_app(|s| {
+            s.set_secret(keys::MORRENUS_KEY, "saved-key");
+        });
+        let _task = app.update(Message::SettingsKeyInputFocusChanged(Hubcap, true));
+        assert_eq!(app.settings_panel.input_value(&app.settings, Hubcap), "");
+    }
+
+    #[test]
+    fn guide_verified_two_step_save_and_navigation() {
+        let mut app = home_app(|_| {});
+        let _task = app.update(Message::OpenKeyGuide(Ryuu));
+        assert_eq!(app.panel, Panel::KeyGuide(Ryuu));
+        let guide = app.key_guide_state.as_ref().expect("guide open");
+        assert_eq!(guide.kind, Ryuu);
+        assert_eq!(guide.index, 0);
+
+        // Next walks to the last step and stops there.
+        for _ in 0..3 {
+            let _task = app.update(Message::GuideNext);
+        }
+        assert_eq!(app.key_guide_state.as_ref().unwrap().index, 3);
+        let _task = app.update(Message::GuideNext);
+        assert_eq!(
+            app.key_guide_state.as_ref().unwrap().index,
+            3,
+            "Next stops at last step"
+        );
+        // Back walks one step back.
+        let _task = app.update(Message::GuideBack);
+        assert_eq!(app.key_guide_state.as_ref().unwrap().index, 2);
+        let _task = app.update(Message::GuideNext);
+        assert_eq!(app.key_guide_state.as_ref().unwrap().index, 3);
+
+        // Check with an empty input does nothing; a pasted key is
+        // checked first and only a verified Done click persists it.
+        let _task = app.update(Message::GuideCheckPressed);
+        assert!(app.pending_key_check.is_none());
+        let _task = app.update(Message::GuideInputChanged("ryuu-key".to_string()));
+        let _task = app.update(Message::GuideCheckPressed);
+        assert!(app.pending_key_check.is_some(), "check spawned");
+        let _task = app.update(Message::KeyCheckFinished(Ryuu, KeyVerdict::Ok));
+        assert_eq!(app.settings.ryuu_key(), None, "verified but not yet saved");
+        let guide = app.key_guide_state.as_ref().unwrap();
+        assert_eq!(guide.verified_key.as_deref(), Some("ryuu-key"));
+        assert_eq!(
+            guide.status.as_deref(),
+            Some("Key verified. Click Done to save it.")
+        );
+
+        let _task = app.update(Message::GuideCheckPressed);
+        assert_eq!(app.settings.ryuu_key().as_deref(), Some("ryuu-key"));
+        assert_eq!(app.panel, Panel::None, "Done saves and closes");
+    }
+
+    #[test]
+    fn guide_rejected_status_and_back_closes_at_start() {
+        let mut app = home_app(|_| {});
+        let _task = app.update(Message::OpenKeyGuide(Hubcap));
+        let _task = app.update(Message::GuideBack);
+        assert_eq!(
+            app.panel,
+            Panel::None,
+            "Back at first step closes the guide"
+        );
+
+        let _task = app.update(Message::OpenKeyGuide(Hubcap));
+        for _ in 0..4 {
+            let _task = app.update(Message::GuideNext);
+        }
+        let _task = app.update(Message::GuideInputChanged("bad".to_string()));
+        let _task = app.update(Message::GuideCheckPressed);
+        let _task = app.update(Message::KeyCheckFinished(Hubcap, KeyVerdict::Rejected));
+        assert_eq!(app.settings.get_secret(keys::MORRENUS_KEY), None);
+        let guide = app.key_guide_state.as_ref().unwrap();
+        assert_eq!(guide.verified_key, None);
+        assert_eq!(
+            guide.status.as_deref(),
+            Some("That key was not accepted. Check it and try again.")
+        );
+    }
+
+    #[test]
+    fn presence_toggle_syncs_lumacore_toml() {
+        let root = steam_root();
+        std::fs::write(root.join("steam.exe"), b"").unwrap();
+        std::fs::write(root.join("steamclient64.dll"), b"").unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let settings = test_settings(data_dir.path());
+        std::mem::forget(data_dir);
+        let mut app = App::with_settings_for_test(settings, Some(root.clone()));
+
+        // Default on; one flip writes show_presence = false.
+        let _task = app.update(Message::ToggleFlipped(keys::ONLINEFIX_SHOW_PRESENCE));
+        let toml = std::fs::read_to_string(root.join("lumacore.toml")).unwrap();
+        assert!(toml.contains("show_presence = false"), "toml: {toml}");
+        let _task = app.update(Message::ToggleFlipped(keys::ONLINEFIX_SHOW_PRESENCE));
+        let toml = std::fs::read_to_string(root.join("lumacore.toml")).unwrap();
+        assert!(toml.contains("show_presence = true"), "toml: {toml}");
+    }
+
+    #[test]
+    fn provider_choice_get_key_opens_matching_guide() {
+        // End-to-end kind duty: the choices screen's Get key focus stop
+        // for Ryuu opens the Ryuu guide, not the generic scaffold.
+        let mut app = home_app(|_| {});
+        let result = SearchResult {
+            app_id: "400".to_string(),
+            name: "Portal".to_string(),
+            drm: false,
+        };
+        let _task = app.update(Message::ProviderStarted(result));
+        let _task = app.update(Message::AddGameFinished(
+            ProviderKind::Free,
+            Err(ProviderError::SourceEmpty),
+        ));
+        assert_eq!(app.screen, Screen::ProviderFlow);
+        // Back, Ryuu choice, Ryuu Get key.
+        for _ in 0..3 {
+            let _task = app.update(Message::FocusNext);
+        }
+        assert_eq!(app.focus_target, Some(FocusTarget::ProviderGetKey(Ryuu)));
+        let _task = app.update(Message::ActivateFocused);
+        assert_eq!(app.panel, Panel::KeyGuide(Ryuu));
+        assert_eq!(app.key_guide_state.as_ref().expect("guide open").kind, Ryuu);
+    }
+
+    #[test]
+    fn settings_focus_ring_covers_toggles_and_key_rows() {
+        let mut app = home_app(|_| {});
+        let _task = app.update(Message::OpenPanel(Panel::Settings));
+        let _task = app.update(Message::FocusNext);
+        assert_eq!(app.focus_target, Some(FocusTarget::PanelClose));
+        let _task = app.update(Message::FocusNext);
+        assert_eq!(
+            app.focus_target,
+            Some(FocusTarget::SettingsToggle("auto_update_check"))
+        );
+        // The ring reaches the Hubcap key controls on the same panel.
+        let mut seen_get_key = false;
+        for _ in 0..20 {
+            let _task = app.update(Message::FocusNext);
+            if app.focus_target == Some(FocusTarget::SettingsGetKey(Hubcap)) {
+                seen_get_key = true;
+                break;
+            }
+        }
+        assert!(seen_get_key, "tab order reaches Hubcap Get key");
+    }
+}

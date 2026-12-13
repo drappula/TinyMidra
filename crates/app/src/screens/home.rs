@@ -31,7 +31,9 @@
 //! expose no focused style status; see `focus_ring`).
 
 use crate::cover;
+use crate::screens::key_guide;
 use crate::screens::provider_flow;
+use crate::screens::settings_screen;
 use crate::state::{App, FocusTarget, Message, Panel, RemoveFlow, RemoveStage, Screen, SearchKind};
 use crate::theme;
 use iced::widget::image::Handle as ImageHandle;
@@ -310,6 +312,8 @@ pub(crate) fn result_clicked(app: &mut App, result: SearchResult) -> Task<Messag
     app.focus_target = None;
     app.search_input_focused = false;
     app.provider_key_focused = false;
+    app.settings_key_focused = None;
+    app.guide_key_focused = false;
     app.screen = Screen::ProviderFlow;
     Task::done(Message::ProviderStarted(result))
 }
@@ -343,6 +347,8 @@ pub(crate) fn remove_from_search(app: &mut App, app_id: String) -> Task<Message>
     app.focus_target = None;
     app.search_input_focused = false;
     app.provider_key_focused = false;
+    app.settings_key_focused = None;
+    app.guide_key_focused = false;
     app.screen = Screen::ProviderFlow;
     Task::none()
 }
@@ -438,6 +444,14 @@ pub(crate) fn escape_pressed(app: &mut App) -> Task<Message> {
     if app.home.remove.is_some() {
         return remove_back(app);
     }
+    if matches!(app.panel, Panel::KeyGuide(_)) {
+        return key_guide::guide_back(app);
+    }
+    if app.panel == Panel::Settings {
+        app.panel = Panel::None;
+        app.settings_key_focused = None;
+        return Task::none();
+    }
     if app.provider.is_some() {
         return provider_flow::provider_back(app);
     }
@@ -467,8 +481,11 @@ fn search_input_id() -> iced::widget::Id {
 /// Focusable elements in DOM order for the current screen, mirroring
 /// Python's tab order (hidden dropdown rows are not focusable).
 fn focus_targets(app: &App) -> Vec<FocusTarget> {
-    if app.panel != Panel::None {
-        return vec![FocusTarget::PanelClose];
+    match app.panel {
+        Panel::Settings => return settings_screen::focus_targets(app),
+        Panel::KeyGuide(_) => return key_guide::focus_targets(app),
+        Panel::None => {}
+        _ => return vec![FocusTarget::PanelClose],
     }
     match app.screen {
         Screen::Home => {
@@ -530,13 +547,22 @@ pub(crate) fn focus_step(app: &mut App, forward: bool) -> Task<Message> {
     }
     // A mouse-clicked input counts as the current stop even if the
     // ring was never engaged.
-    let current = app.focus_target.clone().or(if app.search_input_focused {
-        Some(FocusTarget::SearchInput)
-    } else if app.provider_key_focused {
-        Some(FocusTarget::ProviderKeyInput)
-    } else {
-        None
-    });
+    let current = app
+        .focus_target
+        .clone()
+        .or(if app.search_input_focused {
+            Some(FocusTarget::SearchInput)
+        } else if app.provider_key_focused {
+            Some(FocusTarget::ProviderKeyInput)
+        } else {
+            None
+        })
+        .or(app.settings_key_focused.map(FocusTarget::SettingsKeyInput))
+        .or(if app.guide_key_focused {
+            Some(FocusTarget::GuideKeyInput)
+        } else {
+            None
+        });
     let index = current
         .as_ref()
         .and_then(|current| targets.iter().position(|target| target == current));
@@ -554,11 +580,27 @@ pub(crate) fn focus_step(app: &mut App, forward: bool) -> Task<Message> {
     // search box and the provider key prompt.
     let entering_search = target == FocusTarget::SearchInput;
     let entering_key = target == FocusTarget::ProviderKeyInput;
-    let entering_input = entering_search || entering_key;
-    let leaving_input = !entering_input && (app.search_input_focused || app.provider_key_focused);
+    let entering_settings = match &target {
+        FocusTarget::SettingsKeyInput(kind) => Some(*kind),
+        _ => None,
+    };
+    let entering_guide = target == FocusTarget::GuideKeyInput;
+    let entering_input =
+        entering_search || entering_key || entering_settings.is_some() || entering_guide;
+    let leaving_input = !entering_input
+        && (app.search_input_focused
+            || app.provider_key_focused
+            || app.settings_key_focused.is_some()
+            || app.guide_key_focused);
     app.focus_target = Some(target.clone());
     app.search_input_focused = entering_search;
     app.provider_key_focused = entering_key;
+    app.settings_key_focused = entering_settings;
+    app.guide_key_focused = entering_guide;
+    if let Some(kind) = entering_settings {
+        // Tab focus clears a shown mask, like the JS focus handler.
+        let _task = settings_screen::settings_key_input_focus_changed(app, kind, true);
+    }
     if entering_search {
         iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::focus::<()>(
             search_input_id(),
@@ -567,6 +609,16 @@ pub(crate) fn focus_step(app: &mut App, forward: bool) -> Task<Message> {
     } else if entering_key {
         iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::focus::<()>(
             provider_flow::key_input_id(),
+        ))
+        .map(|_| Message::FocusOperationDone)
+    } else if let Some(kind) = entering_settings {
+        iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::focus::<()>(
+            settings_screen::settings_key_input_id(kind),
+        ))
+        .map(|_| Message::FocusOperationDone)
+    } else if entering_guide {
+        iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::focus::<()>(
+            key_guide::guide_input_id(),
         ))
         .map(|_| Message::FocusOperationDone)
     } else if leaving_input {
@@ -583,7 +635,11 @@ pub(crate) fn focus_step(app: &mut App, forward: bool) -> Task<Message> {
 /// No-ops while the search box owns the keyboard (typing wins) and
 /// on the input target itself.
 pub(crate) fn activate_focused(app: &mut App) -> Task<Message> {
-    if app.search_input_focused || app.provider_key_focused {
+    if app.search_input_focused
+        || app.provider_key_focused
+        || app.settings_key_focused.is_some()
+        || app.guide_key_focused
+    {
         return Task::none();
     }
     let Some(target) = app.focus_target.clone() else {
@@ -623,12 +679,7 @@ pub(crate) fn activate_focused(app: &mut App) -> Task<Message> {
         FocusTarget::DrmContinue => provider_flow::provider_continue(app),
         FocusTarget::ProviderCancel => provider_flow::close_flow(app),
         FocusTarget::ProviderChoice(kind) => provider_flow::provider_chosen(app, kind),
-        FocusTarget::ProviderGetKey(_kind) => {
-            // The key guide panel body lands in Task 27; opening the
-            // (scaffolded) panel matches Python's `openKeyGuide`.
-            app.panel = Panel::KeyGuide;
-            Task::none()
-        }
+        FocusTarget::ProviderGetKey(kind) => key_guide::open_guide(app, kind),
         FocusTarget::ProviderKeyInput => Task::none(),
         FocusTarget::ProviderKeySave => {
             let draft = app
@@ -641,8 +692,33 @@ pub(crate) fn activate_focused(app: &mut App) -> Task<Message> {
         FocusTarget::ProviderKeySkip => provider_flow::advance_provider(app),
         FocusTarget::NotFoundTry => provider_flow::advance_provider(app),
         FocusTarget::ReadyOpenSteam => provider_flow::open_steam_install(app),
+        FocusTarget::SettingsToggle(key) => settings_screen::toggle_flipped(app, key),
+        FocusTarget::SettingsKeyInput(_) => Task::none(),
+        FocusTarget::SettingsKeySave(kind) => {
+            let draft = app
+                .settings_panel
+                .input_value(&app.settings, kind)
+                .to_string();
+            settings_screen::settings_key_saved(app, kind, draft)
+        }
+        FocusTarget::SettingsKeyRemove(kind) => settings_screen::provider_key_removed(app, kind),
+        FocusTarget::SettingsGetKey(kind) => key_guide::open_guide(app, kind),
+        FocusTarget::GuideHeaderBack => key_guide::guide_back(app),
+        FocusTarget::GuideOpen(url) => open_url(url),
+        FocusTarget::GuideKeyInput => Task::none(),
+        FocusTarget::GuideCheckBtn => key_guide::guide_check_pressed(app),
+        FocusTarget::GuideNextBtn => key_guide::guide_next(app),
+        FocusTarget::GuideCancelBtn => {
+            app.panel = Panel::None;
+            app.key_guide_state = None;
+            app.guide_key_focused = false;
+            Task::none()
+        }
         FocusTarget::PanelClose => {
             app.panel = Panel::None;
+            app.key_guide_state = None;
+            app.guide_key_focused = false;
+            app.settings_key_focused = None;
             Task::none()
         }
     }

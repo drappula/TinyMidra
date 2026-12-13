@@ -17,7 +17,9 @@
 // along with NeoMidra.  If not, see <https://www.gnu.org/licenses/>.
 
 use crate::screens::home;
+use crate::screens::key_guide::{self, GuideState};
 use crate::screens::provider_flow::{self, ProviderFlowState};
+use crate::screens::settings_screen::{self, PendingKeyCheck, SettingsPanelState};
 use crate::theme;
 use crate::tray::{Tray, TrayCommand};
 use iced::widget::image::Handle;
@@ -31,7 +33,7 @@ use neomidra_core::steam_path;
 use neomidra_providers::datasets::Metadata;
 use neomidra_providers::install::InstallStep;
 use neomidra_providers::steam_search::SearchResult;
-use neomidra_providers::{Availability, ProviderError, ProviderKind};
+use neomidra_providers::{Availability, KeyVerdict, ProviderError, ProviderKind};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,8 +52,9 @@ pub const INVALID_STEAM_PATH_WARNING: &str = "Invalid path — The selected fold
 const TRAY_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Overlay panels, mirroring the Simple UI panels in `index.html`.
-// Variants beyond `Settings` are constructed by the panel tasks
-// (Library/Fixes/Lumacore/KeyGuide land in Tasks 24-27).
+// `KeyGuide` carries its provider kind from every entry point
+// (settings rows, provider-flow choices) so the right guide renders;
+// Library/Fixes/Lumacore bodies land in Tasks 25-27.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
@@ -60,7 +63,7 @@ pub enum Panel {
     Library,
     Fixes,
     Lumacore,
-    KeyGuide,
+    KeyGuide(ProviderKind),
 }
 
 /// Top-level screens. `ProviderFlow` hosts the Task 22 remove pages
@@ -202,6 +205,36 @@ pub enum Message {
     ProviderCancel,
     /// The ready screen's Open Steam button.
     OpenSteamInstall,
+    // Task 24 additions (settings panel + key guide). The brief's
+    // `ProviderKeySaved(ProviderKind, String)` is named
+    // `SettingsKeySaved` here: Task 23's `ProviderKeySaved(String)`
+    // already owns the provider-flow key prompt under that name.
+    /// A Behaviour toggle row was clicked (whole row; carries the
+    /// setting key from `toggle_defs`).
+    ToggleFlipped(&'static str),
+    /// A settings key input's text changed (per-provider draft).
+    SettingsKeyInputChanged(ProviderKind, String),
+    /// A settings key input gained/lost real widget focus.
+    SettingsKeyInputFocusChanged(ProviderKind, bool),
+    /// A settings panel Save key button: starts the `check_key`
+    /// task; the key persists only on an `Ok` verdict.
+    SettingsKeySaved(ProviderKind, String),
+    /// A settings panel Remove button for a provider key.
+    ProviderKeyRemoved(ProviderKind),
+    /// A `check_key` task finished for a provider.
+    KeyCheckFinished(ProviderKind, KeyVerdict),
+    /// Open the Get-key wizard for a provider (`openKeyGuide`).
+    OpenKeyGuide(ProviderKind),
+    /// The wizard's Next button / step forward.
+    GuideNext,
+    /// The wizard's head Back button: step back, or close at step 0.
+    GuideBack,
+    /// The wizard's final-step key input text changed.
+    GuideInputChanged(String),
+    /// The wizard's key input gained/lost real widget focus.
+    GuideInputFocusChanged(bool),
+    /// The wizard's Check/Done button (checks, then Done saves).
+    GuideCheckPressed,
 }
 
 /// A keyboard-focusable element for the custom focus-visible ring.
@@ -234,6 +267,18 @@ pub enum FocusTarget {
     ProviderKeySkip,
     NotFoundTry,
     ReadyOpenSteam,
+    // Task 24 additions (settings panel + key-guide controls):
+    SettingsToggle(&'static str),
+    SettingsKeyInput(ProviderKind),
+    SettingsKeySave(ProviderKind),
+    SettingsKeyRemove(ProviderKind),
+    SettingsGetKey(ProviderKind),
+    GuideHeaderBack,
+    GuideOpen(&'static str),
+    GuideKeyInput,
+    GuideCheckBtn,
+    GuideNextBtn,
+    GuideCancelBtn,
 }
 
 /// Which network path a search takes first, mirroring the bridge's
@@ -376,6 +421,16 @@ pub struct App {
     /// flow drops its stale completions instead of misattributing
     /// them to the next flow on the same provider.
     pub provider_generation: Arc<AtomicU64>,
+    /// Settings panel state (Task 24): provider-key row drafts.
+    pub settings_panel: SettingsPanelState,
+    /// The open Get-key wizard (Task 24), if any.
+    pub key_guide_state: Option<GuideState>,
+    /// A provider key awaiting its `check_key` verdict (Task 24).
+    pub pending_key_check: Option<PendingKeyCheck>,
+    /// A settings key input holds real widget focus right now.
+    pub settings_key_focused: Option<ProviderKind>,
+    /// The key-guide input holds real widget focus right now.
+    pub guide_key_focused: bool,
 }
 
 impl App {
@@ -430,6 +485,11 @@ impl App {
             provider_key_focused: false,
             url_opener: default_url_opener(),
             provider_generation: Arc::new(AtomicU64::new(0)),
+            settings_panel: SettingsPanelState::default(),
+            key_guide_state: None,
+            pending_key_check: None,
+            settings_key_focused: None,
+            guide_key_focused: false,
         }
     }
 
@@ -496,12 +556,16 @@ impl App {
                 }
                 Task::none()
             }
+            Message::OpenPanel(Panel::KeyGuide(kind)) => key_guide::open_guide(self, kind),
             Message::OpenPanel(panel) => {
                 self.panel = panel;
                 Task::none()
             }
             Message::ClosePanel => {
                 self.panel = Panel::None;
+                self.key_guide_state = None;
+                self.guide_key_focused = false;
+                self.settings_key_focused = None;
                 Task::none()
             }
             Message::ToastShown(text) => {
@@ -603,6 +667,30 @@ impl App {
             Message::ProviderBack => provider_flow::provider_back(self),
             Message::ProviderCancel => provider_flow::close_flow(self),
             Message::OpenSteamInstall => provider_flow::open_steam_install(self),
+            // Task 24 additions: settings + key-guide handling lives
+            // in `screens::settings_screen` / `screens::key_guide`.
+            Message::ToggleFlipped(key) => settings_screen::toggle_flipped(self, key),
+            Message::SettingsKeyInputChanged(kind, value) => {
+                settings_screen::settings_key_input_changed(self, kind, value)
+            }
+            Message::SettingsKeyInputFocusChanged(kind, focused) => {
+                settings_screen::settings_key_input_focus_changed(self, kind, focused)
+            }
+            Message::SettingsKeySaved(kind, value) => {
+                settings_screen::settings_key_saved(self, kind, value)
+            }
+            Message::ProviderKeyRemoved(kind) => settings_screen::provider_key_removed(self, kind),
+            Message::KeyCheckFinished(kind, verdict) => {
+                settings_screen::key_check_finished(self, kind, verdict)
+            }
+            Message::OpenKeyGuide(kind) => key_guide::open_guide(self, kind),
+            Message::GuideNext => key_guide::guide_next(self),
+            Message::GuideBack => key_guide::guide_back(self),
+            Message::GuideInputChanged(value) => key_guide::guide_input_changed(self, value),
+            Message::GuideInputFocusChanged(focused) => {
+                key_guide::guide_input_focus_changed(self, focused)
+            }
+            Message::GuideCheckPressed => key_guide::guide_check_pressed(self),
         }
     }
 
@@ -683,48 +771,56 @@ impl App {
 
     pub fn view(&self) -> Element<'_, Message> {
         let p = theme::palette();
-        let body: Element<'_, Message> = match self.screen {
-            Screen::FirstRun => {
-                let mut column = column![
+        // Task 24 panels are full-screen sections (Python's absolute
+        // `.simple-panel` overlays): while one is open it replaces
+        // the body (the underlying screen state is untouched), but
+        // toasts still render below it like every other screen.
+        let body: Element<'_, Message> = match self.panel {
+            Panel::KeyGuide(kind) => key_guide::view(self, kind),
+            Panel::Settings => settings_screen::view(self),
+            _ => match self.screen {
+                Screen::FirstRun => {
+                    let mut column = column![
                     text("NeoMidra").size(34).color(p.fg),
                     text("Steam installation path could not be found. Please select the folder that contains steam.exe.")
                         .color(p.muted),
                 ]
                 .spacing(16)
                 .align_x(iced::Alignment::Center);
-                if let Some(error) = &self.first_run_error {
-                    column = column.push(text(error.clone()).color(p.danger));
-                }
-                column = column.push(
-                    button(text("Choose Steam folder"))
-                        .on_press(Message::ChooseSteamFolderRequested),
-                );
-                container(column)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill)
-                    .into()
-            }
-            Screen::Home => home::view(self),
-            Screen::ProviderFlow => {
-                if self.home.remove.is_some() {
-                    // Remove-from-search pages (Task 22).
-                    home::remove_view(self)
-                } else if self.provider.is_some() {
-                    // Add-game cascade (Task 23).
-                    provider_flow::view(self)
-                } else {
-                    // Momentary placeholder between the row click and
-                    // the ProviderStarted handoff task landing.
-                    container(text("NeoMidra").size(34).color(p.fg))
+                    if let Some(error) = &self.first_run_error {
+                        column = column.push(text(error.clone()).color(p.danger));
+                    }
+                    column = column.push(
+                        button(text("Choose Steam folder"))
+                            .on_press(Message::ChooseSteamFolderRequested),
+                    );
+                    container(column)
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .center_x(Length::Fill)
                         .center_y(Length::Fill)
                         .into()
                 }
-            }
+                Screen::Home => home::view(self),
+                Screen::ProviderFlow => {
+                    if self.home.remove.is_some() {
+                        // Remove-from-search pages (Task 22).
+                        home::remove_view(self)
+                    } else if self.provider.is_some() {
+                        // Add-game cascade (Task 23).
+                        provider_flow::view(self)
+                    } else {
+                        // Momentary placeholder between the row click and
+                        // the ProviderStarted handoff task landing.
+                        container(text("NeoMidra").size(34).color(p.fg))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .center_x(Length::Fill)
+                            .center_y(Length::Fill)
+                            .into()
+                    }
+                }
+            },
         };
 
         let mut main_column = column![body].width(Length::Fill).height(Length::Fill);
@@ -753,7 +849,8 @@ impl App {
             }
             main_column = main_column.push(toasts);
         }
-        if self.panel != Panel::None {
+        if self.panel != Panel::None && !matches!(self.panel, Panel::Settings | Panel::KeyGuide(_))
+        {
             // Scaffold placeholder; panel bodies land in later tasks.
             let close_focused = self.focus_target == Some(FocusTarget::PanelClose);
             main_column = main_column.push(
@@ -819,7 +916,7 @@ fn panel_title(panel: Panel) -> &'static str {
         Panel::Library => "Library",
         Panel::Fixes => "Fixes",
         Panel::Lumacore => "Install LumaCore",
-        Panel::KeyGuide => "Key guide",
+        Panel::KeyGuide(_) => "Key guide",
     }
 }
 
@@ -974,7 +1071,7 @@ mod tests {
             Panel::Library,
             Panel::Fixes,
             Panel::Lumacore,
-            Panel::KeyGuide,
+            Panel::KeyGuide(ProviderKind::Hubcap),
         ] {
             let _task = app.update(Message::OpenPanel(panel));
             assert_eq!(app.panel, panel);
@@ -1015,7 +1112,7 @@ mod tests {
             Panel::Library,
             Panel::Fixes,
             Panel::Lumacore,
-            Panel::KeyGuide,
+            Panel::KeyGuide(ProviderKind::Hubcap),
         ] {
             let _task = app.update(Message::OpenPanel(panel));
             drop(app.view());

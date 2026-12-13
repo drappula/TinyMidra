@@ -93,7 +93,7 @@ fn on_accent() -> Color {
 /// `--simple-success` (`#5fd08a`): the available badge/row tint. The
 /// palette has no success token (the iced theme maps accent-light
 /// there, but choices style from the CSS tokens directly).
-fn success_color() -> Color {
+pub(crate) fn success_color() -> Color {
     Color::from_rgb8(0x5f, 0xd0, 0x8a)
 }
 
@@ -259,6 +259,8 @@ fn reset_focus(app: &mut App) {
     app.focus_target = None;
     app.search_input_focused = false;
     app.provider_key_focused = false;
+    app.settings_key_focused = None;
+    app.guide_key_focused = false;
 }
 
 /// Bump the flow generation token: any spawn stream captured under
@@ -1648,13 +1650,13 @@ fn choice_row(
         .into()
 }
 
-/// `.simple-get-key`: opens the key guide panel (Task 27 wires the
-/// per-provider guide; the scaffold panel opens for now).
-fn get_key_button(kind: ProviderKind, focused: bool) -> Element<'static, Message> {
-    let _ = kind;
+/// `.simple-get-key`: opens that provider's key guide
+/// (`openKeyGuide(provider)` in `simple.js`). Shared with the
+/// settings panel's key rows (Task 24).
+pub(crate) fn get_key_button(kind: ProviderKind, focused: bool) -> Element<'static, Message> {
     let p = theme::palette();
     button(text("Get key").size(12).font(home::semibold()))
-        .on_press(Message::OpenPanel(Panel::KeyGuide))
+        .on_press(Message::OpenKeyGuide(kind))
         .padding(Padding {
             top: 6.0,
             right: 10.0,

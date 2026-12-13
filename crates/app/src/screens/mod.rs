@@ -20,4 +20,6 @@
 //! update loop and delegates each screen's rendering and message
 //! handling to its module here.
 pub mod home;
+pub mod key_guide;
 pub mod provider_flow;
+pub mod settings_screen;
