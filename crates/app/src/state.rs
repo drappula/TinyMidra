@@ -922,10 +922,10 @@ impl App {
     pub(crate) fn handle_tray_command(&mut self, command: TrayCommand) -> Task<Message> {
         match command {
             TrayCommand::Show => self.show_window(),
-            TrayCommand::Hide => match self.window_id {
-                Some(id) => self.hide_window(id),
-                None => Task::none(),
-            },
+            // Routed through the close-time position fetch so the
+            // saved geometry is the hide-time position (Task 27
+            // fix round 1).
+            TrayCommand::Hide => startup::tray_hide(self),
             // Always a real quit (Python's tray `force_quit` +
             // `app.quit()`), routed through the geometry save first.
             TrayCommand::Quit => startup::tray_quit(self),
@@ -1387,6 +1387,14 @@ mod tests {
         settings.set_bool(keys::CLOSE_TO_TRAY, false);
         let mut app = App::with_settings_for_test(settings, Some(valid_path));
 
+        // Simulate a background task's stamp persisted through its
+        // own fresh Settings instance after App's map was loaded:
+        // the close-time geometry save must merge onto the on-disk
+        // map, not clobber the stamp (fix round 1, ruling 4).
+        let mut worker = test_settings(data_dir.path());
+        worker.set_string(keys::LUMACORE_LAST_CHECK, "12345");
+        worker.save().unwrap();
+
         let _task = app.update(Message::WindowCloseRequested(iced::window::Id::unique()));
         // The quit waits for the close-time position fetch that
         // precedes the geometry save (Task 27, Python closeEvent).
@@ -1399,6 +1407,16 @@ mod tests {
         assert_eq!(
             app.settings.get_string(keys::WINDOW_GEOMETRY).as_deref(),
             Some("10,20,1020,780")
+        );
+        // On disk: geometry merged in, worker stamp preserved.
+        let reloaded = test_settings(data_dir.path());
+        assert_eq!(
+            reloaded.get_string(keys::WINDOW_GEOMETRY).as_deref(),
+            Some("10,20,1020,780")
+        );
+        assert_eq!(
+            reloaded.get_string(keys::LUMACORE_LAST_CHECK).as_deref(),
+            Some("12345")
         );
     }
 

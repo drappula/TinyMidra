@@ -21,9 +21,10 @@
 //!
 //! * the tray icon (created on `WindowOpened`, retried every 3 s for
 //!   up to 5 min when creation fails, like `sff/ui/tray_icon.py`);
-//! * the old-format LetUpdate override migration (gated on
-//!   `let_update_helper_disabled`, failures swallowed like Python's
-//!   try/except-pass around `migrate_old_format`);
+//! * the old-format LetUpdate override migration (unconditional,
+//!   failures swallowed like Python's try/except-pass around
+//!   `migrate_old_format`) and the bridge's Steam-dirs/helper ensure
+//!   (the helper install alone gated on `let_update_helper_disabled`);
 //! * the manifest preserver watcher (`manifest_preserve`, default ON);
 //! * the LumaCore version check (drives the home gate), the 3 s-delayed
 //!   provider key probe, the 8 s-delayed pattern-cache prewarm, the
@@ -48,7 +49,7 @@ use iced::{Point, Size, Task, window};
 use neomidra_core::lumacore::{check_update_forced, prewarm_pattern_cache};
 use neomidra_core::preserver;
 use neomidra_core::settings::{Settings, data_dir, keys};
-use neomidra_core::update_pins::migrate_override_format;
+use neomidra_core::update_pins::{ensure_helper_installed, migrate_override_format};
 use neomidra_providers::datasets;
 use neomidra_providers::depotbox::DepotBoxClient;
 use neomidra_providers::hubcap::HubcapClient;
@@ -97,16 +98,28 @@ pub(crate) enum PendingClose {
 /// `sff/updater.py` `_parse_version`: strip whitespace, strip leading
 /// v/V characters, split on `.`/`-`, and take the leading run of
 /// integer parts (the first non-numeric part ends the version).
+/// Python ints are unbounded, so an all-digit part that overflows
+/// `i64` saturates at `i64::MAX` and parsing continues, instead of
+/// ending the version early (absurd tags only).
 fn parse_version(tag: &str) -> Vec<i64> {
     let stripped = tag.trim().trim_start_matches(['v', 'V']);
     let mut parts = Vec::new();
     for part in stripped.split(['.', '-']) {
         match part.parse::<i64>() {
             Ok(value) => parts.push(value),
+            Err(_) if is_saturating_digits(part) => parts.push(i64::MAX),
             Err(_) => break,
         }
     }
     parts
+}
+
+/// Whether `part` is a non-empty run of ASCII digits with an
+/// optional leading `+` — the shape whose `i64` parse fails only by
+/// overflowing (Python's `int()` would succeed with a big int).
+fn is_saturating_digits(part: &str) -> bool {
+    let digits = part.strip_prefix('+').unwrap_or(part);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// `sff/updater.py` `is_newer_version`: zero-padded tuple comparison.
@@ -162,21 +175,47 @@ fn format_geometry(position: Option<Point>, size: Size) -> String {
 }
 
 /// Save the current geometry under `window_geometry`, swallowing
-/// failures like Python's closeEvent try/except.
+/// failures like Python's closeEvent try/except. The write merges
+/// onto a fresh load of the on-disk map instead of saving `App`'s
+/// in-memory settings: background tasks (LumaCore check stamps,
+/// probe dead-flags, dataset attempt stamps) persist through their
+/// own fresh instances, and writing the possibly-stale in-memory map
+/// here would clobber those stamps. On success the in-memory key is
+/// synced too (no write), so later reads in this session agree.
 fn save_geometry(app: &mut App, position: Option<Point>) {
     let size = app.window_size.unwrap_or(Size::new(1020.0, 780.0));
     let rendered = format_geometry(position, size);
-    app.settings.set_string(keys::WINDOW_GEOMETRY, &rendered);
-    if let Err(err) = app.settings.save() {
-        tracing::debug!("window geometry save failed: {err}");
+    let mut fresh = Settings::load(app.settings.dir());
+    fresh.set_string(keys::WINDOW_GEOMETRY, &rendered);
+    match fresh.save() {
+        Ok(()) => {
+            app.settings.set_string(keys::WINDOW_GEOMETRY, &rendered);
+            tracing::debug!("window geometry saved: {rendered}");
+        }
+        Err(err) => {
+            tracing::debug!("window geometry save failed: {err}");
+        }
     }
 }
 
 // ── Tray ────────────────────────────────────────────────────────────
 
+/// The one `tray-icon` failure that can never succeed on retry
+/// (creation off the GUI thread). Python retries only the
+/// tray-unavailable case and gives up immediately on creation
+/// exceptions (`tray_icon.py` `_setup_attempt`); tray-icon exposes
+/// no availability probe, so OS creation failures still retry here
+/// (bounded, warn-logged) — but a wrong-thread failure burns the
+/// retry budget at once.
+const TRAY_PERMANENT_ERROR: &str = "not on the main thread";
+
 fn try_create_tray(app: &mut App) {
     match Tray::new() {
         Ok(tray) => app.tray = Some(tray),
+        Err(err) if err.contains(TRAY_PERMANENT_ERROR) => {
+            tracing::error!("system tray creation failed permanently ({err}); not retrying");
+            app.tray_retry_attempts = TRAY_RETRY_MAX_ATTEMPTS;
+        }
         Err(err) => tracing::warn!("system tray unavailable: {err}"),
     }
 }
@@ -212,6 +251,11 @@ pub(crate) fn tray_poll(app: &mut App) -> Task<Message> {
             try_create_tray(app);
             if app.tray.is_some() {
                 tracing::debug!("tray creation retry succeeded");
+            } else if app.tray_retry_attempts >= TRAY_RETRY_MAX_ATTEMPTS {
+                // 100 attempts × 15 polls × 200 ms = Python's 300 s
+                // budget (`_RETRY_TIMEOUT_MS`): warn once on give-up,
+                // like `tray_icon.py` ("giving up").
+                tracing::warn!("system tray unavailable after 300s of retries — giving up");
             }
         }
     }
@@ -277,6 +321,21 @@ pub(crate) fn close_requested(app: &mut App, id: window::Id) -> Task<Message> {
 /// the same position fetch its closeEvent performs.
 pub(crate) fn tray_quit(app: &mut App) -> Task<Message> {
     begin_close(app, PendingClose::Quit)
+}
+
+/// Tray-menu Hide: route through the same pending-close position
+/// fetch as a window close (hide intent), so the geometry saved is
+/// the position at hide time — Python's closeEvent fires on hide
+/// paths too, but a pure tray hide would otherwise strand the last
+/// position. Without a window there is nothing to hide or measure.
+pub(crate) fn tray_hide(app: &mut App) -> Task<Message> {
+    match app.window_id {
+        Some(id) => begin_close(app, PendingClose::Hide(id)),
+        None => {
+            tracing::debug!("tray Hide ignored: no window yet");
+            Task::none()
+        }
+    }
 }
 
 /// The position fetch landed: save geometry, then run the pending
@@ -378,24 +437,34 @@ pub(crate) fn steam_ready_jobs(app: &mut App) -> Task<Message> {
     };
     app.steam_startup_done = true;
     tracing::debug!(
-        "startup: running Steam-dependent jobs (migrate, preserver, lc check, prewarm)"
+        "startup: running Steam-dependent jobs (migrate, ensure dirs/helper, preserver, lc check, prewarm)"
     );
 
-    // Main_gui.py migrates unconditionally pre-window; the bridge's
-    // startup ensure honours `let_update_helper_disabled` ("do not
-    // re-add at startup"). The gate follows the bridge: a deliberate
-    // helper removal must not be rewritten back at boot.
-    if !app
+    // Main_gui.py:417-421 migrates unconditionally with failures
+    // swallowed (try/except pass) — no opt-out gate on migration.
+    if migrate_override_format(&root) {
+        tracing::info!("migrated old-format LetUpdate override at startup");
+    } else {
+        tracing::debug!("startup: LetUpdate override migration ran, nothing to migrate");
+    }
+
+    // Bridge `_ensure_steam_dirs_and_update_lock`: create the Steam
+    // dirs, then install the LetUpdate helper when missing — unless
+    // the user removed it on purpose (`let_update_helper_disabled`,
+    // "do not re-add at startup"). The gate applies to the install
+    // only, never to the migration above.
+    ensure_steam_dirs(&root);
+    if app
         .settings
         .get_bool(keys::LET_UPDATE_HELPER_DISABLED, false)
     {
-        if migrate_override_format(&root) {
-            tracing::info!("migrated old-format LetUpdate override at startup");
-        } else {
-            tracing::debug!("startup: LetUpdate override migration ran, nothing to migrate");
-        }
+        tracing::debug!("startup: LetUpdate helper ensure skipped (disabled by user)");
+    } else if ensure_helper_installed(&root) {
+        tracing::debug!(
+            "startup: LetUpdate helper installed at startup (auto-update locked by default)"
+        );
     } else {
-        tracing::debug!("startup: LetUpdate override migration skipped (helper disabled by user)");
+        tracing::debug!("startup: LetUpdate helper already present, ensure is a no-op");
     }
 
     let enabled = app.settings.get_bool(keys::MANIFEST_PRESERVE, true);
@@ -427,6 +496,29 @@ pub(crate) fn steam_ready_jobs(app: &mut App) -> Task<Message> {
         |()| Message::BackgroundTaskDone,
     );
     Task::batch([lc_check_task(app, false), prewarm])
+}
+
+/// Create `<steam>/config/stplug-in` and `<steam>/depotcache`
+/// (the bridge ensure's first half). Each creation failure is
+/// debug-logged and boot continues, like Python's debug-swallowed
+/// OSError — attempted independently here, where Python's single
+/// try block would skip the second mkdir after a first failure.
+fn ensure_steam_dirs(root: &std::path::Path) {
+    tracing::debug!("startup: ensuring Steam dirs under {}", root.display());
+    for dir in [
+        root.join("config").join("stplug-in"),
+        root.join("depotcache"),
+    ] {
+        match std::fs::create_dir_all(&dir) {
+            Ok(()) => {}
+            Err(err) => {
+                tracing::debug!(
+                    "startup: could not create Steam dir {}: {err}",
+                    dir.display()
+                );
+            }
+        }
+    }
 }
 
 /// A fresh-settings LumaCore check. The resolved Steam path is
@@ -501,11 +593,25 @@ pub(crate) fn datasets_tick(_app: &mut App) -> Task<Message> {
     datasets_task()
 }
 
+/// Whether the self-update check applies to this build version.
+/// Dev builds carry the placeholder version `0.0.0` (unstamped
+/// `cargo` workspace version): every real release tag is "newer",
+/// so the check would false-alarm on every dev launch — skip it.
+fn self_update_applies(version: &str) -> bool {
+    version != "0.0.0"
+}
+
 /// Fetch the latest Rust-port release and, when its tag is newer,
 /// hand back the notice payload. Every failure is a logged `None`
 /// (Python's `_self_update_check_thread` logs and returns): network
 /// and payload problems are internal fallbacks (debug), never fatal.
+/// Dev builds (see [`self_update_applies`]) skip before any network.
 async fn fetch_update_notice() -> Option<UpdateNotice> {
+    let version = env!("CARGO_PKG_VERSION");
+    if !self_update_applies(version) {
+        tracing::debug!("startup: self-update check skipped (dev build version {version})");
+        return None;
+    }
     tracing::debug!("startup: self-update check starting ({SELF_UPDATE_URL})");
     let http = cover::shared_client();
     let response = match http
@@ -539,10 +645,9 @@ async fn fetch_update_notice() -> Option<UpdateNotice> {
         tracing::debug!("startup: self-update payload has no tag_name");
         return None;
     };
-    if tag.is_empty() || !is_newer_tag(tag, env!("CARGO_PKG_VERSION")) {
+    if tag.is_empty() || !is_newer_tag(tag, version) {
         tracing::debug!(
-            "startup: self-update check done, no newer release (tag={tag:?}, ours={})",
-            env!("CARGO_PKG_VERSION")
+            "startup: self-update check done, no newer release (tag={tag:?}, ours={version})"
         );
         return None;
     }
@@ -564,6 +669,40 @@ async fn fetch_update_notice() -> Option<UpdateNotice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neomidra_core::settings::Settings;
+    use std::path::{Path, PathBuf};
+    use std::sync::Once;
+
+    static MOCK_KEYRING: Once = Once::new();
+
+    fn force_mock_keyring() {
+        MOCK_KEYRING.call_once(|| {
+            keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+        });
+    }
+
+    fn test_settings(dir: &Path) -> Settings {
+        force_mock_keyring();
+        Settings::load(dir)
+    }
+
+    fn steam_app(steam_root: PathBuf, helper_disabled: bool) -> App {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut settings = test_settings(data_dir.path());
+        if helper_disabled {
+            settings.set_bool(keys::LET_UPDATE_HELPER_DISABLED, true);
+        }
+        // As in the home tests: leak the settings tempdir (Settings
+        // holds only its path; each test dir is unique).
+        std::mem::forget(data_dir);
+        App::with_settings_for_test(settings, Some(steam_root))
+    }
+
+    fn override_file(root: &Path) -> PathBuf {
+        root.join("config")
+            .join("stplug-in")
+            .join("00_LetUpdate_override.lua")
+    }
 
     #[test]
     fn geometry_round_trip_and_foreign_values() {
@@ -588,5 +727,76 @@ mod tests {
         assert!(parse_geometry("1,2,800").is_none());
         assert!(parse_geometry("1,2,800,600,9").is_none());
         assert!(parse_geometry("x,2,800,600").is_none());
+    }
+
+    #[test]
+    fn dev_build_version_skips_self_update() {
+        // The guard `fetch_update_notice` applies before any network:
+        // the unstamped dev-build placeholder never checks.
+        assert!(!self_update_applies("0.0.0"));
+        assert!(self_update_applies("0.1.0"));
+        assert!(self_update_applies("1.2.3"));
+    }
+
+    #[test]
+    fn parse_version_saturates_huge_components() {
+        let huge = "99999999999999999999999999999";
+        // Saturates instead of truncating the version at the huge part.
+        assert!(is_newer_tag(&format!("{huge}.1"), "0.1.0"));
+        // Parsing continues after a saturated part (Python big-int
+        // semantics): the second component still decides.
+        assert!(is_newer_tag(&format!("{huge}.5"), &format!("{huge}.4")));
+        assert!(!is_newer_tag(&format!("{huge}.4"), &format!("{huge}.5")));
+        // A genuinely non-numeric part still ends the version.
+        assert!(!is_newer_tag("999999999999999999999beta", "0.1.0"));
+    }
+
+    #[test]
+    fn steam_startup_creates_dirs_and_installs_missing_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("steam");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = steam_app(root.clone(), false);
+
+        let _task = steam_ready_jobs(&mut app);
+
+        assert!(root.join("config/stplug-in").is_dir());
+        assert!(root.join("depotcache").is_dir());
+        let body = std::fs::read_to_string(override_file(&root)).unwrap();
+        assert!(body.contains("STEAMIDRA_EXCLUDED_DEPOTS: []"), "{body}");
+        assert!(body.contains("skipmanifestpin"));
+        assert!(body.contains("local auto_update_depots = {"));
+    }
+
+    #[test]
+    fn steam_startup_helper_disabled_never_reinstalls() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("steam");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = steam_app(root.clone(), true);
+
+        let _task = steam_ready_jobs(&mut app);
+
+        // Dirs are still created; the helper install is opted out.
+        assert!(root.join("config/stplug-in").is_dir());
+        assert!(root.join("depotcache").is_dir());
+        assert!(!override_file(&root).exists());
+    }
+
+    #[test]
+    fn steam_startup_leaves_existing_helper_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("steam");
+        let target = override_file(&root);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "-- sentinel helper\n").unwrap();
+        let mut app = steam_app(root.clone(), false);
+
+        let _task = steam_ready_jobs(&mut app);
+
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "-- sentinel helper\n"
+        );
     }
 }

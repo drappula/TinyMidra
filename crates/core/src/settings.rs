@@ -163,6 +163,14 @@ impl Settings {
         settings
     }
 
+    /// The directory holding `settings.bin` (the `load` argument), so
+    /// callers can reload a fresh instance from the same file — e.g.
+    /// the app's close-time geometry save merges onto the on-disk map
+    /// instead of clobbering stamps other tasks persisted meanwhile.
+    pub fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or_else(|| Path::new(""))
+    }
+
     /// Atomically write the map to `settings.bin` (temp file in the same
     /// directory, then rename over the destination), like Python's
     /// `_atomic_write_settings`.

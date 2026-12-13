@@ -24,9 +24,10 @@
 //! * `migrate_old_format` in `sff/game/update_prompt_override.py` —
 //!   rewrites an old-format `00_LetUpdate_override.lua` (inverted
 //!   `should_keep_pin` logic / `pinned_depots` name) to the new
-//!   `skipmanifestpin` template with an empty depot list. The caller
-//!   (app startup) checks the `let_update_helper_disabled` setting;
-//!   [`migrate_override_format`] itself migrates unconditionally.
+//!   `skipmanifestpin` template with an empty depot list. App startup
+//!   runs it unconditionally (`Main_gui.py`); the
+//!   `let_update_helper_disabled` opt-out gates only the missing-helper
+//!   install in [`ensure_helper_installed`].
 //! * `install_with_exclusions` / `_render_override_body` from the same
 //!   module — the rendered override body is byte-identical to
 //!   Python's.
@@ -173,6 +174,26 @@ function setmanifestid(depot_id, manifest_id, size)
 end
 "#
     )
+}
+
+/// Install the global LetUpdate helper at startup when it is
+/// missing, mirroring the bridge's `_ensure_steam_dirs_and_update_lock`
+/// tail: Python checks `_override_path(steam_path).exists()` and only
+/// then calls `install(steam_path)` (empty exclusion list). Returns
+/// `true` when a helper was installed, `false` when one already
+/// exists or the write failed (the failure is error-logged here, as
+/// Python's `install` logs it).
+pub fn ensure_helper_installed(steam_path: &Path) -> bool {
+    if override_path(steam_path).exists() {
+        return false;
+    }
+    match install_with_exclusions(steam_path, &HashSet::new()) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::error!("update_prompt_override.ensure failed: {err}");
+            false
+        }
+    }
 }
 
 /// Install the global override with `excluded` as its auto-update
@@ -914,6 +935,24 @@ end
         .unwrap();
         assert!(migrate_override_format(&root));
         assert_eq!(read(&override_path), empty_body);
+    }
+
+    #[test]
+    fn ensure_helper_installed_only_when_missing() {
+        let (_dir, root) = make_tree();
+        let override_path = stplugin(&root).join("00_LetUpdate_override.lua");
+        let empty_body = expected_override_body("[]", "    -- No depots selected for auto-update.");
+
+        // Missing helper -> installed with the empty-exclusion body
+        // (Python `install(steam_path)`), returns true.
+        assert!(ensure_helper_installed(&root));
+        assert_eq!(read(&override_path), empty_body);
+
+        // Already present -> untouched, returns false (even a
+        // hand-written body the startup ensure must not fight).
+        fs::write(&override_path, "-- user edit\n").unwrap();
+        assert!(!ensure_helper_installed(&root));
+        assert_eq!(read(&override_path), "-- user edit\n");
     }
 
     #[test]

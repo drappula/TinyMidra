@@ -126,6 +126,7 @@ pub(crate) fn status_checked(app: &mut App, status: LcStatus) -> Task<Message> {
 /// from the simple UI, like the JS click handler.
 pub(crate) fn install_clicked(app: &mut App) -> Task<Message> {
     if app.lumacore.installing {
+        tracing::debug!("lumacore install requested while one is already running; ignoring");
         return Task::none();
     }
     let Some(steam_root) = app.steam_path.clone() else {
@@ -142,7 +143,12 @@ pub(crate) fn install_clicked(app: &mut App) -> Task<Message> {
 
     use iced::futures::StreamExt as _;
     use iced::futures::channel::mpsc;
-    let (sender, receiver) = mpsc::channel::<Message>(32);
+    // Unbounded on purpose: the finish message must never drop
+    // behind a burst of progress lines (a lost finish wedges
+    // `installing=true` forever). Progress volume is one line per
+    // install phase, so unbounded buffering while the UI drains is
+    // not a memory concern.
+    let (sender, receiver) = mpsc::unbounded::<Message>();
     let mut receiver = Some(receiver);
     let stream =
         iced::futures::stream::once(iced::futures::future::ready(())).flat_map(move |()| {
@@ -154,7 +160,7 @@ pub(crate) fn install_clicked(app: &mut App) -> Task<Message> {
 }
 
 fn spawn_install_thread(
-    sender: iced::futures::channel::mpsc::Sender<Message>,
+    sender: iced::futures::channel::mpsc::UnboundedSender<Message>,
     steam_root: std::path::PathBuf,
 ) {
     std::thread::spawn(move || {
@@ -165,14 +171,11 @@ fn spawn_install_thread(
             Ok(runtime) => runtime,
             Err(err) => {
                 tracing::warn!("lumacore install worker runtime failed to build: {err}");
-                let mut tx = sender;
-                match tx.try_send(Message::LcInstallFinished(Err(format!(
-                    "task runtime: {err}"
-                )))) {
-                    Ok(()) => {}
-                    Err(send_err) => {
-                        tracing::debug!("lumacore install failure notice dropped: {send_err}");
-                    }
+                if let Err(send_err) = sender.unbounded_send(Message::LcInstallFinished(Err(
+                    format!("task runtime: {err}"),
+                ))) {
+                    // Disconnected: the UI is gone (app closing).
+                    tracing::debug!("lumacore install failure notice dropped: {send_err}");
                 }
                 return;
             }
@@ -180,32 +183,28 @@ fn spawn_install_thread(
         runtime.block_on(async move {
             let mut settings = Settings::load(&data_dir());
             settings.set_string(keys::STEAM_PATH, &steam_root.to_string_lossy());
-            // The progress callback is sync `Fn`; the futures sender
-            // is single-consumer mutable, so it rides behind a mutex
-            // and each report clones its way in with try_send.
+            // The progress callback is sync `Fn` called from many
+            // install phases; the sender rides behind a mutex so the
+            // closure (Fn + Sync) can report from anywhere. Sends
+            // are unbounded: failure means disconnected (UI gone).
             let progress_sender = Arc::new(Mutex::new(sender));
             let progress = {
                 let progress_sender = progress_sender.clone();
-                move |msg: String| {
-                    match progress_sender.lock() {
-                        Ok(mut tx) => {
-                            if let Err(send_err) = tx.try_send(Message::LcProgress(msg)) {
-                                // Receiver gone (app closing) or full:
-                                // the finish message below still lands
-                                // the outcome whenever the UI is alive.
-                                tracing::debug!("lumacore install progress dropped: {send_err}");
-                            }
+                move |msg: String| match progress_sender.lock() {
+                    Ok(tx) => {
+                        if let Err(send_err) = tx.unbounded_send(Message::LcProgress(msg)) {
+                            tracing::debug!("lumacore install progress dropped: {send_err}");
                         }
-                        Err(poisoned) => {
-                            tracing::debug!("lumacore install progress lock poisoned: {poisoned}");
-                        }
+                    }
+                    Err(poisoned) => {
+                        tracing::debug!("lumacore install progress lock poisoned: {poisoned}");
                     }
                 }
             };
             let result = install(&steam_root, &mut settings, LcVariant::Release, &progress).await;
             match progress_sender.lock() {
-                Ok(mut tx) => {
-                    if let Err(send_err) = tx.try_send(Message::LcInstallFinished(
+                Ok(tx) => {
+                    if let Err(send_err) = tx.unbounded_send(Message::LcInstallFinished(
                         result.map_err(|e| e.to_string()),
                     )) {
                         tracing::debug!("lumacore install finish notice dropped: {send_err}");
@@ -224,6 +223,8 @@ fn spawn_install_thread(
 pub(crate) fn progress(app: &mut App, msg: String) -> Task<Message> {
     if app.panel == Panel::Lumacore {
         app.lumacore.status_text = msg;
+    } else {
+        tracing::debug!("lumacore install progress dropped (panel hidden): {msg}");
     }
     Task::none()
 }
@@ -759,6 +760,27 @@ mod tests {
         assert!(!app.lumacore.installing);
         assert_eq!(app.panel, Panel::None);
         assert_eq!(app.lumacore.status_text, "LumaCore installed.");
+    }
+
+    #[test]
+    fn install_guards_and_hidden_panel_progress() {
+        let (_steam_dir, valid_path) = valid_steam_root();
+        let mut app = home_app(valid_path);
+        app.panel = Panel::Lumacore;
+        app.lumacore.installing = true;
+        app.lumacore.status_text = "Installing LumaCore…".to_string();
+
+        // A second Install click while one runs is a no-op (and
+        // debug-logged per the fix-round logging ruling).
+        let _task = app.update(Message::LcInstallClicked);
+        assert!(app.lumacore.installing);
+        assert_eq!(app.lumacore.status_text, "Installing LumaCore…");
+
+        // Progress while the panel is hidden drops (Python parity):
+        // the status line is untouched.
+        app.panel = Panel::None;
+        let _task = app.update(Message::LcProgress("Extracting DLLs...".to_string()));
+        assert_eq!(app.lumacore.status_text, "Installing LumaCore…");
     }
 
     #[test]
