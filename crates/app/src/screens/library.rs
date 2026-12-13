@@ -232,23 +232,42 @@ pub(crate) fn opened(app: &mut App) -> Task<Message> {
     load_task(app)
 }
 
-/// Spawn the `list_games` scan (the bridge's `library_list_games`).
+/// Spawn the `list_games` scan (the bridge's `library_list_games`),
+/// tagged with the current library generation so a scan landing
+/// after the panel closed/reopened is dropped as stale (the search
+/// generation pattern).
 fn load_task(app: &App) -> Task<Message> {
     let Some(root) = app.steam_path.clone() else {
         return Task::none();
     };
+    let generation = app.library_generation.load(Ordering::SeqCst);
     Task::perform(
         async move {
             let paths = steam_path::libraries(&root);
             list_games(&paths)
         },
-        Message::LibraryLoaded,
+        move |games| Message::LibraryLoaded(generation, games),
     )
 }
 
 /// The scan landed: store the rows and kick off their covers (the JS
-/// `bindRows` `setCover` walk), deduped against the cache.
-pub(crate) fn loaded(app: &mut App, games: Vec<LibraryGame>) -> Task<Message> {
+/// `bindRows` `setCover` walk), deduped against the cache. A stale
+/// generation (panel closed/reopened since the scan spawned) drops
+/// the rows instead of landing on a freshly opened panel whose own
+/// reload is already in flight.
+pub(crate) fn loaded(
+    app: &mut App,
+    generation: u64,
+    games: Vec<LibraryGame>,
+) -> Task<Message> {
+    let current = app.library_generation.load(Ordering::SeqCst);
+    if generation != current {
+        tracing::debug!(
+            "library: dropping stale scan (generation {generation} != current {current}, {} row(s) discarded)",
+            games.len()
+        );
+        return Task::none();
+    }
     let ids: Vec<String> = games.iter().map(|game| game.app_id.clone()).collect();
     app.library.games = Some(games);
     let mut tasks = Vec::new();
@@ -1509,8 +1528,44 @@ mod tests {
     fn loaded_app(games: Vec<LibraryGame>) -> App {
         let mut app = make_app();
         let _task = app.update(Message::LibraryOpened);
-        let _task = app.update(Message::LibraryLoaded(games));
+        let generation = app.library_generation.load(Ordering::SeqCst);
+        let _task = app.update(Message::LibraryLoaded(generation, games));
         app
+    }
+
+    fn current_library_generation(app: &App) -> u64 {
+        app.library_generation.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn stale_library_load_is_dropped() {
+        // A scan landing after the panel reopened (generation bumped)
+        // must not overwrite the fresh panel's loading state; the
+        // fresh scan's rows land normally.
+        let mut app = make_app();
+        let _task = app.update(Message::LibraryOpened);
+        let stale_generation = current_library_generation(&app);
+
+        let _task = app.update(Message::LibraryOpened);
+        let _task = app.update(Message::LibraryLoaded(
+            stale_generation,
+            vec![game("400", "Portal", true, true, Reason::Ready, false)],
+        ));
+        assert!(
+            app.library.games.is_none(),
+            "stale scan must be dropped, leaving the fresh loading state"
+        );
+
+        let fresh_generation = current_library_generation(&app);
+        let _task = app.update(Message::LibraryLoaded(
+            fresh_generation,
+            vec![game("400", "Portal", true, true, Reason::Ready, false)],
+        ));
+        assert_eq!(
+            app.library.games.as_ref().map(Vec::len),
+            Some(1),
+            "current-generation scan lands"
+        );
     }
 
     #[test]
@@ -1830,7 +1885,8 @@ mod tests {
         assert!(!app.library.deleting);
         assert!(app.library.games.is_none(), "reloading after removal");
 
-        let _task = app.update(Message::LibraryLoaded(Vec::new()));
+        let generation = current_library_generation(&app);
+        let _task = app.update(Message::LibraryLoaded(generation, Vec::new()));
         assert_eq!(app.library.games, Some(Vec::new()));
         drop(app.view());
 
@@ -1850,7 +1906,8 @@ mod tests {
             app.library.screen,
             LibraryScreen::RemoveConfirm(RemoveMode::Full)
         );
-        let _task = app.update(Message::LibraryLoaded(Vec::new()));
+        let generation = current_library_generation(&app);
+        let _task = app.update(Message::LibraryLoaded(generation, Vec::new()));
         let _task = app.update(Message::RemoveFromLibraryConfirmed);
         assert_eq!(app.library.screen, LibraryScreen::List);
         assert!(app.library.pending.is_none());

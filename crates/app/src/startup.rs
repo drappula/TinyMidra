@@ -43,7 +43,7 @@
 //! because `lumacore::check_update_forced` reads it from settings.
 
 use crate::cover;
-use crate::state::{App, Message};
+use crate::state::{App, Message, MetadataSwap};
 use crate::tray::Tray;
 use iced::{Point, Size, Task, window};
 use neomidra_core::lumacore::{check_update_forced, prewarm_pattern_cache};
@@ -577,7 +577,12 @@ async fn probe_keys_once() -> Vec<neomidra_providers::probe::ProbeOutcome> {
 }
 
 /// One dataset refresh pass on a fresh settings instance (the
-/// attempt stamps are saved by `maybe_refresh` itself).
+/// attempt stamps are saved by `maybe_refresh` itself), followed by
+/// a metadata reload so refreshed datasets reach the running app:
+/// the freshly loaded [`datasets::Metadata`] (parsed on a blocking
+/// thread — the embedded seeds take seconds) is handed back for
+/// `App::metadata` to swap. A reload failure yields `None` and the
+/// current metadata stands.
 fn datasets_task() -> Task<Message> {
     Task::perform(
         async move {
@@ -586,9 +591,20 @@ fn datasets_task() -> Task<Message> {
             let dir = data_dir();
             let http = cover::shared_client();
             datasets::maybe_refresh(&http, &dir, &mut settings).await;
-            tracing::debug!("startup: dataset refresh pass done");
+            tracing::debug!("startup: dataset refresh pass done; reloading metadata");
+            let dir = data_dir();
+            match tokio::task::spawn_blocking(move || datasets::Metadata::load(&dir)).await {
+                Ok(metadata) => Some(MetadataSwap(std::sync::Arc::new(metadata))),
+                Err(err) => {
+                    tracing::warn!(
+                        "startup: metadata reload after dataset refresh failed ({err}); \
+                         keeping the metadata loaded at boot"
+                    );
+                    None
+                }
+            }
         },
-        |()| Message::BackgroundTaskDone,
+        Message::DatasetsRefreshed,
     )
 }
 
@@ -599,11 +615,15 @@ pub(crate) fn datasets_tick(_app: &mut App) -> Task<Message> {
 }
 
 /// Whether the self-update check applies to this build version.
-/// Dev builds carry the placeholder version `0.0.0` (unstamped
-/// `cargo` workspace version): every real release tag is "newer",
-/// so the check would false-alarm on every dev launch — skip it.
-fn self_update_applies(version: &str) -> bool {
-    version != "0.0.0"
+/// Debug builds skip unconditionally (a dev launch must never
+/// false-alarm about a "newer" release), and release builds carry
+/// the placeholder version `0.0.0` (unstamped `cargo` workspace
+/// version) skip too: every real release tag is "newer" than that,
+/// so the check would false-alarm on every unstamped launch.
+/// `debug_build` is a parameter (the call site passes
+/// `cfg!(debug_assertions)`) so the pure helper stays testable.
+fn self_update_applies(version: &str, debug_build: bool) -> bool {
+    !debug_build && version != "0.0.0"
 }
 
 /// Fetch the latest Rust-port release and, when its tag is newer,
@@ -613,7 +633,7 @@ fn self_update_applies(version: &str) -> bool {
 /// Dev builds (see [`self_update_applies`]) skip before any network.
 async fn fetch_update_notice() -> Option<UpdateNotice> {
     let version = env!("CARGO_PKG_VERSION");
-    if !self_update_applies(version) {
+    if !self_update_applies(version, cfg!(debug_assertions)) {
         tracing::debug!("startup: self-update check skipped (dev build version {version})");
         return None;
     }
@@ -737,10 +757,14 @@ mod tests {
     #[test]
     fn dev_build_version_skips_self_update() {
         // The guard `fetch_update_notice` applies before any network:
-        // the unstamped dev-build placeholder never checks.
-        assert!(!self_update_applies("0.0.0"));
-        assert!(self_update_applies("0.1.0"));
-        assert!(self_update_applies("1.2.3"));
+        // debug builds never check, and the unstamped dev-build
+        // placeholder `0.0.0` never checks in release either.
+        assert!(!self_update_applies("0.0.0", false));
+        assert!(!self_update_applies("0.0.0", true));
+        assert!(!self_update_applies("0.1.0", true));
+        assert!(!self_update_applies("1.2.3", true));
+        assert!(self_update_applies("0.1.0", false));
+        assert!(self_update_applies("1.2.3", false));
     }
 
     #[test]
@@ -802,6 +826,25 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             "-- sentinel helper\n"
+        );
+    }
+
+    #[test]
+    fn datasets_refreshed_swaps_metadata_and_none_keeps_it() {
+        let mut app = steam_app(PathBuf::from("C:\\steam"), false);
+        let fresh = std::sync::Arc::new(datasets::Metadata::default());
+        let fresh_clone = fresh.clone();
+
+        let _task = app.update(Message::DatasetsRefreshed(Some(MetadataSwap(fresh))));
+        assert!(
+            std::sync::Arc::ptr_eq(&app.metadata, &fresh_clone),
+            "refreshed metadata replaces the booted Arc"
+        );
+
+        let _task = app.update(Message::DatasetsRefreshed(None));
+        assert!(
+            std::sync::Arc::ptr_eq(&app.metadata, &fresh_clone),
+            "a failed reload (None) keeps the current metadata"
         );
     }
 }

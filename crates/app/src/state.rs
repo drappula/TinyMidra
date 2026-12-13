@@ -42,6 +42,7 @@ use neomidra_providers::probe::ProbeOutcome;
 use neomidra_providers::steam_search::SearchResult;
 use neomidra_providers::{Availability, KeyVerdict, ProviderError, ProviderKind};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -87,6 +88,18 @@ pub enum Screen {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Toast {
     pub text: String,
+}
+
+/// Payload wrapper for [`Message::DatasetsRefreshed`]: `Metadata`
+/// has no `Debug` (and dumping its maps would be useless noise), so
+/// the wrapper's manual `Debug` prints a placeholder.
+#[derive(Clone)]
+pub(crate) struct MetadataSwap(pub Arc<Metadata>);
+
+impl fmt::Debug for MetadataSwap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MetadataSwap(..)")
+    }
 }
 
 /// Application messages. Later tasks append variants only — no renames,
@@ -251,8 +264,11 @@ pub enum Message {
     /// The Library corner button: open the panel and (re)load the list
     /// (`LibraryUI.open` in `library_simple.js`).
     LibraryOpened,
-    /// A `list_games` scan finished; replaces the loading rows.
-    LibraryLoaded(Vec<neomidra_core::library::LibraryGame>),
+    /// A `list_games` scan finished, tagged with the library
+    /// generation captured when the scan was spawned; stale landings
+    /// (panel closed/reopened meanwhile) are dropped, mirroring the
+    /// search generation pattern. Replaces the loading rows.
+    LibraryLoaded(u64, Vec<neomidra_core::library::LibraryGame>),
     /// A row's Play button (`steam://rungameid/{id}`).
     PlayGame(String),
     /// A row's Install button (`steam://install/{id}`).
@@ -342,9 +358,14 @@ pub enum Message {
     NoticeDismissed,
     /// The 10 min subscription tick: one dataset refresh pass.
     DatasetsTick,
-    /// Sink for fire-and-forget startup jobs (warmup, prewarm,
-    /// dataset refreshes) whose completion changes nothing.
+    /// Sink for fire-and-forget startup jobs (warmup, prewarm)
+    /// whose completion changes nothing.
     BackgroundTaskDone,
+    /// A dataset refresh pass finished and reloaded the provider
+    /// metadata; `Some` swaps `App::metadata` so refreshed datasets
+    /// reach the running app, `None` (reload failed) keeps the
+    /// booted metadata.
+    DatasetsRefreshed(Option<MetadataSwap>),
     /// The close-time `window::position` fetch landed; the geometry
     /// save and the pending hide/quit run from here.
     WindowPositionFetched(Option<iced::Point>),
@@ -871,7 +892,9 @@ impl App {
             // Task 25 additions: library handling lives in
             // `screens::library`; these arms only route.
             Message::LibraryOpened => library_screen::opened(self),
-            Message::LibraryLoaded(games) => library_screen::loaded(self, games),
+            Message::LibraryLoaded(generation, games) => {
+                library_screen::loaded(self, generation, games)
+            }
             Message::PlayGame(app_id) => library_screen::play_game(self, &app_id),
             Message::InstallInSteam(app_id) => library_screen::install_in_steam(self, &app_id),
             Message::OnlineFixClicked(app_id) => library_screen::online_fix_clicked(self, app_id),
@@ -925,6 +948,13 @@ impl App {
             Message::NoticeDismissed => lumacore_gate_screen::notice_dismissed(self),
             Message::DatasetsTick => startup::datasets_tick(self),
             Message::BackgroundTaskDone => Task::none(),
+            Message::DatasetsRefreshed(metadata) => {
+                if let Some(metadata) = metadata {
+                    tracing::debug!("datasets: refreshed metadata swapped into app state");
+                    self.metadata = metadata.0;
+                }
+                Task::none()
+            }
             Message::WindowPositionFetched(position) => startup::position_fetched(self, position),
         }
     }
