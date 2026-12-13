@@ -366,6 +366,11 @@ pub enum Message {
     /// reach the running app, `None` (reload failed) keeps the
     /// booted metadata.
     DatasetsRefreshed(Option<MetadataSwap>),
+    /// The single-instance activation poll (200 ms tick): drains the
+    /// named-pipe channel a second launch wrote to, and shows/
+    /// focuses the window when signaled — the same tasks as the
+    /// tray Show command, so activation works while tray-hidden.
+    ActivationPoll,
     /// The close-time `window::position` fetch landed; the geometry
     /// save and the pending hide/quit run from here.
     WindowPositionFetched(Option<iced::Point>),
@@ -955,6 +960,16 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ActivationPoll => {
+                if crate::single_instance::poll_activation() {
+                    tracing::debug!(
+                        "single-instance: second-launch activation received via pipe; showing window"
+                    );
+                    self.show_window()
+                } else {
+                    Task::none()
+                }
+            }
             Message::WindowPositionFetched(position) => startup::position_fetched(self, position),
         }
     }
@@ -1006,6 +1021,13 @@ impl App {
         if self.tray.is_some() || self.tray_retry_attempts < startup::TRAY_RETRY_MAX_ATTEMPTS {
             subscriptions.push(iced::time::every(TRAY_POLL_INTERVAL).map(|_| Message::TrayPoll));
         }
+        // Second-launch activation: the pipe server thread forwards
+        // into a channel this tick drains (always subscribed — a
+        // tray-hidden primary must still wake; the drain is a no-op
+        // when nothing signaled).
+        subscriptions.push(
+            iced::time::every(TRAY_POLL_INTERVAL).map(|_| Message::ActivationPoll),
+        );
         // Provider dataset refresh tick (10 min; due-checked inside
         // `maybe_refresh`, like the bridge's cache timer).
         subscriptions.push(
