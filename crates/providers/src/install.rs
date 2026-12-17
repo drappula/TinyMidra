@@ -37,9 +37,9 @@
 //!   `{depot}_{gid}.manifest` identity name in the caller's staging
 //!   dir (`<data_dir>/manifests`, the preserver's canonical store),
 //!   mirroring the fixes publish path — without this the preserver
-//!   watcher has nothing to restore add-game manifests from. The
-//!   staging write is best-effort (warn-logged, install continues),
-//!   like the preserver's own failure handling.
+//!   watcher has nothing to restore add-game manifests from. A staging
+//!   failure fails the install instead of claiming success while
+//!   preservation is unavailable.
 //! - Validation before any write: a non-digit `app_id`, a manifest
 //!   name that is not a plain file name, and manifest bytes
 //!   failing `has_manifest_magic` all abort the install before
@@ -206,10 +206,14 @@ pub fn install_lua_to_steam(
 
     // Lua → config/stplug-in/{app_id}.lua (Python
     // `install_lua_to_steam`; `copy2` overwrites like `fs::write`).
+    // Sanitize conflicting shared-depot pins against existing stplug-in
+    // Luas so an uninstalled app cannot override an installed game.
     let stplugin_dir = steam_path.join("config").join("stplug-in");
     fs::create_dir_all(&stplugin_dir).map_err(|e| io_error(&stplugin_dir, e))?;
     let lua_dest = stplugin_dir.join(format!("{app_id}.lua"));
-    fs::write(&lua_dest, bundle.lua.as_bytes()).map_err(|e| io_error(&lua_dest, e))?;
+    let lua_text =
+        neomidra_core::update_pins::sanitize_shared_depot_pins(steam_path, app_id, &bundle.lua);
+    fs::write(&lua_dest, lua_text.as_bytes()).map_err(|e| io_error(&lua_dest, e))?;
     tracing::info!("installed LUA to Steam config: {}", lua_dest.display());
     progress(InstallStep::Lua);
 
@@ -221,28 +225,18 @@ pub fn install_lua_to_steam(
         let config_depotcache = steam_path.join("config").join("depotcache");
         fs::create_dir_all(&depotcache).map_err(|e| io_error(&depotcache, e))?;
         fs::create_dir_all(&config_depotcache).map_err(|e| io_error(&config_depotcache, e))?;
-        if let Err(err) = fs::create_dir_all(staging_dir) {
-            tracing::warn!(
-                "install: could not create staging dir {}: {err}",
-                staging_dir.display()
-            );
-        }
+        fs::create_dir_all(staging_dir).map_err(|e| io_error(staging_dir, e))?;
         for manifest in &bundle.manifests {
             let dest = depotcache.join(&manifest.name);
             fs::write(&dest, &manifest.bytes).map_err(|e| io_error(&dest, e))?;
             let mirror = config_depotcache.join(&manifest.name);
             fs::write(&mirror, &manifest.bytes).map_err(|e| io_error(&mirror, e))?;
-            // Stage the preserver's canonical copy under the
-            // canonical identity name (best-effort, like the
-            // preserver's own failure handling: a failed stage
-            // must not fail an otherwise complete install).
+            // Stage the preserver's canonical copy under the canonical
+            // identity name. Failing here must not be reported as a
+            // successful install: preservation would silently be broken.
             let staged = staging_dir.join(canonical_manifest_name(&manifest.name));
-            if let Err(err) = neomidra_core::fs_atomic::write_atomic(&staged, &manifest.bytes) {
-                tracing::warn!(
-                    "install: could not stage manifest {} for the preserver: {err}",
-                    staged.display()
-                );
-            }
+            neomidra_core::fs_atomic::write_atomic(&staged, &manifest.bytes)
+                .map_err(|e| io_error(&staged, e))?;
         }
         tracing::debug!(
             "install: wrote {} manifest(s) to depotcache + config mirror",
@@ -645,6 +639,67 @@ mod tests {
                 InstallStep::Manifests,
                 InstallStep::Registering
             ]
+        );
+    }
+
+    #[test]
+    fn install_comments_conflicting_shared_depot_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("steam");
+        fs::create_dir_all(root.join("steamapps")).unwrap();
+        fs::write(root.join("steamapps/appmanifest_271590.acf"), b"").unwrap();
+        fs::create_dir_all(root.join("config/stplug-in")).unwrap();
+        let installed = "addappid(271590)\nsetManifestid(1899671,\"1485889209049850950\")\n";
+        fs::write(root.join("config/stplug-in/271590.lua"), installed).unwrap();
+
+        let bundle = LuaBundle {
+            lua: "addappid(12210)\nsetManifestid(1899671,\"1313721849634300954\")\n".to_string(),
+            manifests: Vec::new(),
+            depot_keys: HashMap::new(),
+        };
+        let steps = Mutex::new(Vec::new());
+        let progress = progress_recorder(&steps);
+        install_lua_to_steam(
+            &root,
+            &dir.path().join("staging"),
+            "12210",
+            &bundle,
+            &progress,
+        )
+        .unwrap();
+
+        let installed_lua = fs::read_to_string(root.join("config/stplug-in/271590.lua")).unwrap();
+        assert_eq!(installed_lua, installed);
+        let installed_new_lua =
+            fs::read_to_string(root.join("config/stplug-in/12210.lua")).unwrap();
+        assert!(
+            installed_new_lua.contains("-- setManifestid(1899671,\"1313721849634300954\")"),
+            "{installed_new_lua}"
+        );
+        assert!(
+            !installed_new_lua
+                .lines()
+                .any(|line| line.trim_start().starts_with("setManifestid(1899671")),
+            "conflicting pin must be inactive: {installed_new_lua}"
+        );
+    }
+
+    #[test]
+    fn install_fails_when_staging_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("steam");
+        fs::create_dir_all(&root).unwrap();
+        let staging = dir.path().join("staging-blocker");
+        fs::write(&staging, b"not a directory").unwrap();
+
+        let bundle = bundle(valid_manifest_bytes());
+        let steps = Mutex::new(Vec::new());
+        let progress = progress_recorder(&steps);
+        let err = install_lua_to_steam(&root, &staging, "400", &bundle, &progress)
+            .expect_err("staging failure must not report a successful install");
+        assert!(
+            matches!(err, InstallError::Io { .. }),
+            "expected Io error, got {err:?}"
         );
     }
 }

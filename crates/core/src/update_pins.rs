@@ -62,9 +62,12 @@
 //! * `migrate_override_format` returns `false` for a non-UTF-8
 //!   override (Python raises `UnicodeDecodeError`, which its startup
 //!   caller catches and ignores).
+//! * Shared-depot `setManifestid` conflicts are resolved so an
+//!   uninstalled app cannot override an installed app's pin for the
+//!   same depot id; startup repairs existing conflicting files.
 //! * `steam_path` is not `~`-expanded.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Global override filename in `config/stplug-in`; the `00_` prefix
@@ -442,6 +445,277 @@ fn rewrite_pin_lines(text: &str, allow_update: bool) -> (String, usize) {
     }
     let ending = if text.ends_with('\n') { "\n" } else { "" };
     (format!("{}{ending}", out.join("\n")), changed)
+}
+
+// ── Shared-depot pin conflicts ────────────────────────────────────
+
+/// Lua `setManifestid` pins are global by depot id. Different apps
+/// sharing a depot id with different manifests conflict; keep the
+/// installed app's pin and comment conflicting pins on uninstalled
+/// apps. Returns the normalized `(depot, gid)` when `line` is an
+/// active pin.
+fn active_pin_depot_gid(line: &str) -> Option<(String, String)> {
+    let indent = active_pin_indent(line)?;
+    let mut i = indent + "setManifestid".len();
+    i = skip_ws(line, i);
+    if !line[i..].starts_with('(') {
+        return None;
+    }
+    i = skip_ws(line, i + 1);
+    let depot_start = i;
+    while line[i..].starts_with(|c: char| c.is_ascii_digit()) {
+        i += 1;
+    }
+    if i == depot_start {
+        return None;
+    }
+    let depot = line[depot_start..i].trim_start_matches('0');
+    i = skip_ws(line, i);
+    if !line[i..].starts_with(',') {
+        return None;
+    }
+    i = skip_ws(line, i + 1);
+    if line[i..].starts_with('"') || line[i..].starts_with('\'') {
+        i += 1;
+    }
+    let gid_start = i;
+    while line[i..].starts_with(|c: char| c.is_ascii_digit()) {
+        i += 1;
+    }
+    if i == gid_start {
+        return None;
+    }
+    let gid = line[gid_start..i].trim_start_matches('0');
+    Some((
+        if depot.is_empty() { "0" } else { depot }.to_string(),
+        if gid.is_empty() { "0" } else { gid }.to_string(),
+    ))
+}
+
+fn comment_lines_at(text: &str, indices: &HashSet<usize>) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    for (index, line) in lines.iter().enumerate() {
+        if indices.contains(&index)
+            && let Some(indent) = active_pin_indent(line)
+        {
+            out.push(format!("{}-- {}", &line[..indent], &line[indent..]));
+        } else {
+            out.push((*line).to_string());
+        }
+    }
+    let ending = if text.ends_with('\n') { "\n" } else { "" };
+    format!("{}{ending}", out.join("\n"))
+}
+
+fn app_is_installed(steam_path: &Path, app_id: &str) -> bool {
+    crate::steam_path::libraries(steam_path)
+        .iter()
+        .any(|library| {
+            library
+                .join("steamapps")
+                .join(format!("appmanifest_{app_id}.acf"))
+                .is_file()
+        })
+}
+
+/// One active pin discovered in a stplug-in Lua file.
+struct ActivePinRef {
+    app_id: String,
+    path: PathBuf,
+    gid: String,
+    line_idx: usize,
+}
+
+fn active_pin_refs(app_id: &str, path: &Path, text: &str) -> Vec<(String, ActivePinRef)> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(line_idx, line)| {
+            active_pin_depot_gid(line).map(|(depot, gid)| {
+                (
+                    depot,
+                    ActivePinRef {
+                        app_id: app_id.to_string(),
+                        path: path.to_path_buf(),
+                        gid,
+                        line_idx,
+                    },
+                )
+            })
+        })
+        .collect()
+}
+
+/// Sanitize a Lua text about to be installed for `app_id` against
+/// conflicting active pins in OTHER stplug-in Lua files:
+/// * if an installed app already pins the depot differently, comment
+///   this app's conflicting pin;
+/// * otherwise, if this app is installed, comment the conflicting pin
+///   in the uninstalled other app's Lua;
+/// * if neither app is installed, existing pins win and this pin is
+///   commented.
+pub fn sanitize_shared_depot_pins(steam_path: &Path, app_id: &str, lua_text: &str) -> String {
+    let Some(root) = stplugin_root(steam_path) else {
+        return lua_text.to_string();
+    };
+    if !root.is_dir() {
+        return lua_text.to_string();
+    }
+    let target_pins = active_pin_refs(app_id, Path::new(""), lua_text);
+    if target_pins.is_empty() {
+        return lua_text.to_string();
+    }
+
+    let mut other_texts: HashMap<PathBuf, String> = HashMap::new();
+    let mut other_pins: HashMap<String, Vec<ActivePinRef>> = HashMap::new();
+    for path in lua_candidates(&root) {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_digits(stem) || stem == app_id {
+            continue;
+        }
+        let text = match read_lua_text_result(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                tracing::debug!("update_pins: could not read {}: {err}", path.display());
+                continue;
+            }
+        };
+        for (depot, reference) in active_pin_refs(stem, &path, &text) {
+            other_pins.entry(depot).or_default().push(reference);
+        }
+        other_texts.insert(path, text);
+    }
+
+    let target_installed = app_is_installed(steam_path, app_id);
+    let mut target_comment: HashSet<usize> = HashSet::new();
+    let mut other_edits: HashMap<PathBuf, HashSet<usize>> = HashMap::new();
+    for (depot, pin) in target_pins {
+        let Some(others) = other_pins.get(&depot) else {
+            continue;
+        };
+        let conflicts: Vec<&ActivePinRef> = others.iter().filter(|o| o.gid != pin.gid).collect();
+        if conflicts.is_empty() {
+            continue;
+        }
+        let any_installed = conflicts
+            .iter()
+            .any(|o| app_is_installed(steam_path, &o.app_id));
+        if any_installed || !target_installed {
+            target_comment.insert(pin.line_idx);
+            tracing::warn!(
+                "update_pins: shared depot {depot} conflict for app {app_id}; keeping existing pin and commenting this app's pin"
+            );
+        } else {
+            for other in conflicts {
+                if other_edits
+                    .entry(other.path.clone())
+                    .or_default()
+                    .insert(other.line_idx)
+                {
+                    tracing::warn!(
+                        "update_pins: shared depot {depot} conflict between installed app {app_id} and uninstalled app {}; commenting the latter's pin",
+                        other.app_id
+                    );
+                }
+            }
+        }
+    }
+
+    for (path, indices) in other_edits {
+        let Some(text) = other_texts.get(&path) else {
+            continue;
+        };
+        let rewritten = comment_lines_at(text, &indices);
+        if let Err(err) = crate::fs_atomic::write_atomic(&path, rewritten.as_bytes()) {
+            tracing::warn!("update_pins: could not rewrite {}: {err}", path.display());
+        }
+    }
+    comment_lines_at(lua_text, &target_comment)
+}
+
+/// Startup repair for existing conflicting Lua pins: for each depot
+/// with multiple active gids, if exactly one gid is used by installed
+/// apps, comment conflicting pins on uninstalled apps. Returns the
+/// number of lines commented.
+pub fn resolve_shared_depot_conflicts(steam_path: &Path) -> usize {
+    let Some(root) = stplugin_root(steam_path) else {
+        return 0;
+    };
+    if !root.is_dir() {
+        return 0;
+    }
+    let mut files: HashMap<PathBuf, String> = HashMap::new();
+    let mut pins: HashMap<String, Vec<ActivePinRef>> = HashMap::new();
+    for path in lua_candidates(&root) {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_digits(stem) {
+            continue;
+        }
+        let text = match read_lua_text_result(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                tracing::debug!("update_pins: could not read {}: {err}", path.display());
+                continue;
+            }
+        };
+        for (depot, reference) in active_pin_refs(stem, &path, &text) {
+            pins.entry(depot).or_default().push(reference);
+        }
+        files.insert(path, text);
+    }
+
+    let mut edits: HashMap<PathBuf, HashSet<usize>> = HashMap::new();
+    let mut commented = 0usize;
+    for (depot, entries) in pins {
+        let gids: HashSet<&String> = entries.iter().map(|e| &e.gid).collect();
+        if gids.len() < 2 {
+            continue;
+        }
+        let installed: Vec<&ActivePinRef> = entries
+            .iter()
+            .filter(|e| app_is_installed(steam_path, &e.app_id))
+            .collect();
+        if installed.is_empty() {
+            continue;
+        }
+        let installed_gids: HashSet<&String> = installed.iter().map(|e| &e.gid).collect();
+        if installed_gids.len() != 1 {
+            tracing::warn!(
+                "update_pins: shared depot {depot} is pinned differently by multiple installed apps; leaving pins untouched"
+            );
+            continue;
+        }
+        let keep_gid = installed[0].gid.clone();
+        for entry in &entries {
+            if entry.gid == keep_gid || app_is_installed(steam_path, &entry.app_id) {
+                continue;
+            }
+            if edits
+                .entry(entry.path.clone())
+                .or_default()
+                .insert(entry.line_idx)
+            {
+                commented += 1;
+                tracing::warn!(
+                    "update_pins: commenting conflicting shared-depot {depot} pin in uninstalled app {}",
+                    entry.app_id
+                );
+            }
+        }
+    }
+    for (path, indices) in edits {
+        if let Some(text) = files.get(&path) {
+            let rewritten = comment_lines_at(text, &indices);
+            if let Err(err) = crate::fs_atomic::write_atomic(&path, rewritten.as_bytes()) {
+                tracing::warn!("update_pins: could not rewrite {}: {err}", path.display());
+            }
+        }
+    }
+    commented
 }
 
 // ── Game discovery ───────────────────────────────────────────────
@@ -1367,5 +1641,80 @@ end
             read(&lua_path),
             "addappid(700200) -- \u{fffd} \u{fffd}\n-- setManifestid(700201,\"1\")\n"
         );
+    }
+
+    fn mark_installed(root: &std::path::Path, app_id: &str) {
+        fs::create_dir_all(root.join("steamapps")).unwrap();
+        fs::write(
+            root.join("steamapps")
+                .join(format!("appmanifest_{app_id}.acf")),
+            "",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn shared_depot_conflict_preserves_installed_game_pin() {
+        let (_dir, root) = make_tree();
+        let plugin = stplugin(&root);
+        mark_installed(&root, "271590");
+        let installed = "addappid(271590)\nsetManifestid(1899671,\"1485889209049850950\")\n";
+        let installed_path = plugin.join("271590.lua");
+        fs::write(&installed_path, installed).unwrap();
+
+        let target = "addappid(12210)\nsetManifestid(1899671,\"1313721849634300954\")\n";
+        let sanitized = sanitize_shared_depot_pins(&root, "12210", target);
+        assert!(
+            sanitized.contains("-- setManifestid(1899671,\"1313721849634300954\")"),
+            "{sanitized}"
+        );
+        assert!(
+            !sanitized
+                .lines()
+                .any(|line| line.trim_start().starts_with("setManifestid(1899671")),
+            "conflicting pin must not stay active: {sanitized}"
+        );
+        assert_eq!(read(&installed_path), installed, "installed game untouched");
+    }
+
+    #[test]
+    fn shared_depot_conflict_lets_installed_target_win() {
+        let (_dir, root) = make_tree();
+        let plugin = stplugin(&root);
+        mark_installed(&root, "400");
+        let other = "addappid(500)\nsetManifestid(4001,\"999\")\n";
+        let other_path = plugin.join("500.lua");
+        fs::write(&other_path, other).unwrap();
+
+        let target = "addappid(400)\nsetManifestid(4001,\"123\")\n";
+        let sanitized = sanitize_shared_depot_pins(&root, "400", target);
+        assert_eq!(sanitized, target, "installed target keeps its pin");
+        assert!(
+            read(&other_path).contains("-- setManifestid(4001,\"999\")"),
+            "uninstalled conflicting pin comment out: {}",
+            read(&other_path)
+        );
+    }
+
+    #[test]
+    fn startup_resolver_comments_only_uninstalled_conflicts() {
+        let (_dir, root) = make_tree();
+        let plugin = stplugin(&root);
+        mark_installed(&root, "271590");
+        let installed = "addappid(271590)\nsetManifestid(1899671,\"1485889209049850950\")\n";
+        let uninstalled = "addappid(12210)\nsetManifestid(1899671,\"1313721849634300954\")\n";
+        let installed_path = plugin.join("271590.lua");
+        let uninstalled_path = plugin.join("12210.lua");
+        fs::write(&installed_path, installed).unwrap();
+        fs::write(&uninstalled_path, uninstalled).unwrap();
+
+        assert_eq!(resolve_shared_depot_conflicts(&root), 1);
+        assert_eq!(read(&installed_path), installed);
+        assert_eq!(
+            read(&uninstalled_path),
+            "addappid(12210)\n-- setManifestid(1899671,\"1313721849634300954\")\n"
+        );
+        // Idempotent: nothing left to comment.
+        assert_eq!(resolve_shared_depot_conflicts(&root), 0);
     }
 }

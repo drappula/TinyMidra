@@ -9,7 +9,7 @@ task history: `docs/superpowers/plans/2026-12-12-neomidra-rust-port.md`. Manual 
 - Three crates, one-way deps: `crates/core` (`neomidra-core`: settings/secrets, Steam
   discovery, VDF/ACF storage, library, removal, online-fix, update pins, LumaCore,
   fixes engine, preserver) → `crates/providers` (`neomidra-providers`: datasets,
-  Steam search, Hubcap/Ryuu/DepotBox clients, probe, freelua cascade, manifest
+  Steam search, Hubcap/Ryuu clients, probe, freelua cascade, manifest
   decrypt, install-to-Steam, add-game) → `crates/app` (bin `neomidra`: Iced shell).
 - Core must not depend on providers or Iced. Providers must not depend on Iced.
 - The Python tree at `../NeoMidra` is the behavioral truth for every transliterated
@@ -18,16 +18,33 @@ task history: `docs/superpowers/plans/2026-12-12-neomidra-rust-port.md`. Manual 
 
 ## Commands
 
+**Start the app (dev):**
 ```powershell
-cargo build --release --locked -p neomidra   # target\release\neomidra.exe (thin LTO, stripped)
-cargo run -p neomidra                        # note: debug Metadata::load takes ~30 s before first frame; release is prompt
-cargo test --workspace --locked              # full gate; providers suite alone ~100 s (datasets parse ~24 MB gz per Metadata::load in tests)
+cargo run -p neomidra      # or: just run
+```
+Packed embedded metadata answers from frame 1; dev opt-level=1 keeps iced init snappy.
+
+**Run tests:**
+```powershell
+cargo test --workspace --locked              # full gate; providers suite is the slow one
 cargo test -p neomidra-core <test_name>      # focused: -p neomidra-providers / -p neomidra likewise
+just test                                    # same as workspace test
+```
+
+**Build the Windows setup file:**
+```powershell
+cargo build --release --locked -p neomidra   # produces target\release\neomidra.exe (thin LTO, stripped); or: just build-release
+& "C:\Program Files (x86)\NSIS\makensis.exe" "$PWD\crates\app\packaging\installer.nsi"   # __FILEDIR__ needs an absolute script path; relative path doubles it
+```
+Setup output: `crates\app\packaging\NeoMidra-0.1.0-Setup.exe`. `makensis` is not on PATH;
+override the version with `/DVERSION=x.y.z`.
+
+**Checks:**
+```powershell
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked   # warn-only by design (pre-existing backlog); do not mass-fix
 powershell -NoProfile -File scripts/check-license-headers.ps1   # GPL header gate (CI runs it)
 just check                                   # fmt-check + clippy + headers + tests (just binary optional; raw cargo above is equivalent)
-makensis crates\app\packaging\installer.nsi  # installer; makensis NOT installed on the dev box by default — compile is unexercised until maintainer runs it
 ```
 
 Toolchain is pinned (`rust-toolchain.toml`, channel 1.100.1 + rustfmt/clippy); rustup
@@ -64,8 +81,6 @@ auto-installs it. Windows 11 only — the workspace does not build on Linux
 - **Update check** compares `drappula/NeoMidra-rs` releases only (never the Python repo),
   notify-only (never replaces the binary), and skips entirely on dev builds
   (`0.0.0` version or `debug_assertions`).
-- **DepotBox domain is `depotbox.lol`** — single source is `DEPOTBOX_BASE_URL` in
-  `crates/providers/src/depotbox.rs`; don't reintroduce `depotbox.org`.
 - **Iced is pinned exactly** (`=0.14.0` in `crates/app/Cargo.toml`). Don't bump without
   instruction; 0.14 buttons have no `Status::Focused` — keyboard focus is the tracked
   `FocusTarget` ring in `screens/home.rs`, reuse it for new controls.
@@ -86,8 +101,11 @@ auto-installs it. Windows 11 only — the workspace does not build on Linux
 - **VDF semantics:** `storage::vdf` preserves duplicates/order; `get`/`get_mut` are
   **last-match** (Python dict parity), rendering preserves all duplicates. Parse depth
   is capped at 128 (`TooDeep`) — don't raise it casually.
-- **`Metadata` is expensive** (~24 MB gz). Load once at boot into the shared `Arc`;
-  never per-screen/per-call. Tests that call `Metadata::load` per case dominate suite time.
+- **`Metadata` embedded base is packed, cache overlays are not.** Boot uses
+  `Metadata::embedded()` (static `.pack` blobs, binary-search lookups, zero parse);
+  only writable-cache JSON layers parse, in the background overlay task. Regenerate
+  packs with `cargo run -p neomidra-providers --example pack_metadata` after seed
+  changes (deterministic output). Still share one `Arc<Metadata>`; never per-screen.
 - **Tests must be hermetic:** tempdir fake Steam trees + wiremock only; never live
   network, real keys, or the real Steam install. Two known traps: `Settings` tests must
   seed the mock keyring (never touch the developer's Credential Manager), and

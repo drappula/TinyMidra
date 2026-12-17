@@ -1716,7 +1716,6 @@ mod tests {
         settings.set_string(keys::MANIFEST_UPDATE_SOURCES, "free,ryuu");
         settings.set_secret(keys::MORRENUS_KEY, "hubcap-secret");
         settings.set_secret(keys::RYUU_API_KEY, "ryuu-secret");
-        settings.set_secret(keys::DEPOTBOX_KEY, "depotbox-secret");
 
         sync_provider_credentials(steam.path(), &settings)
             .expect("credential sync should succeed on a valid Steam fixture");

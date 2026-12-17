@@ -294,7 +294,6 @@ fn provider_display_name(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Hubcap => "Hubcap",
         ProviderKind::Ryuu => "Ryuu",
-        ProviderKind::DepotBox => "DepotBox",
         // The probe never yields Free; the label mirrors simple.js's
         // PROVIDER_LABELS for completeness.
         ProviderKind::Free => "Free Providers",
@@ -511,7 +510,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
             "Install"
         })
         .size(14)
-        .font(home::semibold()),
+        .font(home::semibold())
+        .align_y(Alignment::Center),
     )
     .padding(Padding {
         top: 6.0,
@@ -533,7 +533,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     color: if installing {
                         p.border
                     } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                        theme::white_blend_over(0.18, p.accent)
                     },
                     width: 1.0,
                     radius: 10.0.into(),
@@ -597,13 +597,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
     mouse_area(
         scrollable(centered)
             .id("lumacore-scroll")
-            .on_scroll(|vp| home::scroll_view_message("lumacore-scroll", vp))
+            .on_scroll(|vp| home::scroll_bounds_message("lumacore-scroll", vp))
             .direction(home::slim_scrollbars())
             .style(home::slim_scrollbar_style)
             .width(Length::Fill)
             .height(Length::Fill),
     )
-    .on_scroll(|delta| home::smooth_wheel_message("lumacore-scroll", delta))
+    .on_scroll(|delta| home::wheel_pending_message("lumacore-scroll", delta))
     .into()
 }
 
@@ -704,7 +704,7 @@ mod tests {
 
         // All-clear verdicts stay silent.
         let _task = app.update(Message::ProbeFinished(vec![ProbeOutcome {
-            provider: ProviderKind::DepotBox,
+            provider: ProviderKind::Ryuu,
             dead: false,
         }]));
         assert_eq!(app.toasts.len(), 1);

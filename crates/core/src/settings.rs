@@ -26,10 +26,9 @@ use std::sync::Mutex;
 /// Storage keys used in `settings.bin`, copied from the `Settings` enum in
 /// `sff/core/structs.py` (`SettingItem.storage_key`).
 ///
-/// Note: `provider_last_update_hubcap` / `_ryuu` / `_depotbox` are kept from
-/// the port plan, but Python has no per-provider keys of those names; its
-/// actual keys are `provider_last_update_check`, `_attempt`, `_success` and
-/// `_error`, so those are included here as well.
+/// Provider dataset refresh keys (`provider_last_update_*`) are
+/// intentionally absent: the port loads packed embedded metadata plus
+/// local writable cache overlays once at boot and never refreshes them.
 pub mod keys {
     pub const STEAM_PATH: &str = "steam_path";
     pub const MORRENUS_KEY: &str = "morrenus_key";
@@ -38,8 +37,6 @@ pub mod keys {
     pub const RYUU_API_KEY: &str = "ryuu_api_key";
     pub const RYUU_KEY: &str = "ryuu_key";
     pub const RYUU_KEY_DEAD: &str = "ryuu_key_dead";
-    pub const DEPOTBOX_KEY: &str = "depotbox_key";
-    pub const DEPOTBOX_KEY_DEAD: &str = "depotbox_key_dead";
     pub const HIDE_STORE_IMAGES: &str = "hide_store_images";
     pub const CLOSE_TO_TRAY: &str = "close_to_tray";
     pub const AUTO_UPDATE_CHECK: &str = "auto_update_check";
@@ -57,13 +54,6 @@ pub mod keys {
     pub const AUTO_ENABLE_UPDATES_NEW_GAMES: &str = "auto_enable_updates_new_games";
     pub const LET_UPDATE_HELPER_DISABLED: &str = "let_update_helper_disabled";
     pub const WINDOW_GEOMETRY: &str = "window_geometry";
-    pub const PROVIDER_LAST_UPDATE_HUBCAP: &str = "provider_last_update_hubcap";
-    pub const PROVIDER_LAST_UPDATE_RYUU: &str = "provider_last_update_ryuu";
-    pub const PROVIDER_LAST_UPDATE_DEPOTBOX: &str = "provider_last_update_depotbox";
-    pub const PROVIDER_LAST_UPDATE_CHECK: &str = "provider_last_update_check";
-    pub const PROVIDER_LAST_UPDATE_ATTEMPT: &str = "provider_last_update_attempt";
-    pub const PROVIDER_LAST_UPDATE_SUCCESS: &str = "provider_last_update_success";
-    pub const PROVIDER_LAST_UPDATE_ERROR: &str = "provider_last_update_error";
     pub const VERSION: &str = "_version";
 }
 

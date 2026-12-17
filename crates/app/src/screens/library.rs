@@ -20,7 +20,8 @@
 //! with it. Transliteration of `library_simple.js` (rows, the Online
 //! Fix Steam-close prompt, and the three-mode remove flow) over the
 //! Task 6 `list_games` scan — row order comes from the scan
-//! (ready-first, then name), never re-sorted here.
+//! (ready, update-needed, busy, downloading, incomplete, not
+//! downloaded; then name), never re-sorted here.
 //!
 //! Deviations from the JS, deliberate:
 //! - Play/Install open `steam://` URLs through the app-wide
@@ -50,7 +51,7 @@ use iced::widget::{
     Space, button, column, container, image, mouse_area, row, scrollable, svg, text,
 };
 use iced::{Alignment, Color, Element, Length, Padding, Task};
-use neomidra_core::library::{LibraryGame, Reason, list_games};
+use neomidra_core::library::{LibraryGame, Reason, list_games, sort_rank};
 use neomidra_core::online_fix;
 use neomidra_core::remove::{RemoveError, RemoveMode, delete_game};
 use neomidra_core::settings::data_dir;
@@ -112,10 +113,11 @@ pub struct RowActions {
 }
 
 pub(crate) fn row_actions(game: &LibraryGame) -> RowActions {
+    let needs_update = game.reason == Reason::UpdateRequired;
     RowActions {
-        online_fix: game.installed,
-        install: !game.installed,
-        play: game.installed,
+        online_fix: game.installed && !needs_update,
+        install: !game.installed || needs_update,
+        play: game.installed && !needs_update,
     }
 }
 
@@ -281,8 +283,8 @@ pub(crate) fn loaded(app: &mut App, generation: u64, mut games: Vec<LibraryGame>
         }
     }
     games.sort_by(|a, b| {
-        b.ready
-            .cmp(&a.ready)
+        sort_rank(a)
+            .cmp(&sort_rank(b))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.app_id.cmp(&b.app_id))
     });
@@ -552,9 +554,10 @@ pub(crate) fn remove_confirmed(app: &mut App) -> Task<Message> {
     app.library.deleting = true;
     let app_id = game.app_id.clone();
     let task_app_id = app_id.clone();
+    let generation = app.library_generation.load(Ordering::SeqCst);
     Task::perform(
         async move { perform_delete(&root, &task_app_id, &game.path, mode) },
-        move |result| Message::LibraryRemoveFinished(app_id.clone(), result),
+        move |result| Message::LibraryRemoveFinished(generation, app_id.clone(), result),
     )
 }
 
@@ -706,6 +709,7 @@ fn python_purged_manifest_count(steam_path: &Path, app_id: &str) -> usize {
 /// drop to loading, reload runs). Other finishes don't reload.
 pub(crate) fn remove_finished(
     app: &mut App,
+    generation: u64,
     app_id: String,
     result: Result<String, String>,
 ) -> Task<Message> {
@@ -715,6 +719,13 @@ pub(crate) fn remove_finished(
             tracing::warn!("library remove failed for {app_id}: {message}");
             push_toast(app, message.clone());
         }
+    }
+    let current = app.library_generation.load(Ordering::SeqCst);
+    if generation != current {
+        tracing::debug!(
+            "library: dropping stale remove finish for app {app_id} (generation {generation} != current {current})"
+        );
+        return Task::none();
     }
     let is_pending = app
         .library
@@ -819,13 +830,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
     mouse_area(
         scrollable(centered)
             .id("library-scroll")
-            .on_scroll(|vp| home::scroll_view_message("library-scroll", vp))
+            .on_scroll(|vp| home::scroll_bounds_message("library-scroll", vp))
             .direction(home::slim_scrollbars())
             .style(home::slim_scrollbar_style)
             .width(Length::Fill)
             .height(Length::Fill),
     )
-    .on_scroll(|delta| home::smooth_wheel_message("library-scroll", delta))
+    .on_scroll(|delta| home::wheel_pending_message("library-scroll", delta))
     .into()
 }
 
@@ -879,24 +890,26 @@ fn library_row<'a>(app: &'a App, game: &'a LibraryGame) -> Element<'a, Message> 
     let p = theme::palette();
     let tile: Element<'_, Message> = if let Some(handle) = app.covers.get(&game.app_id) {
         image(handle.clone())
-            .width(48.0)
-            .height(32.0)
+            .width(53.0)
+            .height(35.0)
             .content_fit(iced::ContentFit::Cover)
+            .border_radius(4.0)
             .into()
     } else {
-        container(Space::new()).width(48.0).height(32.0).into()
+        container(Space::new()).width(53.0).height(35.0).into()
     };
     let cover_box =
         container(tile)
-            .width(48.0)
-            .height(32.0)
+            .width(53.0)
+            .height(35.0)
             .clip(true)
             .style(move |_theme: &iced::Theme| container::Style {
-                background: Some(iced::Background::Color(Color::from_rgba(
-                    1.0, 1.0, 1.0, 0.05,
+                background: Some(iced::Background::Color(theme::white_blend_over(
+                    0.05,
+                    theme::card_bg(),
                 ))),
                 border: iced::Border {
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+                    color: theme::white_blend_over(0.10, theme::card_bg()),
                     width: 1.0,
                     radius: 4.0.into(),
                 },
@@ -907,14 +920,14 @@ fn library_row<'a>(app: &'a App, game: &'a LibraryGame) -> Element<'a, Message> 
     let name_color = if game.ready { p.fg } else { p.muted };
     let text_column = column![
         text(game.name.clone())
-            .size(13)
+            .size(14)
             .font(home::semibold())
             .color(name_color),
         status_chip(game),
     ]
     .spacing(3)
     .width(Length::Fill);
-    let mut trailing = row![].spacing(10).align_y(Alignment::Center);
+    let mut trailing = row![].spacing(11).align_y(Alignment::Center);
     let actions = row_actions(game);
     if actions.online_fix {
         trailing = trailing.push(online_fix_button(app, game));
@@ -950,60 +963,133 @@ fn library_row<'a>(app: &'a App, game: &'a LibraryGame) -> Element<'a, Message> 
     ));
     container(
         row![cover_box, text_column, trailing]
-            .spacing(12)
+            .spacing(13)
             .align_y(Alignment::Center)
             .padding(Padding {
-                top: 7.0,
-                right: 12.0,
-                bottom: 7.0,
-                left: 12.0,
+                top: 8.0,
+                right: 13.0,
+                bottom: 8.0,
+                left: 13.0,
             })
             .width(Length::Fill),
     )
     .width(Length::Fill)
-    .height(Length::Fixed(54.0))
-    .center_y(Length::Fixed(54.0))
+    .height(Length::Fixed(59.0))
+    .center_y(Length::Fixed(59.0))
     .into()
 }
 
 fn success_soft() -> Color {
-    Color::from_rgba(95.0 / 255.0, 208.0 / 255.0, 138.0 / 255.0, 0.12)
+    theme::palette().success_soft
+}
+
+/// Yellow used by the update-needed and busy status chips.
+fn warning_color() -> Color {
+    Color::from_rgb8(0xf5, 0xc5, 0x42)
+}
+
+/// Animated yellow/black hazard bar for the busy chip: 16 pre-baked SVG
+/// frames shifting the diagonal stripes left to right, advanced by the
+/// frame-tick subscription (like the loading spinner).
+fn busy_marker() -> Element<'static, Message> {
+    static FRAMES: OnceLock<Vec<svg::Handle>> = OnceLock::new();
+    let frames = FRAMES.get_or_init(|| {
+        const FRAMES_COUNT: usize = 16;
+        const STRIPE_PERIOD: f32 = 8.0;
+        (0..FRAMES_COUNT)
+            .map(|frame| {
+                let phase = frame as f32 * STRIPE_PERIOD / FRAMES_COUNT as f32;
+                let mut stripes = String::new();
+                let mut x = -16.0 + phase - STRIPE_PERIOD;
+                while x < 32.0 {
+                    stripes.push_str(&format!(
+                        "<polygon points='{:.2},8 {:.2},8 {:.2},0 {:.2},0' fill='#f5c542'/>",
+                        x,
+                        x + 4.0,
+                        x + 12.0,
+                        x + 8.0
+                    ));
+                    x += STRIPE_PERIOD;
+                }
+                let svg = format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 8'>\
+                     <defs><clipPath id='c'><rect width='28' height='8' rx='2'/></clipPath></defs>\
+                     <g clip-path='url(#c)'><rect width='28' height='8' fill='#14120c'/>{stripes}</g></svg>"
+                );
+                svg::Handle::from_memory(svg.into_bytes())
+            })
+            .collect::<Vec<_>>()
+    });
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let idx = ((now_ms / 33) % frames.len() as u128) as usize;
+    svg::Svg::new(frames[idx].clone())
+        .width(28.0)
+        .height(8.0)
+        .into()
 }
 
 fn danger_soft() -> Color {
-    let p = theme::palette();
-    Color::from_rgba(p.danger.r, p.danger.g, p.danger.b, 0.12)
+    theme::palette().danger_soft
 }
 
+/// Ghosting via alpha, compensated for wgpu linear blending over the
+/// card backdrop these rows sit on (all callers are library rows).
 fn with_alpha(color: Color, alpha: f32) -> Color {
-    Color::from_rgba(color.r, color.g, color.b, alpha)
+    theme::blend_over(
+        Color::from_rgba(color.r, color.g, color.b, alpha),
+        theme::card_bg(),
+    )
 }
 
 /// The `.fixes-chip`: ready games get a check, not-downloaded an ×,
-/// everything else the CSS dot (`currentColor`).
+/// busy an animated yellow/black construction bar, everything else the
+/// CSS dot (`currentColor`). Update-needed and busy chips are yellow.
 fn status_chip(game: &LibraryGame) -> Element<'static, Message> {
     let p = theme::palette();
+    let is_busy = game.reason == Reason::Busy;
+    let is_yellow = matches!(game.reason, Reason::UpdateRequired | Reason::Busy);
     let (fg, bg, border) = if game.ready {
         (
             success_color(),
             iced::Background::Color(success_soft()),
-            Color::from_rgba(95.0 / 255.0, 208.0 / 255.0, 138.0 / 255.0, 0.35),
+            theme::blend_over(
+                Color::from_rgba(95.0 / 255.0, 208.0 / 255.0, 138.0 / 255.0, 0.35),
+                theme::card_bg(),
+            ),
+        )
+    } else if is_yellow {
+        let yellow = warning_color();
+        (
+            yellow,
+            iced::Background::Color(theme::blend_over(
+                Color::from_rgba(yellow.r, yellow.g, yellow.b, 0.12),
+                theme::card_bg(),
+            )),
+            theme::blend_over(
+                Color::from_rgba(yellow.r, yellow.g, yellow.b, 0.35),
+                theme::card_bg(),
+            ),
         )
     } else {
         (
             p.muted,
-            iced::Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.045)),
-            Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+            iced::Background::Color(theme::white_blend_over(0.045, theme::card_bg())),
+            theme::white_blend_over(0.10, theme::card_bg()),
         )
     };
     let marker: Element<'static, Message> = if game.ready {
-        check_icon(10.0).into()
+        check_icon(11.0).into()
     } else if game.reason == Reason::NotDownloaded {
-        x_icon(10.0).into()
+        x_icon(11.0).into()
+    } else if is_busy {
+        busy_marker()
     } else {
         container(Space::new())
-            .width(5.0)
-            .height(5.0)
+            .width(5.5)
+            .height(5.5)
             .style(move |_theme: &iced::Theme| container::Style {
                 background: Some(iced::Background::Color(fg)),
                 border: iced::Border {
@@ -1018,18 +1104,18 @@ fn status_chip(game: &LibraryGame) -> Element<'static, Message> {
         row![
             marker,
             text(row_label(game))
-                .size(11)
+                .size(12)
                 .font(home::semibold())
                 .color(fg)
         ]
-        .spacing(6)
+        .spacing(7)
         .align_y(Alignment::Center),
     )
     .padding(Padding {
         top: 2.0,
-        right: 9.0,
+        right: 10.0,
         bottom: 2.0,
-        left: 9.0,
+        left: 10.0,
     })
     .style(move |_theme: &iced::Theme| container::Style {
         background: Some(bg),
@@ -1067,13 +1153,13 @@ fn online_fix_button(app: &App, game: &LibraryGame) -> Element<'static, Message>
             other => other,
         });
     }
-    button(text("Online Fix").size(12).font(home::semibold()))
+    button(text("Online Fix").size(13).font(home::semibold()))
         .on_press(Message::OnlineFixClicked(game.app_id.clone()))
         .padding(Padding {
-            top: 6.0,
-            right: 10.0,
-            bottom: 6.0,
-            left: 10.0,
+            top: 7.0,
+            right: 11.0,
+            bottom: 7.0,
+            left: 11.0,
         })
         .style(move |_theme: &iced::Theme, status: button::Status| {
             let hovered = home::is_hovered(status) && !busy;
@@ -1088,7 +1174,7 @@ fn online_fix_button(app: &App, game: &LibraryGame) -> Element<'static, Message>
                             border_color
                         },
                         width: 1.0,
-                        radius: 8.0.into(),
+                        radius: 9.0.into(),
                     },
                 ),
                 shadow: iced::Shadow::default(),
@@ -1103,7 +1189,7 @@ fn online_fix_button(app: &App, game: &LibraryGame) -> Element<'static, Message>
         .into()
 }
 
-/// The 28×28 transparent row icon buttons (`.simple-trash` /
+/// The 31×31 transparent row icon buttons (`.simple-trash` /
 /// `.simple-install` / `.simple-play`). The baked-color SVG cannot
 /// shift on hover like the CSS `currentColor` does; the text color
 /// and hover wash still track it.
@@ -1116,9 +1202,9 @@ fn row_icon_button(
     hover_bg: Option<Color>,
 ) -> Element<'static, Message> {
     button(icon)
-        .width(28.0)
-        .height(28.0)
-        .padding(6.0)
+        .width(31.0)
+        .height(31.0)
+        .padding(7.0)
         .on_press(message)
         .style(move |_theme: &iced::Theme, status: button::Status| {
             let hovered = home::is_hovered(status);
@@ -1133,7 +1219,7 @@ fn row_icon_button(
                     iced::Border {
                         color: Color::TRANSPARENT,
                         width: 1.0,
-                        radius: 8.0.into(),
+                        radius: 9.0.into(),
                     },
                 ),
                 shadow: iced::Shadow::default(),
@@ -1157,7 +1243,7 @@ fn primary_button(
 ) -> Element<'static, Message> {
     let p = theme::palette();
     let accent_fill = fill == p.accent;
-    button(text(label.to_string()).size(14))
+    button(text(label.to_string()).size(14).align_y(Alignment::Center))
         .on_press(message)
         .padding(Padding {
             top: 6.0,
@@ -1184,7 +1270,7 @@ fn primary_button(
                     focused,
                     iced::Border {
                         color: if accent_fill {
-                            Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                            theme::white_blend_over(0.18, theme::palette().accent)
                         } else {
                             border_color
                         },
@@ -1353,7 +1439,7 @@ fn remove_choice(
                 focused,
                 iced::Border {
                     color: if hovered {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                        theme::white_blend_over(0.18, theme::card_bg())
                     } else {
                         Color::TRANSPARENT
                     },
@@ -1599,6 +1685,52 @@ mod tests {
     }
 
     #[test]
+    fn stale_remove_finish_does_not_clear_new_removal() {
+        let mut app = loaded_app(vec![game(
+            "400",
+            "Portal",
+            true,
+            true,
+            Reason::Ready,
+            false,
+        )]);
+        let _task = app.update(Message::RemoveFromLibrary("400".to_string()));
+        let _task = app.update(Message::RemoveModePicked(RemoveMode::Files));
+        let _task = app.update(Message::RemoveFromLibraryConfirmed);
+        let old_generation = current_library_generation(&app);
+        assert!(app.library.deleting);
+
+        let _task = app.update(Message::ClosePanel);
+        let _task = app.update(Message::OpenPanel(Panel::Library));
+        let generation = current_library_generation(&app);
+        let _task = app.update(Message::LibraryLoaded(
+            generation,
+            vec![game("400", "Portal", true, true, Reason::Ready, false)],
+        ));
+        let _task = app.update(Message::RemoveFromLibrary("400".to_string()));
+        let _task = app.update(Message::RemoveModePicked(RemoveMode::Files));
+        let _task = app.update(Message::RemoveFromLibraryConfirmed);
+        assert!(app.library.deleting);
+
+        let _task = app.update(Message::LibraryRemoveFinished(
+            old_generation,
+            "400".to_string(),
+            Ok("old removal finished".to_string()),
+        ));
+
+        assert!(
+            app.toasts.iter().any(|t| t.text == "old removal finished"),
+            "stale finish still toasts"
+        );
+        assert!(app.library.deleting, "new removal remains active");
+        assert!(app.library.pending.is_some());
+        assert_eq!(
+            app.library.screen,
+            LibraryScreen::RemoveConfirm(RemoveMode::Files)
+        );
+    }
+
+    #[test]
     fn library_rows_carry_chips_and_actions() {
         // `REASON_LABEL` copy verbatim from `library_simple.js`.
         assert_eq!(reason_label(Reason::NotDownloaded), "Not downloaded");
@@ -1645,11 +1777,50 @@ mod tests {
         let busy_actions = row_actions(&busy);
         assert!(busy_actions.online_fix && busy_actions.play && !busy_actions.install);
 
+        // The update-needed row gets the download button, no Play, no
+        // Online Fix.
+        let needs_update = game(
+            "403",
+            "Update Game",
+            true,
+            false,
+            Reason::UpdateRequired,
+            false,
+        );
+        let update_actions = row_actions(&needs_update);
+        assert!(update_actions.install && !update_actions.online_fix && !update_actions.play);
+
         // The loaded rows keep their online-fix state from the scan.
         let games = app.library.games.as_ref().expect("loaded");
         assert!(games[0].online_fix);
         assert_eq!(games.len(), 3);
         drop(app.view());
+    }
+
+    #[test]
+    fn library_rows_sort_by_readiness_bucket() {
+        let games = vec![
+            game("1", "Zeta", false, false, Reason::NotDownloaded, false),
+            game("2", "Alpha", true, false, Reason::Incomplete, false),
+            game("3", "Beta", true, false, Reason::Downloading, false),
+            game("4", "Gamma", true, false, Reason::Busy, false),
+            game("5", "Delta", true, false, Reason::UpdateRequired, false),
+            game("6", "Zulu", true, true, Reason::Ready, false),
+            game("7", "Beta", false, false, Reason::NotDownloaded, false),
+        ];
+        let app = loaded_app(games);
+        let order: Vec<&str> = app
+            .library
+            .games
+            .as_ref()
+            .expect("loaded")
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            vec!["Zulu", "Delta", "Gamma", "Beta", "Alpha", "Beta", "Zeta"]
+        );
     }
 
     #[test]
@@ -1872,7 +2043,9 @@ mod tests {
         // A finish for another game does not reload (JS pending-removal
         // check), though its message still toasts like Python's
         // generic task toast.
+        let generation = current_library_generation(&app);
         let _task = app.update(Message::LibraryRemoveFinished(
+            generation,
             "999".to_string(),
             Ok("stale finish".to_string()),
         ));
@@ -1901,7 +2074,9 @@ mod tests {
         // Finish for the pending game: toast the bridge message, back
         // to the list in its loading state while the reload runs
         // (JS `refresh()`).
+        let generation = current_library_generation(&app);
         let _task = app.update(Message::LibraryRemoveFinished(
+            generation,
             "400".to_string(),
             Ok(manifests_message.to_string()),
         ));
@@ -1966,7 +2141,12 @@ mod tests {
         let _task = app.update(Message::RemoveModePicked(RemoveMode::Files));
         let _task = app.update(Message::RemoveFromLibraryConfirmed);
         assert!(app.library.deleting);
-        let _task = app.update(Message::LibraryRemoveFinished("400".to_string(), failure));
+        let generation = current_library_generation(&app);
+        let _task = app.update(Message::LibraryRemoveFinished(
+            generation,
+            "400".to_string(),
+            failure,
+        ));
         assert!(
             app.toasts
                 .iter()
@@ -2006,7 +2186,9 @@ mod tests {
         let _task = app.update(Message::RemoveFromLibraryConfirmed);
         let success =
             "Game removed and deleted from disk. Restart Steam if it still shows in the library.";
+        let generation = current_library_generation(&app);
         let _task = app.update(Message::LibraryRemoveFinished(
+            generation,
             "400".to_string(),
             Ok(success.to_string()),
         ));

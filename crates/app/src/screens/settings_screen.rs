@@ -43,7 +43,7 @@
 use crate::cover;
 use crate::screens::home;
 use crate::screens::key_guide;
-use crate::screens::provider_flow::{self, provider_label};
+use crate::screens::provider_flow::{self, ProviderScreen, provider_label};
 use crate::state::{App, FocusTarget, Message, Panel, Toast};
 use crate::theme;
 use iced::widget::{
@@ -129,11 +129,13 @@ fn stored_for_display(def: &ToggleDef, displayed: bool) -> bool {
 
 /// Where a pending key check was initiated: the settings panel save
 /// persists straight on `Ok`; the key guide requires the extra Done
-/// click (`onKeyCheck` in `simple.js`).
+/// click (`onKeyCheck` in `simple.js`); the provider-flow key prompt
+/// validates Hubcap keys (`connect_store`) before persisting + searching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyCheckOrigin {
     Settings,
     Guide,
+    FlowPrompt,
 }
 
 /// A key whose `check_key` verdict is still in flight. The result
@@ -266,7 +268,7 @@ pub(crate) fn persist_key(app: &mut App, kind: ProviderKind, key: &str) -> bool 
 
 /// Clear a provider's secret(s) + dead flag, save, and re-sync —
 /// `_bridge_simple_remove_provider_key` in the Python bridge.
-fn remove_secret(app: &mut App, kind: ProviderKind) {
+pub(crate) fn remove_secret(app: &mut App, kind: ProviderKind) {
     match kind {
         ProviderKind::Hubcap => {
             app.settings.clear(keys::MORRENUS_KEY);
@@ -307,7 +309,7 @@ fn saved_toast(kind: ProviderKind) -> String {
 
 /// The Hubcap wording is Python's `connect_store` invalid-key message
 /// verbatim; Ryuu follows the same sentence shape.
-fn rejected_toast(kind: ProviderKind) -> String {
+pub(crate) fn rejected_toast(kind: ProviderKind) -> String {
     format!(
         "API key rejected by {}. Check your key or try again.",
         provider_label(kind)
@@ -316,7 +318,7 @@ fn rejected_toast(kind: ProviderKind) -> String {
 
 /// `Unknown` (network/server failure): the key was not checked, so
 /// the copy says so instead of blaming it.
-fn unknown_toast(kind: ProviderKind) -> String {
+pub(crate) fn unknown_toast(kind: ProviderKind) -> String {
     format!(
         "Could not verify the {} key. Try again.",
         provider_label(kind)
@@ -334,10 +336,15 @@ pub(crate) fn toggle_flipped(app: &mut App, key: &'static str) -> Task<Message> 
         return Task::none();
     };
     let stored = stored_for_display(&def, !displayed_on(&app.settings, &def));
+    let previous_display = displayed_on(&app.settings, &def);
     app.settings.set_bool(def.key, stored);
     app.settings_panel.switch_anim = Some((def.key, std::time::Instant::now()));
     if let Err(err) = app.settings.save() {
         tracing::warn!("failed to save setting {key}: {err}");
+        app.settings
+            .set_bool(def.key, stored_for_display(&def, previous_display));
+        app.settings_panel.switch_anim = None;
+        push_toast(app, "Failed to save setting.".to_string());
         return Task::none();
     }
     if def.key == keys::ONLINEFIX_SHOW_PRESENCE
@@ -491,6 +498,7 @@ pub(crate) fn clear_pending_check(app: &mut App) {
             "key check: abandoning in-flight {:?} check (late verdict will be dropped)",
             abandoned.kind
         );
+        clear_checking(app, abandoned.kind);
     }
     app.key_check_generation.fetch_add(1, Ordering::SeqCst);
 }
@@ -569,8 +577,11 @@ pub(crate) fn key_check_finished(
                     // persist_key toasts the failure itself.
                     if persist_key(app, kind, &pending.key) {
                         if let Some(row) = app.settings_panel.row_mut(kind) {
-                            row.draft.clear();
-                            row.mask_active = true;
+                            let draft = row.draft.trim();
+                            if draft.is_empty() || draft == pending.key {
+                                row.draft.clear();
+                                row.mask_active = true;
+                            }
                         }
                         push_toast(app, saved_toast(kind));
                     }
@@ -609,6 +620,38 @@ pub(crate) fn key_check_finished(
                 }
             }
         }
+        KeyCheckOrigin::FlowPrompt => {
+            if let Some(flow) = &mut app.provider {
+                flow.key_checking = false;
+            }
+            let prompt_open = app
+                .provider
+                .as_ref()
+                .is_some_and(|flow| flow.screen == ProviderScreen::KeyPrompt(kind));
+            if !prompt_open {
+                tracing::debug!(
+                    "key check: dropping flow-origin {verdict:?} verdict for {kind:?} (key prompt not open)"
+                );
+                return Task::none();
+            }
+            match verdict {
+                KeyVerdict::Ok => {
+                    if persist_key(app, kind, &pending.key) {
+                        return provider_flow::run_next(app);
+                    }
+                }
+                KeyVerdict::Rejected => {
+                    if let Some(flow) = &mut app.provider {
+                        flow.key_status = Some(rejected_toast(kind));
+                    }
+                }
+                KeyVerdict::Unknown => {
+                    if let Some(flow) = &mut app.provider {
+                        flow.key_status = Some(unknown_toast(kind));
+                    }
+                }
+            }
+        }
     }
     Task::none()
 }
@@ -625,6 +668,9 @@ fn clear_checking(app: &mut App, kind: ProviderKind) {
         && guide.kind == kind
     {
         guide.checking = false;
+    }
+    if let Some(flow) = &mut app.provider {
+        flow.key_checking = false;
     }
 }
 
@@ -719,7 +765,10 @@ pub(crate) fn panel_head(
             ),
             shadow: iced::Shadow::default(),
             text_color: if back_disabled {
-                Color::from_rgba(p.muted.r, p.muted.g, p.muted.b, 0.45)
+                theme::blend_over(
+                    Color::from_rgba(p.muted.r, p.muted.g, p.muted.b, 0.45),
+                    theme::window_bg(),
+                )
             } else if hovered {
                 p.fg
             } else {
@@ -800,16 +849,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
             bottom: home::shell_top_padding(app),
             left: home::shell_side_padding(app),
         });
+    // Smooth-wheel scrolling (the shared interception every panel
+    // uses): wheel deltas accumulate as pending and the 16ms
+    // FrameTick eases them in via `scroll_by` (`scroll-behavior:
+    // smooth`), so a notch glides over ~120ms instead of jumping.
     mouse_area(
         scrollable(centered)
             .id("settings-scroll")
-            .on_scroll(|vp| home::scroll_view_message("settings-scroll", vp))
+            .on_scroll(|vp| home::scroll_bounds_message("settings-scroll", vp))
             .direction(home::slim_scrollbars())
             .style(home::slim_scrollbar_style)
             .width(Length::Fill)
             .height(Length::Fill),
     )
-    .on_scroll(|delta| home::smooth_wheel_message("settings-scroll", delta))
+    .on_scroll(|delta| home::wheel_pending_message("settings-scroll", delta))
     .into()
 }
 
@@ -863,7 +916,7 @@ fn toggle_row(app: &App, def: &ToggleDef, first: bool, last: bool) -> Element<'s
         move |_theme: &iced::Theme, status: button::Status| button::Style {
             // `.simple-toggle-row:hover`: a faint white wash.
             background: home::is_hovered(status)
-                .then(|| iced::Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.035))),
+                .then(|| iced::Background::Color(theme::white_blend_over(0.035, theme::card_bg()))),
             border: iced::Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,
@@ -948,13 +1001,13 @@ fn switch(on: bool, slide: f32) -> Element<'static, Message> {
             background: Some(iced::Background::Color(if on {
                 p.accent
             } else {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+                theme::white_blend_over(0.10, theme::card_bg())
             })),
             border: iced::Border {
                 color: if on {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.38)
+                    theme::white_blend_over(0.38, p.accent)
                 } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                    theme::white_blend_over(0.16, theme::card_bg())
                 },
                 width: 1.0,
                 radius: 12.0.into(),
@@ -976,10 +1029,19 @@ pub(crate) fn api_key_input_style(status: text_input::Status) -> text_input::Sty
     let (background, border_color) = match status {
         text_input::Status::Focused { .. } => (
             p.surface_solid_hover,
-            Color::from_rgba(242.0 / 255.0, 200.0 / 255.0, 138.0 / 255.0, 0.55),
+            theme::blend_over(
+                Color::from_rgba(242.0 / 255.0, 200.0 / 255.0, 138.0 / 255.0, 0.55),
+                theme::card_bg(),
+            ),
         ),
-        text_input::Status::Hovered => (p.surface_solid, Color::from_rgba(1.0, 1.0, 1.0, 0.16)),
-        _ => (p.surface_solid, Color::from_rgba(1.0, 1.0, 1.0, 0.09)),
+        text_input::Status::Hovered => (
+            p.surface_solid,
+            theme::white_blend_over(0.16, theme::card_bg()),
+        ),
+        _ => (
+            p.surface_solid,
+            theme::white_blend_over(0.09, theme::card_bg()),
+        ),
     };
     text_input::Style {
         background: iced::Background::Color(background),
@@ -999,7 +1061,7 @@ pub(crate) fn api_key_input_style(status: text_input::Status) -> text_input::Sty
 /// under each key input.
 fn key_action_button(label: String, message: Message, focused: bool) -> Element<'static, Message> {
     let p = theme::palette();
-    button(text(label).size(13))
+    button(text(label).size(13).align_y(Alignment::Center))
         .on_press(message)
         .padding(Padding {
             top: 6.0,
@@ -1776,5 +1838,68 @@ mod tests {
         ));
         assert_eq!(app.settings_panel.input_value(&app.settings, Hubcap), "");
         assert!(app.pending_key_check.is_none());
+    }
+
+    #[test]
+    fn closing_panel_clears_abandoned_key_check_spinner() {
+        let mut app = home_app(|_| {});
+        let _task = app.update(Message::OpenPanel(Panel::Settings));
+        let _task = app.update(Message::SettingsKeySaved(Hubcap, "key".to_string()));
+        assert!(app.settings_panel.hubcap.checking);
+
+        let _task = app.update(Message::ClosePanel);
+        assert!(!app.settings_panel.hubcap.checking, "spinner must unwedge");
+        assert!(app.pending_key_check.is_none());
+
+        let _task = app.update(Message::OpenPanel(Panel::Settings));
+        let _task = app.update(Message::SettingsKeySaved(Hubcap, "second".to_string()));
+        assert!(app.settings_panel.hubcap.checking, "new save registers");
+        assert_eq!(
+            app.pending_key_check.as_ref().map(|p| p.key.as_str()),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn late_ok_does_not_clobber_draft_edited_during_check() {
+        let mut app = home_app(|_| {});
+        let _task = app.update(Message::SettingsKeyInputChanged(
+            Hubcap,
+            "key-a".to_string(),
+        ));
+        let _task = app.update(Message::SettingsKeySaved(Hubcap, "key-a".to_string()));
+        let _task = app.update(Message::SettingsKeyInputChanged(
+            Hubcap,
+            "key-b".to_string(),
+        ));
+        let _task = app.update(Message::KeyCheckFinished(Hubcap, KeyVerdict::Ok));
+
+        assert_eq!(
+            app.settings.get_secret(keys::MORRENUS_KEY).as_deref(),
+            Some("key-a")
+        );
+        assert_eq!(app.settings_panel.hubcap.draft, "key-b");
+        assert!(!app.settings_panel.hubcap.mask_active);
+    }
+
+    #[test]
+    fn toggle_save_failure_toasts_and_reverts_display() {
+        let data_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(data_dir.path().join("settings.bin")).unwrap();
+        let settings = test_settings(data_dir.path());
+        std::mem::forget(data_dir);
+        let mut app = App::with_settings_for_test(settings, Some(steam_root()));
+        let defs = toggle_defs();
+        let def = def_for(&defs, "auto_update_check");
+        let before = displayed_on(&app.settings, def);
+
+        let _task = app.update(Message::ToggleFlipped(def.key));
+
+        assert!(
+            app.toasts.iter().any(|t| t.text.contains("Failed to save")),
+            "failure toast expected: {:?}",
+            app.toasts
+        );
+        assert_eq!(displayed_on(&app.settings, def), before);
     }
 }

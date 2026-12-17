@@ -10,7 +10,10 @@ description.workspace = true
 workspace = true
 
 [dependencies]
-iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "image", "tokio", "svg", "advanced", "canvas"] }
+# wgpu (GPU) primary renderer with tiny-skia software fallback, per the
+# design spec: tiny-skia-only repaint saturates a core under wheel-event
+# floods while scrolling (measured ~8.7ms/full frame at 1456x868).
+iced = { version = "=0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "image", "tokio", "svg", "advanced", "canvas"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 neomidra-core.workspace = true
 neomidra-providers.workspace = true

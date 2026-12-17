@@ -38,7 +38,8 @@
 //!
 //! `list_games` enumerates the union of ACF, Lua-managed, and
 //! exact-name manifest app ids and keeps the installed-or-managed
-//! ones, sorted ready-first then by name (Python's library list sorts
+//! ones, sorted by readiness bucket: ready, update-needed, busy,
+//! downloading, incomplete, not-downloaded (Python's library list sorts
 //! ready-first too, then by add time, which this row does not carry).
 //! Steam-tool entries (Proton, SteamVR, runtimes — Python's
 //! `_STEAM_TOOL_APPIDS` and name regex) are filtered out in both
@@ -72,6 +73,23 @@ pub struct LibraryGame {
     pub ready: bool,
     pub reason: Reason,
     pub online_fix: bool,
+}
+
+/// Sort bucket: ready, update-needed, busy, downloading, incomplete,
+/// not downloaded.
+pub fn sort_rank(game: &LibraryGame) -> u8 {
+    if game.ready {
+        0
+    } else {
+        match game.reason {
+            Reason::Ready => 0,
+            Reason::UpdateRequired => 1,
+            Reason::Busy => 2,
+            Reason::Downloading => 3,
+            Reason::Incomplete => 4,
+            Reason::NotDownloaded => 5,
+        }
+    }
 }
 
 fn is_installed(acf: &AcfInfo) -> bool {
@@ -758,8 +776,8 @@ pub fn list_games(steam_paths: &[PathBuf]) -> Vec<LibraryGame> {
     }
     tracing::debug!("library scan: list_games found {} game(s)", games.len());
     games.sort_by(|a, b| {
-        b.ready
-            .cmp(&a.ready)
+        sort_rank(a)
+            .cmp(&sort_rank(b))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.app_id.cmp(&b.app_id))
     });

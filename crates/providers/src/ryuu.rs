@@ -24,10 +24,25 @@
 
 use crate::datasets::{py_bool, py_str, py_str_or};
 use crate::{
-    Availability, KeyVerdict, LuaBundle, ProviderError, body_snippet, bundle_from_zip_bytes,
-    is_digit_str,
+    Availability, KeyVerdict, LuaBundle, MAX_BUNDLE_BYTES, MAX_JSON_BYTES, ProviderError,
+    body_snippet, bundle_from_zip_bytes, is_digit_str, read_body_capped,
 };
+use std::sync::OnceLock;
 use std::time::Duration;
+
+/// Dedicated client for requests carrying `X-Auth-Key`: never follows
+/// redirects, so a 3xx cannot forward the key to another host.
+fn authenticated_http() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("static Ryuu HTTP client configuration is valid")
+        })
+        .clone()
+}
 
 pub(crate) const RYUU_BASE_URL: &str = "https://generator.ryuu.lol";
 /// Startup probe timeout in `web_bridge.py` (`timeout=30`).
@@ -57,8 +72,7 @@ impl RyuuClient<'_> {
             return KeyVerdict::Rejected;
         }
         let url = format!("{}/requestupdate", base.trim_end_matches('/'));
-        let response = self
-            .http
+        let response = authenticated_http()
             .get(&url)
             .query(&[("appid", "440")])
             .header("X-Auth-Key", key)
@@ -77,7 +91,7 @@ impl RyuuClient<'_> {
             200 => KeyVerdict::Ok,
             401 | 403 => KeyVerdict::Rejected,
             _ => {
-                let text = match response.bytes().await {
+                let text = match read_body_capped(response, MAX_JSON_BYTES).await {
                     Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                     Err(err) => {
                         tracing::debug!("ryuu key probe body unreadable: {err}");
@@ -133,7 +147,14 @@ impl RyuuClient<'_> {
             );
             return Availability::Unknown;
         }
-        match response.json::<serde_json::Value>().await {
+        let body = match read_body_capped(response, MAX_JSON_BYTES).await {
+            Ok(body) => body,
+            Err(err) => {
+                tracing::debug!("ryuu manifest info for app {app_id} unreadable: {err}");
+                return Availability::Unknown;
+            }
+        };
+        match serde_json::from_slice::<serde_json::Value>(&body) {
             Ok(data) => {
                 let verdict = evaluate_manifest_info(&data);
                 tracing::debug!("ryuu manifest info verdict for app {app_id}: {verdict:?}");
@@ -150,7 +171,7 @@ impl RyuuClient<'_> {
     /// type, so no query params — `_ryuu_download`) and unpack the
     /// zip bundle. 404 → `SourceEmpty` (Python's `NOT_FOUND`),
     /// 401 → `KeyRejected` only; 403 and every other non-200 →
-    /// `Transport`, mirroring DepotBox's pattern.
+    /// `Transport`.
     pub async fn fetch_bundle(&self, key: &str, app_id: &str) -> Result<LuaBundle, ProviderError> {
         self.fetch_bundle_at(RYUU_BASE_URL, key, app_id).await
     }
@@ -172,8 +193,7 @@ impl RyuuClient<'_> {
             )));
         }
         let url = format!("{}/api/download/{app_id}", base.trim_end_matches('/'));
-        let response = self
-            .http
+        let response = authenticated_http()
             .get(&url)
             .header("X-Auth-Key", key)
             .timeout(FETCH_TIMEOUT)
@@ -188,11 +208,11 @@ impl RyuuClient<'_> {
         };
         match response.status().as_u16() {
             200 => {
-                let bytes = match response.bytes().await {
+                let bytes = match read_body_capped(response, MAX_BUNDLE_BYTES).await {
                     Ok(bytes) => bytes,
                     Err(err) => {
                         tracing::debug!("ryuu download body read failed for app {app_id}: {err}");
-                        return Err(ProviderError::Transport(err.to_string()));
+                        return Err(ProviderError::Transport(err));
                     }
                 };
                 bundle_from_zip_bytes(&bytes)
@@ -207,8 +227,7 @@ impl RyuuClient<'_> {
             }
             code => {
                 tracing::debug!("ryuu download for app {app_id} returned HTTP {code}");
-                let snippet = response
-                    .bytes()
+                let snippet = read_body_capped(response, MAX_JSON_BYTES)
                     .await
                     .map(|bytes| body_snippet(&bytes))
                     .unwrap_or_default();
@@ -513,6 +532,67 @@ mod tests {
             "fallback must pick the insertion-first branch (zeta)"
         );
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn ryuu_availability_rejects_oversize_body() {
+        // A valid manifestinfo payload padded past the small JSON body
+        // cap must not be parsed/allocated unbounded; it degrades to
+        // Unknown like any other unreadable body.
+        let current = r#"{"branch_manifests":{"public":{"depots":{"441":"111"},"files":["441_111.manifest"]}}}"#;
+        let body = format!("{current}{}", " ".repeat(2 * 1024 * 1024));
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/manifestinfo/440"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let http = reqwest::Client::new();
+        let client = RyuuClient { http: &http };
+        assert_eq!(
+            client.availability_at(&server.uri(), KEY, APP_ID).await,
+            Availability::Unknown
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn authenticated_requests_do_not_follow_redirects() {
+        let sink = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("leaked"))
+            .expect(0)
+            .mount(&sink)
+            .await;
+
+        let server = MockServer::start().await;
+        let target = format!("{}/steal", sink.uri());
+        Mock::given(method("GET"))
+            .and(path("/requestupdate"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", target.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/download/440"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", target))
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::new();
+        let client = RyuuClient { http: &http };
+        assert_eq!(
+            client.check_key_at(&server.uri(), KEY).await,
+            KeyVerdict::Unknown
+        );
+        let err = match client.fetch_bundle_at(&server.uri(), KEY, APP_ID).await {
+            Err(err) => err,
+            Ok(_) => panic!("redirect must not yield a bundle"),
+        };
+        assert!(
+            matches!(err, ProviderError::Transport(_)),
+            "redirect must be a transport failure, got {err:?}"
+        );
+        sink.verify().await;
     }
 
     #[tokio::test]

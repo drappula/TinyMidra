@@ -53,6 +53,11 @@ use crate::library;
 use crate::storage::vdf::{self, VdfValue};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Serializes the read-modify-write of `localconfig.vdf` so concurrent
+/// toggles of different apps cannot overwrite each other's changes.
+static LOCALCONFIG_LOCK: Mutex<()> = Mutex::new(());
 
 /// The launch-option token this toggle manages.
 const ONLINE_FIX_FLAG: &str = "-onlinefix";
@@ -209,6 +214,9 @@ pub fn set_enabled(steam_path: &Path, app_id: &str, enabled: bool) -> Result<(),
         "online-fix: setting app {app_id} enabled={enabled} under {}",
         steam_path.display()
     );
+    let _guard = LOCALCONFIG_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(cfg) = library::find_localconfig(steam_path) else {
         return Err(OnlineFixError::LocalConfigNotFound {
             steam_path: steam_path.to_path_buf(),
@@ -454,6 +462,43 @@ mod tests {
         // No loginusers.vdf at all -> no active user.
         fs::remove_file(root.join("config/loginusers.vdf")).unwrap();
         assert_eq!(active_steam_id3(&root), None);
+    }
+
+    #[test]
+    fn concurrent_toggles_of_different_apps_do_not_clobber_each_other() {
+        use std::sync::{Arc, Barrier};
+        let (_dir, root) = make_root();
+        write_loginusers(&root, &[(NEWER_ID64, "0", "200")]);
+        let cfg = write_localconfig(&root, "2222", &apps_text(""));
+        let apps = [
+            "400", "401", "402", "403", "404", "405", "406", "407", "408", "409", "410", "411",
+            "412", "413", "414", "415",
+        ];
+        let threads = apps.len();
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+        for app in apps {
+            let root = root.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                set_enabled(&root, app, true).unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        for app in apps {
+            assert!(
+                is_enabled(&root, app),
+                "app {app} flag lost to concurrent toggle"
+            );
+            assert_eq!(
+                launch_options(&cfg, app).as_deref(),
+                Some("-onlinefix"),
+                "app {app} LaunchOptions missing"
+            );
+        }
     }
 
     #[test]

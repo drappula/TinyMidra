@@ -47,66 +47,11 @@ impl Secrets {
     /// keyring, the file fallback is kept in sync (best effort).
     pub fn load_or_create(data_dir: &Path) -> std::io::Result<Self> {
         let entry = keyring_entry();
-
-        // (1) OS keyring.
-        match &entry {
-            Some(entry) => match entry.get_password() {
-                Ok(saved) => {
-                    if let Some(key) = decode_key(saved.as_bytes()) {
-                        if let Err(err) = save_key_to_file(data_dir, &key) {
-                            tracing::warn!(
-                                "secrets: could not sync keyring key to file fallback in {}: {err}",
-                                data_dir.display()
-                            );
-                        }
-                        return Ok(Self { key });
-                    }
-                    tracing::debug!("secrets: keyring key undecodable; trying file fallback");
-                }
-                Err(err) => {
-                    tracing::debug!("secrets: keyring lookup failed ({err}); trying file fallback");
-                }
-            },
-            None => {
-                tracing::debug!("secrets: OS keyring entry unavailable; trying file fallback");
-            }
-        }
-
-        // (2) File fallback.
-        let path = data_dir.join(KEY_FILE_NAME);
-        match std::fs::read(&path) {
-            Ok(raw) => {
-                if let Some(key) = decode_key(&raw) {
-                    return Ok(Self { key });
-                }
-                tracing::debug!(
-                    "secrets: key file {} undecodable; generating a new key",
-                    path.display()
-                );
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                // First run: no key file yet, generation below creates it.
-            }
-            Err(err) => {
-                tracing::debug!(
-                    "secrets: could not read key file {}: {err}; generating a new key",
-                    path.display()
-                );
-            }
-        }
-
-        // (3) Generate a new key and persist it to both stores.
-        tracing::debug!("secrets: generating new master key");
-        let generated = XSalsa20Poly1305::generate_key(&mut OsRng);
-        let mut key = [0u8; KEY_SIZE];
-        key.copy_from_slice(&generated);
-        save_key_to_file(data_dir, &key)?;
-        if let Some(entry) = &entry
-            && let Err(err) = entry.set_password(&STANDARD.encode(key))
-        {
-            tracing::debug!("secrets: could not store generated key in OS keyring: {err}");
-        }
-        Ok(Self { key })
+        let keyring_read = match &entry {
+            Some(entry) => entry.get_password(),
+            None => Err(keyring::Error::NoEntry),
+        };
+        load_or_create_with_keyring(data_dir, entry.as_ref(), keyring_read)
     }
 
     /// Encrypt `plaintext`, returning `nonce (24) || mac (16) || ciphertext`
@@ -137,6 +82,77 @@ impl Secrets {
     }
 }
 
+/// Resolve the master key from an already-attempted keyring read and the
+/// file fallback. Ambiguous keyring failures never overwrite keyring state:
+/// use a valid file fallback if present, otherwise fail rather than rotating
+/// the key and orphaning existing secrets.
+fn load_or_create_with_keyring(
+    data_dir: &Path,
+    entry: Option<&keyring::Entry>,
+    keyring_read: Result<String, keyring::Error>,
+) -> std::io::Result<Secrets> {
+    let mut may_generate = true;
+    match keyring_read {
+        Ok(saved) => match decode_key(saved.as_bytes()) {
+            Some(key) => {
+                if let Err(err) = save_key_to_file(data_dir, &key) {
+                    tracing::warn!(
+                        "secrets: could not sync keyring key to file fallback in {}: {err}",
+                        data_dir.display()
+                    );
+                }
+                return Ok(Secrets { key });
+            }
+            None => {
+                tracing::debug!("secrets: keyring key undecodable; trying file fallback");
+                may_generate = false;
+            }
+        },
+        Err(keyring::Error::NoEntry) => {
+            tracing::debug!("secrets: OS keyring entry missing; trying file fallback");
+        }
+        Err(err) => {
+            tracing::debug!("secrets: keyring lookup failed ({err}); trying file fallback");
+            may_generate = false;
+        }
+    }
+
+    let path = data_dir.join(KEY_FILE_NAME);
+    match std::fs::read(&path) {
+        Ok(raw) => {
+            if let Some(key) = decode_key(&raw) {
+                return Ok(Secrets { key });
+            }
+            tracing::debug!("secrets: key file {} undecodable", path.display());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // First run: no key file yet, generation below may create it.
+        }
+        Err(err) => {
+            tracing::debug!("secrets: could not read key file {}: {err}", path.display());
+            return Err(err);
+        }
+    }
+
+    if !may_generate {
+        return Err(std::io::Error::other(
+            "secret store unavailable and no usable master-key fallback",
+        ));
+    }
+
+    tracing::debug!("secrets: generating new master key");
+    let generated = XSalsa20Poly1305::generate_key(&mut OsRng);
+    let mut key = [0u8; KEY_SIZE];
+    key.copy_from_slice(&generated);
+    save_key_to_file(data_dir, &key)?;
+    if let Some(entry) = entry
+        && let Err(err) = entry.set_password(&STANDARD.encode(key))
+    {
+        tracing::debug!("secrets: could not store generated key in OS keyring: {err}");
+    }
+    Ok(Secrets { key })
+}
+
 /// Decode base64 key material into a 32-byte key. Invalid base64 or a wrong
 /// length is treated as a miss, like Python's `_load_key_from_file` returning
 /// `None` on any decode error.
@@ -146,9 +162,8 @@ fn decode_key(value: &[u8]) -> Option<[u8; KEY_SIZE]> {
 }
 
 fn save_key_to_file(data_dir: &Path, key: &[u8; KEY_SIZE]) -> std::io::Result<()> {
-    std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join(KEY_FILE_NAME);
-    std::fs::write(&path, STANDARD.encode(key))?;
+    crate::fs_atomic::write_atomic(&path, STANDARD.encode(key).as_bytes())?;
     apply_file_permissions(&path);
     Ok(())
 }
@@ -200,7 +215,7 @@ fn apply_file_permissions(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
-    use super::Secrets;
+    use super::{Secrets, keyring_entry, load_or_create_with_keyring};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use std::sync::Once;
 
@@ -238,6 +253,53 @@ mod tests {
         let s = Secrets::load_or_create(dir.path()).unwrap();
         assert!(dir.path().join(".sff_encryption_key").exists());
         assert_eq!(s.decrypt(&s.encrypt("x")).as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn keyring_read_error_does_not_overwrite_existing_keyring_entry() {
+        force_mock_keyring();
+        let dir = tempfile::tempdir().unwrap();
+        let entry = keyring_entry().unwrap();
+        let old_key = STANDARD.encode([9u8; 32]);
+        entry.set_password(&old_key).unwrap();
+
+        let result = load_or_create_with_keyring(
+            dir.path(),
+            Some(&entry),
+            Err(keyring::Error::PlatformFailure(Box::new(
+                std::io::Error::other("credential store locked"),
+            ))),
+        );
+
+        assert!(result.is_err(), "ambiguous keyring failure must not rotate");
+        assert_eq!(
+            entry.get_password().unwrap(),
+            old_key,
+            "existing keyring key must be preserved"
+        );
+        assert!(
+            !dir.path().join(".sff_encryption_key").exists(),
+            "no replacement file key should be generated"
+        );
+    }
+
+    #[test]
+    fn keyring_read_error_uses_valid_file_fallback() {
+        force_mock_keyring();
+        let dir = tempfile::tempdir().unwrap();
+        write_fixed_key_file(dir.path());
+        let entry = keyring_entry().unwrap();
+
+        let secrets = load_or_create_with_keyring(
+            dir.path(),
+            Some(&entry),
+            Err(keyring::Error::NoStorageAccess(Box::new(
+                std::io::Error::other("credential store unavailable"),
+            ))),
+        )
+        .unwrap();
+
+        assert_eq!(secrets.decrypt(&secrets.encrypt("x")).as_deref(), Some("x"));
     }
 
     #[test]

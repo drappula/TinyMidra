@@ -19,6 +19,13 @@
 //! Screen views, one module per screen. `state.rs` owns the `App`
 //! update loop and delegates each screen's rendering and message
 //! handling to its module here.
+
+/// NeoMidra's own Discord invite — the single definition shared by
+/// every Discord button/link (home corner button, fixes empty list,
+/// provider-flow DRM warning fallback). Provider Discords (Hubcap,
+/// Ryuu) have their own constants at their call sites.
+pub(crate) const DISCORD_URL: &str = "https://discord.gg/wCTTrPqJpb";
+
 pub mod fixes;
 pub mod home;
 pub mod key_guide;

@@ -103,7 +103,7 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// Manifest source names accepted by `sync_runtime_configuration`
 /// (the keys of Python's `CAPABILITIES` dict, in declaration order).
-const CAPABILITY_NAMES: [&str; 8] = [
+const CAPABILITY_NAMES: [&str; 7] = [
     "free",
     "luatools",
     "manifestdex",
@@ -111,7 +111,6 @@ const CAPABILITY_NAMES: [&str; 8] = [
     "wudrm",
     "hubcap",
     "ryuu",
-    "depotbox",
 ];
 
 const LEGACY_ARCHIVE_URL: &str = "https://manifest.luastools.xyz/m/{depotid}/{gid}";
@@ -378,7 +377,7 @@ fn merge_table(
     Ok(output)
 }
 
-/// Mirror of Python's `_keys`: read the three provider credentials from
+/// Mirror of Python's `_keys`: read the two provider credentials from
 /// settings (Ryuu falling back to the legacy slot), validating format.
 fn credential_values(settings: &Settings) -> Result<Vec<(String, String)>, SyncError> {
     fn validated(name: &str, value: String) -> Result<String, SyncError> {
@@ -401,14 +400,9 @@ fn credential_values(settings: &Settings) -> Result<Vec<(String, String)>, SyncE
         ryuu_premium = settings.get_secret(keys::RYUU_KEY).unwrap_or_default();
     }
     let ryuu_premium = validated("ryuu_premium_key", ryuu_premium)?;
-    let depotbox = validated(
-        "depotbox_api_key",
-        settings.get_secret(keys::DEPOTBOX_KEY).unwrap_or_default(),
-    )?;
     Ok(vec![
         ("hubcap_api_key".to_string(), hubcap),
         ("ryuu_premium_key".to_string(), ryuu_premium),
-        ("depotbox_api_key".to_string(), depotbox),
     ])
 }
 
@@ -736,18 +730,13 @@ mod tests {
         let values = vec![
             ("hubcap_api_key".to_string(), "hubcap-secret".to_string()),
             ("ryuu_premium_key".to_string(), "ryuu-secret".to_string()),
-            (
-                "depotbox_api_key".to_string(),
-                "depotbox-secret".to_string(),
-            ),
         ];
         let plaintext = build_plaintext(&values);
         assert_eq!(
             String::from_utf8(plaintext).unwrap(),
             "schema_version = 1\n\
              hubcap_api_key = \"hubcap-secret\"\n\
-             ryuu_premium_key = \"ryuu-secret\"\n\
-             depotbox_api_key = \"depotbox-secret\"\n"
+             ryuu_premium_key = \"ryuu-secret\"\n"
         );
     }
 
@@ -770,15 +759,13 @@ mod tests {
         let values = vec![
             ("hubcap_api_key".to_string(), "a\"b\\c".to_string()),
             ("ryuu_premium_key".to_string(), String::new()),
-            ("depotbox_api_key".to_string(), String::new()),
         ];
         let plaintext = build_plaintext(&values);
         assert_eq!(
             String::from_utf8(plaintext).unwrap(),
             "schema_version = 1\n\
              hubcap_api_key = \"a\\\"b\\\\c\"\n\
-             ryuu_premium_key = \"\"\n\
-             depotbox_api_key = \"\"\n"
+             ryuu_premium_key = \"\"\n"
         );
     }
 

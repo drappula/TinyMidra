@@ -23,7 +23,8 @@
 
 use crate::datasets::py_str_or;
 use crate::{
-    Availability, KeyVerdict, LuaBundle, ProviderError, bundle_from_zip_bytes, is_digit_str,
+    Availability, KeyVerdict, LuaBundle, MAX_BUNDLE_BYTES, MAX_JSON_BYTES, ProviderError,
+    bundle_from_zip_bytes, is_digit_str, read_body_capped,
 };
 use std::time::Duration;
 
@@ -123,33 +124,44 @@ impl HubcapClient<'_> {
                 tracing::debug!("hubcap rejected the key on status check for app {app_id}");
                 Availability::Unknown
             }
-            200 => match response.json::<serde_json::Value>().await {
-                Err(err) => {
-                    tracing::debug!(
-                        "hubcap status for app {app_id} unparseable ({err}); assuming current"
-                    );
-                    Availability::Current
-                }
-                Ok(data) => {
-                    let Some(object) = data.as_object() else {
+            200 => {
+                let body = match read_body_capped(response, MAX_JSON_BYTES).await {
+                    Ok(body) => body,
+                    Err(err) => {
                         tracing::debug!(
-                            "hubcap status for app {app_id} is not a JSON object; verdict unknown"
+                            "hubcap status for app {app_id} unreadable ({err}); assuming current"
                         );
-                        return Availability::Unknown;
-                    };
-                    let status = py_str_or(object.get("status")).to_lowercase();
-                    if ["not found", "missing", "unknown", "unavailable"]
-                        .iter()
-                        .any(|word| status.contains(word))
-                    {
-                        Availability::Missing
-                    } else if status.contains("outdated") {
-                        Availability::Outdated
-                    } else {
+                        return Availability::Current;
+                    }
+                };
+                match serde_json::from_slice::<serde_json::Value>(&body) {
+                    Err(err) => {
+                        tracing::debug!(
+                            "hubcap status for app {app_id} unparseable ({err}); assuming current"
+                        );
                         Availability::Current
                     }
+                    Ok(data) => {
+                        let Some(object) = data.as_object() else {
+                            tracing::debug!(
+                                "hubcap status for app {app_id} is not a JSON object; verdict unknown"
+                            );
+                            return Availability::Unknown;
+                        };
+                        let status = py_str_or(object.get("status")).to_lowercase();
+                        if ["not found", "missing", "unknown", "unavailable"]
+                            .iter()
+                            .any(|word| status.contains(word))
+                        {
+                            Availability::Missing
+                        } else if status.contains("outdated") {
+                            Availability::Outdated
+                        } else {
+                            Availability::Current
+                        }
+                    }
                 }
-            },
+            }
             other => {
                 tracing::debug!("hubcap status returned {other} for app {app_id}");
                 Availability::Unknown
@@ -217,11 +229,11 @@ impl HubcapClient<'_> {
         // Status deliberately ignored (see doc comment): the body
         // shape decides, exactly like `download_to_tempfile` +
         // `read_lua_from_zip` + the HTML detection in `get_hubcap`.
-        let bytes = match response.bytes().await {
+        let bytes = match read_body_capped(response, MAX_BUNDLE_BYTES).await {
             Ok(bytes) => bytes,
             Err(err) => {
                 tracing::debug!("hubcap manifest body read failed for app {app_id}: {err}");
-                return Err(ProviderError::Transport(err.to_string()));
+                return Err(ProviderError::Transport(err));
             }
         };
         match bundle_from_zip_bytes(&bytes) {
@@ -281,8 +293,8 @@ impl HubcapClient<'_> {
         }
         if code != 200 {
             tracing::debug!("hubcap stats pre-flight returned HTTP {code}");
-            let bytes = match response.bytes().await {
-                Ok(bytes) => bytes.to_vec(),
+            let bytes = match read_body_capped(response, MAX_JSON_BYTES).await {
+                Ok(bytes) => bytes,
                 Err(err) => {
                     tracing::debug!("hubcap stats error body unreadable: {err}");
                     Vec::new()
@@ -310,7 +322,16 @@ impl HubcapClient<'_> {
                 _ => format!("Hubcap Manifest API returned HTTP {code}"),
             }));
         }
-        let data: serde_json::Value = match response.json().await {
+        let body = match read_body_capped(response, MAX_JSON_BYTES).await {
+            Ok(body) => body,
+            Err(err) => {
+                tracing::debug!("hubcap stats response unreadable: {err}");
+                return Err(ProviderError::Transport(format!(
+                    "hubcap stats unparseable: {err}"
+                )));
+            }
+        };
+        let data: serde_json::Value = match serde_json::from_slice(&body) {
             Ok(data) => data,
             Err(err) => {
                 tracing::debug!("hubcap stats response unparseable: {err}");

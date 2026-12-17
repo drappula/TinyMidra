@@ -15,8 +15,8 @@ no Python, no PyQt, and no WebView runtime required.
 - **Search** the Steam store with live results, cover art, and DRM
   badges.
 - **Add games** through the provider cascade — Free, then Hubcap,
-  then Ryuu (DepotBox when it is the configured key) — including the
-  provider chooser, wrong/dead-key recovery, and DRM warnings. Games
+  then Ryuu — including the provider chooser, wrong/dead-key recovery,
+  and DRM warnings. Games
   it adds appear in Steam ready to download.
 - **LumaCore gate**: on a fresh Steam install with no LumaCore, the
   app offers to install it before search is available; with LumaCore
@@ -27,11 +27,12 @@ no Python, no PyQt, and no WebView runtime required.
 - **Fixes**: apply a community fix end-to-end (manifests, download,
   extraction) either automatically or from a file you supply, with
   clean cancellation.
-- **Settings**: app toggles plus Hubcap/Ryuu (and DepotBox) API keys
-  with guided key setup, verification, and removal.
-- Background helpers: the manifest preserver, provider dataset
-  refresh, and a check-and-notify update notice for new NeoMidra
-  releases (it never replaces the running binary itself).
+- **Settings**: app toggles plus Hubcap/Ryuu API keys with guided key
+  setup, verification, and removal.
+- Background helpers: the manifest preserver, store metadata (packed
+  embedded packs plus the local writable cache loaded once at startup),
+  and a check-and-notify update notice for new NeoMidra releases (it
+  never replaces the running binary itself).
 
 ## Building
 

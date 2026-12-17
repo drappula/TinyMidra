@@ -20,11 +20,11 @@
 //! `get_freelua` in `sff/lua/endpoints.py` (plus `_steamcmd_appinfo`,
 //! `_trionine_depotkeys` and `_seed_free_manifest` there).
 
-use crate::datasets::{Metadata, py_bool, py_str_or};
+use crate::datasets::{py_bool, py_str_or};
 use crate::manifest::has_manifest_magic;
 use crate::{
-    LuaBundle, ManifestFile, ProviderError, bundle_from_lua_text, bundle_from_zip_bytes,
-    is_digit_str,
+    LuaBundle, MAX_BUNDLE_BYTES, MAX_JSON_BYTES, MAX_SEED_BYTES, ManifestFile, ProviderError,
+    bundle_from_lua_text, bundle_from_zip_bytes, is_digit_str, read_body_capped,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -87,7 +87,6 @@ const MH_LUA_TIMEOUT: Duration = Duration::from_secs(8);
 /// `_seed_free_manifest` uses `bounded_get(url, timeout=20)` with
 /// the 64 MiB default cap (`sff/network/manifest_transport.py`).
 const SEED_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_SEED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Endpoint templates for the cascade; production uses the consts
 /// above, tests point them at a wiremock server.
@@ -118,10 +117,9 @@ impl Default for FreeluaEndpoints {
 /// `get_freelua` in `sff/lua/endpoints.py`.
 pub async fn fetch_bundle_free(
     http: &reqwest::Client,
-    metadata: &Metadata,
     app_id: &str,
 ) -> Result<LuaBundle, ProviderError> {
-    fetch_bundle_free_at(http, metadata, app_id, &FreeluaEndpoints::default()).await
+    fetch_bundle_free_at(http, app_id, &FreeluaEndpoints::default()).await
 }
 
 /// `fetch_bundle_free` against explicit endpoints (tests).
@@ -138,7 +136,6 @@ pub async fn fetch_bundle_free(
 /// outcome (the sources are independent GETs), less wasted traffic.
 pub(crate) async fn fetch_bundle_free_at(
     http: &reqwest::Client,
-    metadata: &Metadata,
     app_id: &str,
     endpoints: &FreeluaEndpoints,
 ) -> Result<LuaBundle, ProviderError> {
@@ -151,13 +148,13 @@ pub(crate) async fn fetch_bundle_free_at(
     tracing::debug!("freelua: starting free-provider cascade for app {app_id}");
 
     // Step 1: trionine-built Lua from steamcmd info + the depotkey
-    // dump, with Metadata filling depots the dump lacks. The dump
+    // dump (dump keys only; there is no fallback depot-key DB). The dump
     // is only fetched when steamcmd answered (Python fetches both
     // concurrently regardless; with no info there are no depots to
     // key, so the selection outcome is unchanged).
     if let Some(info) = fetch_steamcmd_info(http, &endpoints.steamcmd_template, app_id).await {
         let dump_keys = fetch_trionine_keys(http, &endpoints.trionine_keys_url).await;
-        if let Some((lua, pins)) = build_trionine_lua(&info, &dump_keys, metadata, app_id) {
+        if let Some((lua, pins)) = build_trionine_lua(&info, &dump_keys, app_id) {
             let mut bundle = bundle_from_lua_text(lua);
             bundle.manifests = seed_pins(http, endpoints, app_id, &pins).await;
             return Ok(bundle);
@@ -218,7 +215,14 @@ async fn fetch_steamcmd_info(
         );
         return None;
     }
-    let data: serde_json::Value = match response.json().await {
+    let body = match read_body_capped(response, MAX_JSON_BYTES).await {
+        Ok(body) => body,
+        Err(err) => {
+            tracing::debug!("freelua steamcmd info for {app_id} unreadable: {err}");
+            return None;
+        }
+    };
+    let data: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(data) => data,
         Err(err) => {
             tracing::debug!("freelua steamcmd info for {app_id} unparseable: {err}");
@@ -262,7 +266,14 @@ async fn fetch_trionine_keys(http: &reqwest::Client, url: &str) -> HashMap<Strin
         tracing::debug!("freelua trionine key dump returned {}", response.status());
         return HashMap::new();
     }
-    let data: serde_json::Value = match response.json().await {
+    let body = match read_body_capped(response, MAX_SEED_BYTES).await {
+        Ok(body) => body,
+        Err(err) => {
+            tracing::debug!("freelua trionine key dump unreadable: {err}");
+            return HashMap::new();
+        }
+    };
+    let data: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(data) => data,
         Err(err) => {
             tracing::debug!("freelua trionine key dump unparseable: {err}");
@@ -285,14 +296,13 @@ async fn fetch_trionine_keys(http: &reqwest::Client, url: &str) -> HashMap<Strin
 }
 
 /// `get_freelua` step 1 Lua assembly: keyless app line, one keyed
-/// line per steamcmd depot that has a key (dump first, Metadata DB
-/// fills gaps), a `setManifestid` pin when the depot's public gid is
+/// line per steamcmd depot that has a key in the Trionine dump, a
+/// `setManifestid` pin when the depot's public gid is
 /// a digit string, then keyless DLC stubs. `Some` only when at least
 /// one keyed line was emitted (Python's `',0,"'` count gate).
 fn build_trionine_lua(
     info: &serde_json::Map<String, serde_json::Value>,
     dump_keys: &HashMap<String, String>,
-    metadata: &Metadata,
     app_id: &str,
 ) -> Option<(String, Vec<(String, String)>)> {
     use serde_json::Value;
@@ -315,17 +325,7 @@ fn build_trionine_lua(
         .collect();
     depots.sort();
 
-    // Dump keys win; the local DB fills only depots the dump lacks.
-    let mut keys = dump_keys.clone();
-    if !depots.is_empty() && depots.iter().any(|d| !keys.contains_key(d)) {
-        for depot in &depots {
-            if !keys.contains_key(depot) {
-                if let Some(key) = metadata.depot_key_hex(depot) {
-                    keys.insert(depot.clone(), key);
-                }
-            }
-        }
-    }
+    let keys = dump_keys;
 
     let mut lines: Vec<String> = vec![format!("addappid({app_id})")];
     let mut pins: Vec<(String, String)> = Vec::new();
@@ -427,7 +427,7 @@ async fn fetch_revobd(http: &reqwest::Client, template: &str, app_id: &str) -> O
         tracing::debug!("freelua revobd returned {} for {app_id}", response.status());
         return None;
     }
-    let bytes = match response.bytes().await {
+    let bytes = match read_body_capped(response, MAX_BUNDLE_BYTES).await {
         Ok(bytes) => bytes,
         Err(err) => {
             tracing::debug!("freelua revobd body read failed for {app_id}: {err}");
@@ -476,13 +476,14 @@ async fn fetch_mh_lua_text(http: &reqwest::Client, template: &str, app_id: &str)
         );
         return None;
     }
-    let text = match response.text().await {
-        Ok(text) => text,
+    let bytes = match read_body_capped(response, MAX_JSON_BYTES).await {
+        Ok(bytes) => bytes,
         Err(err) => {
             tracing::debug!("freelua branch lua read failed for {app_id}: {err}");
             return None;
         }
     };
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     if text.trim_start().starts_with("addappid") {
         Some(text)
     } else {
@@ -533,8 +534,8 @@ pub(crate) async fn seed_pins(
                 );
                 continue;
             }
-            let bytes = match response.bytes().await {
-                Ok(bytes) => bytes.to_vec(),
+            let bytes = match read_body_capped(response, MAX_SEED_BYTES).await {
+                Ok(bytes) => bytes,
                 Err(err) => {
                     tracing::debug!("freelua seed body read failed for {url}: {err}");
                     continue;
@@ -575,25 +576,47 @@ pub(crate) async fn seed_pins(
 /// (`identity.py::validate_manifest`) is still narrowed out here
 /// pending Tasks 11b/20 — seeding stays best-effort.
 fn decode_seeded_manifest(raw: &[u8], depot_id: &str, gid: &str) -> Option<Vec<u8>> {
+    use crate::{MAX_EXPANDED_BYTES, MAX_MEMBERS, check_bundle_member};
+    use std::collections::HashSet;
     use std::io::Read;
 
     if has_manifest_magic(raw) {
         return Some(raw.to_vec());
     }
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(raw)).ok()?;
+    if archive.is_empty() || archive.len() > MAX_MEMBERS {
+        return None;
+    }
     let expected = format!("{depot_id}_{gid}.manifest");
     let mut named: Option<Vec<u8>> = None;
     let mut sole: Option<Vec<u8>> = None;
     let mut member_count = 0usize;
+    let mut seen_names = HashSet::new();
+    let mut total_declared: u64 = 0;
+    let mut total_actual: u64 = 0;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).ok()?;
+        let name = entry.name().to_string();
+        check_bundle_member(
+            &name,
+            entry.encrypted(),
+            entry.is_symlink(),
+            entry.compression(),
+            entry.compressed_size(),
+            &mut seen_names,
+        )
+        .ok()?;
+        if entry.size() > MAX_SEED_BYTES as u64 {
+            return None;
+        }
+        total_declared = total_declared.saturating_add(entry.size());
+        if total_declared > MAX_EXPANDED_BYTES {
+            return None;
+        }
         if entry.is_dir() {
             continue;
         }
         member_count += 1;
-        if entry.size() > MAX_SEED_BYTES as u64 {
-            return None;
-        }
         let mut data = Vec::new();
         entry
             .by_ref()
@@ -603,8 +626,11 @@ fn decode_seeded_manifest(raw: &[u8], depot_id: &str, gid: &str) -> Option<Vec<u
         if data.len() > MAX_SEED_BYTES {
             return None;
         };
-        if entry
-            .name()
+        total_actual = total_actual.saturating_add(data.len() as u64);
+        if total_actual > MAX_EXPANDED_BYTES {
+            return None;
+        }
+        if name
             .rsplit('/')
             .next()
             .is_some_and(|file_name| file_name == expected)
@@ -720,23 +746,6 @@ mod tests {
         }
     }
 
-    fn metadata_with_depot_keys(entries: &[(&str, &str)]) -> (tempfile::TempDir, Metadata) {
-        let dir = tempfile::tempdir().unwrap();
-        let cache_dir = dir.path().join("store_metadata");
-        std::fs::create_dir_all(&cache_dir).unwrap();
-        let body: Vec<String> = entries
-            .iter()
-            .map(|(id, key)| format!("\"{id}\": \"{key}\""))
-            .collect();
-        std::fs::write(
-            cache_dir.join("fallback_depotkeys.json"),
-            format!("{{{}}}", body.join(", ")),
-        )
-        .unwrap();
-        let md = Metadata::load(dir.path());
-        (dir, md)
-    }
-
     fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut buf = Vec::new();
         {
@@ -759,16 +768,13 @@ mod tests {
 
     /// Brief test 1 intent, against the actual Python cascade:
     /// first source (trionine-built Lua from steamcmd info + depotkey
-    /// dump, Metadata filling gaps) wins and later sources are not
+    /// dump) wins and later sources are not
     /// called at all; seeded pinned manifests come from the first
     /// mirror that answers with valid bytes.
     #[tokio::test]
     async fn free_cascade_built_lua_first_then_short_circuits() {
         let dump_key = "a".repeat(64);
         let db_key_442 = "b".repeat(64);
-        let db_key_441_shadow = "9".repeat(64);
-        let (dir, metadata) =
-            metadata_with_depot_keys(&[("441", &db_key_441_shadow), ("442", &db_key_442)]);
 
         let server = MockServer::start().await;
         let info = r#"{"status":"success","data":{"440":{
@@ -789,7 +795,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/depotkeys.json"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "441": dump_key
+                "441": dump_key, "442": db_key_442
             })))
             .expect(1)
             .mount(&server)
@@ -831,12 +837,12 @@ mod tests {
             .await;
 
         let http = reqwest::Client::new();
-        let bundle = fetch_bundle_free_at(&http, &metadata, APP_ID, &endpoints(&server))
+        let bundle = fetch_bundle_free_at(&http, APP_ID, &endpoints(&server))
             .await
             .expect("built lua wins");
 
         // Exact `get_freelua` step-1 shape: keyless app line, keyed
-        // depot lines (dump wins for 441, Metadata DB fills 442),
+        // depot lines (441 and 442 from the dump),
         // pins only for digit gids, DLC stubs skipping the app id
         // itself and real depots.
         let expected = format!(
@@ -857,16 +863,13 @@ mod tests {
         assert_eq!(bundle.manifests[1].name, "442_222.manifest");
         assert_eq!(bundle.manifests[1].bytes, seed_442);
         server.verify().await;
-        drop(dir);
     }
 
-    /// Brief test 3 intent: with an empty trionine dump the Lua is
-    /// generated from Metadata depot keys alone.
+    /// No fallback depot-key DB: with an empty Trionine dump, step 1
+    /// builds no keyed line and is unusable, so the cascade falls
+    /// through every later source and reports SourceEmpty.
     #[tokio::test]
-    async fn free_bundle_lua_generated_with_depotkeys_from_db() {
-        let db_key = "d".repeat(64);
-        let (_dir, metadata) = metadata_with_depot_keys(&[("441", &db_key)]);
-
+    async fn empty_dump_without_fallback_db_is_source_empty() {
         let server = MockServer::start().await;
         let info = r#"{"status":"success","data":{"440":{
             "depots":{"441":{"manifests":{"public":{"gid":"111"}}}}
@@ -884,24 +887,33 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/s0/441_111.manifest"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(magic_bytes(0x33)))
+            .and(path("/440.zip"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/mh0/440/440.lua"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/mh1/440/440.lua"))
+            .respond_with(ResponseTemplate::new(404))
             .expect(1)
             .mount(&server)
             .await;
 
         let http = reqwest::Client::new();
-        let bundle = fetch_bundle_free_at(&http, &metadata, APP_ID, &endpoints(&server))
+        let err = fetch_bundle_free_at(&http, APP_ID, &endpoints(&server))
             .await
-            .expect("db keys build the lua");
-
-        assert_eq!(
-            bundle.lua,
-            format!("addappid(440)\naddappid(441,0,\"{db_key}\")\nsetManifestid(441,\"111\")\n")
+            .err()
+            .expect("empty dump must not build a lua");
+        assert!(
+            matches!(err, ProviderError::SourceEmpty),
+            "expected SourceEmpty, got {err:?}"
         );
-        assert_eq!(bundle.depot_keys.get("441"), Some(&[0xdd; 32]));
-        assert_eq!(bundle.manifests.len(), 1);
-        assert_eq!(bundle.manifests[0].name, "441_111.manifest");
         server.verify().await;
     }
 
@@ -952,9 +964,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let metadata = Metadata::default();
         let http = reqwest::Client::new();
-        let bundle = fetch_bundle_free_at(&http, &metadata, APP_ID, &endpoints(&server))
+        let bundle = fetch_bundle_free_at(&http, APP_ID, &endpoints(&server))
             .await
             .expect("ManifestHub3 lua wins after fallthrough");
 
@@ -1005,9 +1016,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let metadata = Metadata::default();
         let http = reqwest::Client::new();
-        let bundle = fetch_bundle_free_at(&http, &metadata, APP_ID, &endpoints(&server))
+        let bundle = fetch_bundle_free_at(&http, APP_ID, &endpoints(&server))
             .await
             .expect("revobd zip bundle parses");
         assert_eq!(bundle.lua, lua);
@@ -1050,7 +1060,7 @@ mod tests {
             .await;
 
         let http = reqwest::Client::new();
-        let bundle = fetch_bundle_free_at(&http, &metadata, APP_ID, &endpoints(&server))
+        let bundle = fetch_bundle_free_at(&http, APP_ID, &endpoints(&server))
             .await
             .expect("falls through to ManifestHub lua");
         assert_eq!(bundle.lua, mh_lua);
@@ -1095,9 +1105,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let metadata = Metadata::default();
         let http = reqwest::Client::new();
-        let err = fetch_bundle_free_at(&http, &metadata, APP_ID, &endpoints(&server))
+        let err = fetch_bundle_free_at(&http, APP_ID, &endpoints(&server))
             .await
             .err()
             .expect("all-miss must fail");
@@ -1117,9 +1126,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let metadata = Metadata::default();
         let http = reqwest::Client::new();
-        let err = fetch_bundle_free_at(&http, &metadata, "abc", &endpoints(&server))
+        let err = fetch_bundle_free_at(&http, "abc", &endpoints(&server))
             .await
             .err()
             .expect("invalid app id must fail");

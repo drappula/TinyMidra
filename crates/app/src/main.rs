@@ -22,8 +22,12 @@
 //! settings and Steam discovery, the window, and finally the tray. The
 //! Steam-path gate itself lives in the first-run screen (`state.rs`);
 //! the boot-time background jobs (LumaCore check/gate, key probe,
-//! self-update check, dataset refresh, prewarm, preserver) run from
-//! `WindowOpened` via `startup.rs`.
+//! self-update check, store-metadata cache load, prewarm, preserver)
+//! run from `WindowOpened` via `startup.rs`.
+
+// GUI subsystem: no console window beside the app window (all output
+// goes to debug.log / crash.log in the data dir).
+#![windows_subsystem = "windows"]
 
 mod cover;
 mod screens;
@@ -38,6 +42,18 @@ use state::App;
 use std::path::{Path, PathBuf};
 
 fn main() -> iced::Result {
+    // RAM: wgpu defaults to `Backends::all()`, which initializes every
+    // backend stack (DX12 + Vulkan + GL). On Windows that pulls in the
+    // Vulkan ICD and any implicit layers plus OpenGL just to pick DX12,
+    // measured ~24 MB working set / ~30 MB private bytes here. Pin the
+    // instance to DX12 unless the user explicitly overrides the backend.
+    // SAFETY: no threads exist yet (first statement in `main`).
+    #[cfg(windows)]
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        unsafe {
+            std::env::set_var("WGPU_BACKEND", "dx12");
+        }
+    }
     let dir = data_dir();
     // The non-blocking writer's guard flushes/joins on drop at process
     // end; keep it bound for the whole run.
@@ -53,23 +69,22 @@ fn main() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
         .title("NeoMidra")
         .window(window_settings())
-        // Montserrat (embedded from assets/fonts): the requested
-        // family for all text, pinned as the default font with
-        // its three static weights loaded into the font db.
+        // Segoe UI: Windows' inbox UI font, resolved from system
+        // fonts by the text stack's font db (Regular/Semibold/Bold
+        // faces ship with Windows), so no font files are embedded.
         .default_font(iced::Font {
-            family: iced::font::Family::Name("Montserrat"),
+            family: iced::font::Family::Name("Segoe UI"),
             ..iced::Font::default()
         })
-        .font(include_bytes!("../../../assets/fonts/Montserrat-Regular.ttf").as_slice())
-        .font(include_bytes!("../../../assets/fonts/Montserrat-SemiBold.ttf").as_slice())
-        .font(include_bytes!("../../../assets/fonts/Montserrat-Bold.ttf").as_slice())
         .theme(theme::SimpleTheme::theme())
         .subscription(App::subscription)
         .run()
 }
 
 /// Window defaults from Python's `SFFMainWindow`: 1020x780, minimum
-/// 960x700. `exit_on_close_request` is off so the app decides between
+/// 960x700, always launched maximized (the WindowOpened handler
+/// re-asserts maximize so a saved smaller geometry cannot shrink it).
+/// `exit_on_close_request` is off so the app decides between
 /// hide-to-tray and quit itself (see `state::App::update`).
 fn window_settings() -> iced::window::Settings {
     let icon = match iced::window::icon::from_file_data(tray::ICON_PNG, None) {
@@ -81,9 +96,15 @@ fn window_settings() -> iced::window::Settings {
     };
     iced::window::Settings {
         size: iced::Size::new(1020.0, 780.0),
+        maximized: true,
         min_size: Some(iced::Size::new(960.0, 700.0)),
         position: iced::window::Position::Centered,
         icon,
+        // Start hidden: the window otherwise flashes at a tiny
+        // 16x16 placeholder rect while the GPU renderer initializes
+        // (~300ms), then pops maximized. `WindowOpened` maximizes
+        // and only then shows it (see startup::window_opened).
+        visible: false,
         exit_on_close_request: false,
         ..iced::window::Settings::default()
     }

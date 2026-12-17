@@ -31,6 +31,7 @@
 //! see `focus_ring`).
 
 use crate::cover;
+use crate::screens::DISCORD_URL;
 use crate::screens::fixes as fixes_screen;
 use crate::screens::key_guide;
 use crate::screens::library as library_screen;
@@ -69,9 +70,6 @@ pub(crate) const SHELL_WIDTH: f32 = 640.0;
 /// Dropdown cap height (`max-height: min(52vh, 460px)`); the vh half
 /// comes from the tracked window size (see `dropdown_cap`).
 const DROPDOWN_MAX_HEIGHT: f32 = 460.0;
-/// Discord corner button target (Python's `simple-discord` handler).
-const DISCORD_URL: &str = "https://discord.gg/steamidra";
-
 /// Whether `query` takes the resolve path first: digits only, at most
 /// 10 of them, trimmed — the guard in Python's
 /// `_appid_search_result` (`query.isdigit() and len(query) <= 10`).
@@ -771,7 +769,7 @@ pub(crate) fn activate_focused(app: &mut App) -> Task<Message> {
         }
         FocusTarget::LibraryCancel => library_screen::cancel_pressed(app),
         FocusTarget::FixesRow(app_id) => fixes_screen::game_clicked(app, app_id),
-        FocusTarget::FixesDiscord => open_url(fixes_screen::DISCORD_URL),
+        FocusTarget::FixesDiscord => open_url(DISCORD_URL),
         FocusTarget::FixesOpenSteam => fixes_screen::open_steam_clicked(app),
         FocusTarget::FixesOpenPage => fixes_screen::open_page_clicked(app),
         FocusTarget::FixesPickFile => fixes_screen::pick_file_clicked(app),
@@ -830,11 +828,7 @@ const SEARCH_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2
 const DISCORD_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='#98a4ac'><path d='M20.32 4.37a19.8 19.8 0 00-4.89-1.52.07.07 0 00-.08.04c-.21.38-.44.87-.61 1.25a18.3 18.3 0 00-5.49 0 12.6 12.6 0 00-.61-1.25.08.08 0 00-.08-.04 19.7 19.7 0 00-4.89 1.52.07.07 0 00-.08-.04C.53 9.05-.32 13.58.1 18.06a.08.08 0 00.03.06 19.9 19.9 0 006 3.03.08.08 0 00.08-.03c.46-.63.87-1.3 1.23-1.99a.08.08 0 00-.04-.11c-.65-.25-1.28-.55-1.88-.89a.08.08 0 01-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 01.08-.01 14.2 14.2 0 0012.06 0 .07.07 0 01.08.01c.12.1.24.2.37.29a.08.08 0 01-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 00-.04.11c.36.7.77 1.36 1.22 1.99a.08.08 0 00.09.03 19.8 19.8 0 006-3.03.08.08 0 00.03-.06c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 00-.03-.03zM8.02 15.33c-1.18 0-2.16-1.09-2.16-2.42s.96-2.42 2.16-2.42c1.21 0 2.18 1.1 2.16 2.42 0 1.33-.96 2.42-2.16 2.42zm7.97 0c-1.18 0-2.15-1.09-2.15-2.42s.95-2.42 2.15-2.42c1.21 0 2.18 1.1 2.16 2.42 0 1.33-.95 2.42-2.16 2.42z'/></svg>";
 const LIBRARY_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.5'><path d='M4 4v16M8 7v13M12 4v16M16 6l4 14'/></svg>";
 const FIXES_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.5'><path d='M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z'/></svg>";
-// Polygonal cog: the Feather gear path's dense small arcs melt
-// into a blob under resvg's flattening at 20px; straight teeth
-// at the same silhouette stay crisp (the CSS gear is the same
-// 8-tooth cog with a hollow center).
-const SETTINGS_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.5'><circle cx='12' cy='12' r='3'/><path d='M21.2 12L19 14.9L18.5 18.5L14.9 19L12 21.2L9 19L5.5 18.5L5 14.9L2.8 12L5 9.1L5.5 5.5L9 5L12 2.8L14.9 5L18.5 5.5L19 9.1Z'/></svg>";
+const SETTINGS_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='3'/><path d='M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.6 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z'/></svg>";
 const TRASH_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'><path d='M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14'/></svg>";
 const LINK_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'><path d='M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71'/><path d='M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71'/></svg>";
 const CHEVRON_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#98a4ac' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='M9 6l6 6-6 6'/></svg>";
@@ -939,7 +933,7 @@ pub(crate) fn spinner(size: f32) -> Element<'static, Message> {
                 }
                 let svg = format!(
                     "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>\
-                     <circle cx='12' cy='12' r='10' stroke='rgba(150,168,180,0.16)' stroke-width='2'/>\
+                     <circle cx='12' cy='12' r='10' stroke='rgba(150,168,180,0.058)' stroke-width='2'/>\
                      <path d='{points}' stroke='#f2c88a' stroke-width='2' stroke-linecap='round'/></svg>"
                 );
                 svg::Handle::from_memory(svg.into_bytes())
@@ -993,8 +987,9 @@ pub(crate) fn faint_separator() -> Element<'static, Message> {
         .width(Length::Fill)
         .height(1.0)
         .style(move |_theme: &iced::Theme| container::Style {
-            background: Some(iced::Background::Color(Color::from_rgba(
-                1.0, 1.0, 1.0, 0.055,
+            background: Some(iced::Background::Color(theme::white_blend_over(
+                0.055,
+                theme::card_bg(),
             ))),
             ..container::Style::default()
         })
@@ -1090,8 +1085,8 @@ pub(crate) fn slim_scrollbar_style(
             is_vertical_scrollbar_hovered: true,
             ..
         } => theme::palette().accent,
-        Status::Active { .. } => Color::from_rgba(1.0, 1.0, 1.0, 0.16),
-        _ => Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+        Status::Active { .. } => theme::white_blend_over(0.16, theme::window_bg()),
+        _ => theme::white_blend_over(0.18, theme::window_bg()),
     };
     let rail = Rail {
         background: None,
@@ -1110,25 +1105,26 @@ pub(crate) fn slim_scrollbar_style(
     style
 }
 
-/// Convert a captured wheel delta to a smooth-scroll offset
+/// Convert a captured wheel delta to a pending smooth-scroll
 /// delta (the native scrollable's own factors: lines × 60px,
 /// pixels raw, both negated into offset space).
-pub(crate) fn smooth_wheel_message(id: &'static str, delta: iced::mouse::ScrollDelta) -> Message {
+pub(crate) fn wheel_pending_message(id: &'static str, delta: iced::mouse::ScrollDelta) -> Message {
     let dy = match delta {
         iced::mouse::ScrollDelta::Lines { y, .. } => -y * 60.0,
         iced::mouse::ScrollDelta::Pixels { y, .. } => -y,
     };
-    Message::SmoothWheel(id.to_string(), dy)
+    Message::ScrollPending(id.to_string(), dy)
 }
 
-/// A scrollable's native viewport report, for smooth-scroll sync.
-pub(crate) fn scroll_view_message(
+/// A scrollable's native viewport report: the bounds the
+/// smooth-scroll pending clamp needs (offset and overflow).
+pub(crate) fn scroll_bounds_message(
     id: &'static str,
     viewport: iced::widget::scrollable::Viewport,
 ) -> Message {
     let offset = viewport.absolute_offset();
     let max_y = (viewport.content_bounds().height - viewport.bounds().height).max(0.0);
-    Message::ScrollViewChanged(id.to_string(), offset.y, max_y)
+    Message::ScrollBounds(id.to_string(), offset.y, max_y)
 }
 
 pub fn view(app: &App) -> Element<'_, Message> {
@@ -1198,12 +1194,19 @@ fn search_field(app: &App) -> Element<'_, Message> {
             let (background, border_color) = match status {
                 text_input::Status::Focused { .. } => (
                     p.surface_solid_hover,
-                    Color::from_rgba(242.0 / 255.0, 200.0 / 255.0, 138.0 / 255.0, 0.55),
+                    theme::blend_over(
+                        Color::from_rgba(242.0 / 255.0, 200.0 / 255.0, 138.0 / 255.0, 0.55),
+                        theme::window_bg(),
+                    ),
                 ),
-                text_input::Status::Hovered => {
-                    (p.surface_solid, Color::from_rgba(1.0, 1.0, 1.0, 0.16))
-                }
-                _ => (p.surface_solid, Color::from_rgba(1.0, 1.0, 1.0, 0.09)),
+                text_input::Status::Hovered => (
+                    p.surface_solid,
+                    theme::white_blend_over(0.16, theme::window_bg()),
+                ),
+                _ => (
+                    p.surface_solid,
+                    theme::white_blend_over(0.09, theme::window_bg()),
+                ),
             };
             text_input::Style {
                 background: iced::Background::Color(background),
@@ -1429,13 +1432,13 @@ fn dropdown_content(app: &App) -> Element<'_, Message> {
         mouse_area(
             scrollable(boxed)
                 .id("dropdown-scroll")
-                .on_scroll(|vp| scroll_view_message("dropdown-scroll", vp))
+                .on_scroll(|vp| scroll_bounds_message("dropdown-scroll", vp))
                 .direction(slim_scrollbars())
                 .style(slim_scrollbar_style)
                 .height(Length::Fixed(cap))
                 .width(Length::Fill),
         )
-        .on_scroll(|delta| smooth_wheel_message("dropdown-scroll", delta))
+        .on_scroll(|delta| wheel_pending_message("dropdown-scroll", delta))
         .into()
     } else {
         boxed.into()
@@ -1489,11 +1492,12 @@ fn result_row<'a>(app: &'a App, result: &SearchResult) -> Element<'a, Message> {
             .height(32.0)
             .clip(true)
             .style(move |_theme: &iced::Theme| container::Style {
-                background: Some(iced::Background::Color(Color::from_rgba(
-                    1.0, 1.0, 1.0, 0.05,
+                background: Some(iced::Background::Color(theme::white_blend_over(
+                    0.05,
+                    theme::card_bg(),
                 ))),
                 border: iced::Border {
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+                    color: theme::white_blend_over(0.10, theme::card_bg()),
                     width: 1.0,
                     radius: 4.0.into(),
                 },
@@ -1575,7 +1579,7 @@ fn result_row<'a>(app: &'a App, result: &SearchResult) -> Element<'a, Message> {
                         background: Some(iced::Background::Color(if hovered {
                             p.danger
                         } else {
-                            Color::from_rgba(1.0, 77.0 / 255.0, 79.0 / 255.0, 0.12)
+                            p.danger_soft
                         })),
                         border: focus_ring(
                             remove_focused,
@@ -1626,8 +1630,9 @@ fn result_row<'a>(app: &'a App, result: &SearchResult) -> Element<'a, Message> {
         .height(Length::Fixed(54.0))
         .center_y(Length::Fixed(54.0))
         .style(move |_theme: &iced::Theme| container::Style {
-            background: row_hovered.then_some(iced::Background::Color(Color::from_rgba(
-                1.0, 1.0, 1.0, 0.06,
+            background: row_hovered.then_some(iced::Background::Color(theme::white_blend_over(
+                0.06,
+                theme::card_bg(),
             ))),
             border: focus_ring(
                 row_focused,
@@ -1719,9 +1724,9 @@ fn corner_button(
             // border, soft lift shadow; hover lightens both.
             let hovered = is_hovered(status);
             let background = if hovered {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+                theme::white_blend_over(0.10, theme::window_bg())
             } else {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                theme::white_blend_over(0.08, theme::window_bg())
             };
             button::Style {
                 background: Some(iced::Background::Color(background)),
@@ -1731,7 +1736,7 @@ fn corner_button(
                         color: if hovered {
                             p.accent
                         } else {
-                            Color::from_rgba(1.0, 1.0, 1.0, 0.22)
+                            theme::white_blend_over(0.22, theme::window_bg())
                         },
                         width: 1.0,
                         radius: 22.0.into(),
@@ -1921,7 +1926,7 @@ fn remove_confirm_body<'a>(
     let yes_focused = app.focus_target == Some(FocusTarget::RemoveYes);
     let yes: Element<'static, Message> = {
         let p = theme::palette();
-        button(text("Yes, remove it").size(14))
+        button(text("Yes, remove it").size(14).align_y(Alignment::Center))
             .on_press(Message::RemoveConfirmed)
             .padding(Padding {
                 top: 6.0,
@@ -2032,7 +2037,7 @@ fn remove_choice(
                 focused,
                 iced::Border {
                     color: if hovered {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                        theme::white_blend_over(0.18, theme::window_bg())
                     } else {
                         Color::TRANSPARENT
                     },
@@ -2069,7 +2074,7 @@ pub(crate) fn secondary_button(
     focused: bool,
 ) -> Element<'static, Message> {
     let p = theme::palette();
-    button(text(label.into()).size(14))
+    button(text(label.into()).size(14).align_y(Alignment::Center))
         .on_press(message)
         .padding(Padding {
             top: 6.0,

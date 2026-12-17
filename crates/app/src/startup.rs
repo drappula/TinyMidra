@@ -29,12 +29,13 @@
 //! * the LumaCore version check (drives the home gate), the 3 s-delayed
 //!   provider key probe, the 8 s-delayed pattern-cache prewarm, the
 //!   Steam search warmup, the self-update check (gated on
-//!   `auto_update_check`, default ON), and the provider dataset
-//!   refresh (now, then every 10 min from the subscription tick);
-//! * window geometry restore at open and save on close (the Rust
-//!   `window_geometry` value is this app's own `x,y,w,h` encoding —
-//!   Python's Qt QByteArray hex cannot be replayed by iced, so a
-//!   foreign value simply fails to parse and the defaults stand).
+//!   `auto_update_check`, default ON), and the store-metadata cache
+//!   overlay load (background, skipped when no cache files exist;
+//!   packed embedded metadata is live from the first frame);
+//! * always launching maximized, and saving window geometry on
+//!   close (the Rust `window_geometry` value is this app's own
+//!   `x,y,w,h` encoding; it is recorded for compatibility but not
+//!   restored as a size — restoring it would un-maximize the window).
 //!
 //! Every settings-touching job loads a fresh `Settings` from the data
 //! dir inside its task (the bridge pattern: Python reads the global
@@ -51,12 +52,11 @@ use neomidra_core::preserver;
 use neomidra_core::settings::{Settings, data_dir, keys};
 use neomidra_core::update_pins::{ensure_helper_installed, migrate_override_format};
 use neomidra_providers::datasets;
-use neomidra_providers::depotbox::DepotBoxClient;
 use neomidra_providers::hubcap::HubcapClient;
 use neomidra_providers::probe::probe_keys;
 use neomidra_providers::ryuu::RyuuClient;
 use neomidra_providers::steam_search;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Tray creation retry cadence in `TrayPoll` ticks: the poll runs
 /// every 200 ms (`state::TRAY_POLL_INTERVAL`), so 15 ticks = Python's
@@ -65,9 +65,6 @@ pub(crate) const TRAY_RETRY_POLLS: u32 = 15;
 /// Tray creation attempts after the initial one: 100 × 3 s = Python's
 /// 5 min retry budget (`_RETRY_TIMEOUT_MS`).
 pub(crate) const TRAY_RETRY_MAX_ATTEMPTS: u32 = 100;
-/// Provider dataset refresh cadence (the bridge's 10 min
-/// `_provider_cache_timer`).
-pub(crate) const DATASET_REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Provider key probe delay after launch (`QTimer.singleShot(3000,
 /// ...)` in the bridge).
 const PROBE_DELAY: Duration = Duration::from_secs(3);
@@ -77,6 +74,12 @@ const PREWARM_DELAY: Duration = Duration::from_secs(8);
 /// Self-update check endpoint. Python's `Updater._LATEST_URL` points
 /// at the Python repo; the Rust port checks its own releases (brief).
 const SELF_UPDATE_URL: &str = "https://api.github.com/repos/drappula/NeoMidra-rs/releases/latest";
+/// Human-facing releases page: the fallback notice target and the
+/// only link prefix accepted from the API's `html_url`.
+const RELEASES_URL: &str = "https://github.com/drappula/NeoMidra-rs/releases/latest";
+const UPDATE_URL_PREFIX: &str = "https://github.com/drappula/NeoMidra-rs/";
+/// Self-update request budget; the shared client has no global timeout.
+const SELF_UPDATE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A newer NeoMidra release found by the startup self-update check.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +141,9 @@ pub(crate) fn is_newer_tag(remote_tag: &str, current: &str) -> bool {
 /// empty (position unknown at save time). Anything else — including a
 /// Python-era Qt geometry hex string — is `None`, and the window
 /// defaults (1020×780, centred) stand, like Python's resize fallback.
+/// Test-only now: production launches always maximize instead of
+/// restoring the saved size.
+#[cfg(test)]
 fn parse_geometry(raw: &str) -> Option<(Option<Point>, Size)> {
     let mut fields = raw.split(',').map(str::trim);
     let x_raw = fields.next()?;
@@ -178,7 +184,7 @@ fn format_geometry(position: Option<Point>, size: Size) -> String {
 /// failures like Python's closeEvent try/except. The write merges
 /// onto a fresh load of the on-disk map instead of saving `App`'s
 /// in-memory settings: background tasks (LumaCore check stamps,
-/// probe dead-flags, dataset attempt stamps) persist through their
+/// probe dead-flags) persist through their
 /// own fresh instances, and writing the possibly-stale in-memory map
 /// here would clobber those stamps. On success the in-memory key is
 /// synced too (no write), so later reads in this session agree.
@@ -354,41 +360,37 @@ pub(crate) fn position_fetched(app: &mut App, position: Option<Point>) -> Task<M
 
 // ── Startup jobs ────────────────────────────────────────────────────
 
-/// `WindowOpened`: record the id, try the tray once, restore saved
-/// geometry, and kick the once-only startup jobs (plus the
-/// Steam-dependent subset when the path is already known).
+/// `WindowOpened`: record the id, try the tray once, maximize the
+/// window (always launch fullscreen-sized: the saved geometry is
+/// still recorded on close, but restoring its size here would
+/// un-maximize the window, so it is deliberately not applied), and
+/// kick the once-only startup jobs (plus the Steam-dependent subset
+/// when the path is already known).
 pub(crate) fn window_opened(app: &mut App, id: window::Id) -> Task<Message> {
     app.window_id = Some(id);
-    app.window_visible = true;
     if app.tray.is_none() {
         try_create_tray(app);
     }
     // Batch, never chain: the job groups must run concurrently (a
-    // slow dataset fetch must not serialize the LumaCore check
-    // behind it — observed in the GUI smoke).
-    let mut tasks = vec![background_jobs(app), steam_ready_jobs(app)];
-    if let Some(raw) = app.settings.get_string(keys::WINDOW_GEOMETRY) {
-        match parse_geometry(&raw) {
-            Some((position, size)) => {
-                tracing::debug!("restoring saved window geometry: {raw}");
-                tasks.push(window::resize::<Message>(id, size));
-                if let Some(point) = position {
-                    tasks.push(window::move_to::<Message>(id, point));
-                }
-            }
-            None => {
-                // Includes Python-era Qt geometry values: the
-                // defaults stand, like Python's resize fallback.
-                tracing::debug!("saved window_geometry not understood ({raw:?}); using defaults");
-            }
-        }
-    }
+    // slow metadata cache load must not serialize the LumaCore check
+    // behind it — observed in the GUI smoke). The window starts
+    // hidden (see `window_settings`) so its creation flash — a
+    // 16x16 placeholder rect while the GPU renderer initializes —
+    // is never seen; the activation poll shows it once maximized
+    // and past renderer init (see the `ActivationPoll` arm).
+    app.window_opened_at = Some(Instant::now());
+    app.window_visible = false;
+    let tasks = vec![
+        background_jobs(app),
+        steam_ready_jobs(app),
+        window::maximize::<Message>(id, true),
+    ];
     Task::batch(tasks)
 }
 
 /// The path-independent jobs, spawned once: search warmup, the key
-/// probe (3 s), the self-update check (when enabled), the dataset
-/// refresh (now; the 10 min subscription tick re-arms it), and the
+/// probe (3 s), the self-update check (when enabled), the bundled
+/// metadata load (background; swapped in on completion), and the
 /// pattern prewarm (8 s, blocking).
 fn background_jobs(app: &mut App) -> Task<Message> {
     if app.startup_started {
@@ -428,9 +430,11 @@ fn background_jobs(app: &mut App) -> Task<Message> {
 
 /// The Steam-dependent jobs, spawned once the path is known (at
 /// `WindowOpened` in the normal boot, or when the first-run pick
-/// lands): override migration, preserver, LumaCore check, and the
-/// pattern prewarm (8 s in, blocking so its pattern fetches never
-/// stall the UI runtime).
+/// lands): override migration, dirs/helper ensure, preserver backup
+/// and start (filesystem work on a blocking thread; the preserver
+/// starts from the completion handler after the backup), LumaCore
+/// check, and the 8 s-delayed pattern prewarm (blocking so its
+/// pattern fetches never stall the UI runtime).
 pub(crate) fn steam_ready_jobs(app: &mut App) -> Task<Message> {
     if app.steam_startup_done {
         return Task::none();
@@ -441,44 +445,38 @@ pub(crate) fn steam_ready_jobs(app: &mut App) -> Task<Message> {
     };
     app.steam_startup_done = true;
     tracing::debug!(
-        "startup: running Steam-dependent jobs (migrate, ensure dirs/helper, preserver, lc check, prewarm)"
+        "startup: scheduling Steam-dependent jobs (migrate, ensure dirs/helper, preserver, lc check, prewarm)"
     );
 
-    // Main_gui.py:417-421 migrates unconditionally with failures
-    // swallowed (try/except pass) — no opt-out gate on migration.
-    if migrate_override_format(&root) {
-        tracing::info!("migrated old-format LetUpdate override at startup");
-    } else {
-        tracing::debug!("startup: LetUpdate override migration ran, nothing to migrate");
-    }
-
-    // Bridge `_ensure_steam_dirs_and_update_lock`: create the Steam
-    // dirs, then install the LetUpdate helper when missing — unless
-    // the user removed it on purpose (`let_update_helper_disabled`,
-    // "do not re-add at startup"). The gate applies to the install
-    // only, never to the migration above.
-    ensure_steam_dirs(&root);
-    if app
+    let helper_disabled = app
         .settings
-        .get_bool(keys::LET_UPDATE_HELPER_DISABLED, false)
-    {
-        tracing::debug!("startup: LetUpdate helper ensure skipped (disabled by user)");
-    } else if ensure_helper_installed(&root) {
-        tracing::debug!(
-            "startup: LetUpdate helper installed at startup (auto-update locked by default)"
-        );
-    } else {
-        tracing::debug!("startup: LetUpdate helper already present, ensure is a no-op");
-    }
+        .get_bool(keys::LET_UPDATE_HELPER_DISABLED, false);
+    let manifest_preserve = app.settings.get_bool(keys::MANIFEST_PRESERVE, true);
 
-    let enabled = app.settings.get_bool(keys::MANIFEST_PRESERVE, true);
-    tracing::debug!("startup: starting manifest preserver (enabled={enabled})");
-    // Backfill staging from any manifests already sitting in
-    // depotcache (installed before staging existed, e.g. by older
-    // builds or Steam itself) so the watcher below can restore them.
-    let staging = preserver::staging_dir(&data_dir());
-    preserver::backup_manifests(std::slice::from_ref(&root), &staging);
-    app.preserver = preserver::start(vec![root.clone()], staging, enabled);
+    // Main_gui.py:417-421 migrates unconditionally with failures
+    // swallowed (try/except pass), then the bridge's ensure creates the
+    // dirs and installs the LetUpdate helper when missing — unless the
+    // user removed it on purpose (`let_update_helper_disabled`, "do not
+    // re-add at startup"). The gate applies to the install only, never
+    // to the migration. Backfill staging before the preserver starts so
+    // manifests already sitting in depotcache are restorable.
+    let files_root = root.clone();
+    let completion_root = root.clone();
+    let filesystem = Task::perform(
+        async move {
+            if let Err(err) = tokio::task::spawn_blocking(move || {
+                prepare_steam_startup(&files_root, helper_disabled);
+            })
+            .await
+            {
+                tracing::warn!("startup: Steam filesystem setup task failed: {err}");
+            }
+        },
+        move |()| Message::SteamStartupBackgroundDone {
+            root: completion_root,
+            manifest_preserve,
+        },
+    );
 
     let prewarm = Task::perform(
         async move {
@@ -500,7 +498,57 @@ pub(crate) fn steam_ready_jobs(app: &mut App) -> Task<Message> {
         },
         |()| Message::BackgroundTaskDone,
     );
-    Task::batch([lc_check_task(app, false), prewarm])
+    Task::batch([filesystem, lc_check_task(app, false), prewarm])
+}
+
+/// The blocking half of the Steam-dependent startup jobs: override
+/// migration, Steam dirs + helper ensure, and the depotcache →
+/// staging manifest backfill. Runs on a blocking thread so the UI
+/// thread never touches the filesystem.
+fn prepare_steam_startup(root: &std::path::Path, helper_disabled: bool) {
+    if migrate_override_format(root) {
+        tracing::info!("migrated old-format LetUpdate override at startup");
+    } else {
+        tracing::debug!("startup: LetUpdate override migration ran, nothing to migrate");
+    }
+
+    ensure_steam_dirs(root);
+    let resolved = neomidra_core::update_pins::resolve_shared_depot_conflicts(root);
+    if resolved > 0 {
+        tracing::warn!(
+            "startup: commented {resolved} conflicting shared-depot pin line(s) in uninstalled app Lua files"
+        );
+    }
+    if helper_disabled {
+        tracing::debug!("startup: LetUpdate helper ensure skipped (disabled by user)");
+    } else if ensure_helper_installed(root) {
+        tracing::debug!(
+            "startup: LetUpdate helper installed at startup (auto-update locked by default)"
+        );
+    } else {
+        tracing::debug!("startup: LetUpdate helper already present, ensure is a no-op");
+    }
+
+    let staging = preserver::staging_dir(&data_dir());
+    preserver::backup_manifests(&[root.to_path_buf()], &staging);
+}
+
+/// Completion handler for the background Steam filesystem work: start
+/// the manifest preserver now that staging backfill has finished (the
+/// handle lives on `App`, dropped on quit).
+pub(crate) fn steam_background_done(
+    app: &mut App,
+    root: std::path::PathBuf,
+    manifest_preserve: bool,
+) -> Task<Message> {
+    if app.quit_requested {
+        tracing::debug!("startup: preserver start skipped (quit requested)");
+        return Task::none();
+    }
+    tracing::debug!("startup: starting manifest preserver (enabled={manifest_preserve})");
+    let staging = preserver::staging_dir(&data_dir());
+    app.preserver = preserver::start(vec![root], staging, manifest_preserve);
+    Task::none()
 }
 
 /// Create `<steam>/config/stplug-in` and `<steam>/depotcache`
@@ -564,8 +612,7 @@ async fn probe_keys_once() -> Vec<neomidra_providers::probe::ProbeOutcome> {
     let http = cover::shared_client();
     let hubcap = HubcapClient { http: &http };
     let ryuu = RyuuClient { http: &http };
-    let depotbox = DepotBoxClient { http: &http };
-    let outcomes = probe_keys(&mut settings, &hubcap, &ryuu, &depotbox).await;
+    let outcomes = probe_keys(&mut settings, &hubcap, &ryuu).await;
     // Per-verdict detail is logged inside `probe_keys`; this summary
     // keeps the startup flow traceable end to end.
     tracing::debug!(
@@ -576,29 +623,28 @@ async fn probe_keys_once() -> Vec<neomidra_providers::probe::ProbeOutcome> {
     outcomes
 }
 
-/// One dataset refresh pass on a fresh settings instance (the
-/// attempt stamps are saved by `maybe_refresh` itself), followed by
-/// a metadata reload so refreshed datasets reach the running app:
-/// the freshly loaded [`datasets::Metadata`] (parsed on a blocking
-/// thread — the embedded seeds take seconds) is handed back for
-/// `App::metadata` to swap. A reload failure yields `None` and the
-/// current metadata stands.
+/// Load the writable-cache metadata overlays on a blocking thread
+/// and hand them back for `App::metadata` to swap in. Spawned once
+/// at startup; with no cache files present (fresh installs) it
+/// resolves immediately — the app already boots with the packed
+/// embedded metadata answering lookups. A load failure yields
+/// `None` and the current metadata stands.
 fn datasets_task() -> Task<Message> {
+    let dir = data_dir();
+    if !datasets::Metadata::cache_present(&dir) {
+        tracing::debug!(
+            "startup: no store_metadata cache; packed embedded metadata already in use"
+        );
+        return Task::perform(async {}, |()| Message::DatasetsRefreshed(None));
+    }
     Task::perform(
         async move {
-            tracing::debug!("startup: dataset refresh pass starting (due-checked inside)");
-            let mut settings = Settings::load(&data_dir());
-            let dir = data_dir();
-            let http = cover::shared_client();
-            datasets::maybe_refresh(&http, &dir, &mut settings).await;
-            tracing::debug!("startup: dataset refresh pass done; reloading metadata");
-            let dir = data_dir();
+            tracing::debug!("startup: loading store-metadata cache overlays in background");
             match tokio::task::spawn_blocking(move || datasets::Metadata::load(&dir)).await {
                 Ok(metadata) => Some(MetadataSwap(std::sync::Arc::new(metadata))),
                 Err(err) => {
                     tracing::warn!(
-                        "startup: metadata reload after dataset refresh failed ({err}); \
-                         keeping the metadata loaded at boot"
+                        "startup: store-metadata cache load failed ({err}); keeping current metadata"
                     );
                     None
                 }
@@ -606,12 +652,6 @@ fn datasets_task() -> Task<Message> {
         },
         Message::DatasetsRefreshed,
     )
-}
-
-/// The subscription tick (every [`DATASET_REFRESH_INTERVAL`]): one
-/// more refresh pass, due-checked inside `maybe_refresh`.
-pub(crate) fn datasets_tick(_app: &mut App) -> Task<Message> {
-    datasets_task()
 }
 
 /// Whether the self-update check applies to this build version.
@@ -643,6 +683,7 @@ async fn fetch_update_notice() -> Option<UpdateNotice> {
         .get(SELF_UPDATE_URL)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "NeoMidra-Updater")
+        .timeout(SELF_UPDATE_TIMEOUT)
         .send()
         .await
     {
@@ -676,19 +717,30 @@ async fn fetch_update_notice() -> Option<UpdateNotice> {
         );
         return None;
     }
-    let url = payload
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or_else(|| {
-            tracing::debug!("startup: self-update payload has no html_url; using releases page");
-            SELF_UPDATE_URL
-        })
-        .to_string();
+    let url = safe_update_url(payload.get("html_url").and_then(|v| v.as_str()));
     tracing::debug!("startup: self-update found newer release {tag}");
     Some(UpdateNotice {
         tag: tag.to_string(),
         url,
     })
+}
+
+/// The notice link: only `https://github.com/drappula/NeoMidra-rs/...`
+/// targets are accepted from the remote payload; anything absent,
+/// foreign, or containing whitespace/control characters falls back to
+/// the releases page instead of passing arbitrary URLs to the opener.
+fn safe_update_url(candidate: Option<&str>) -> String {
+    candidate
+        .filter(|url| {
+            url.strip_prefix(UPDATE_URL_PREFIX).is_some_and(|rest| {
+                !rest.is_empty()
+                    && !rest
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+            })
+        })
+        .unwrap_or(RELEASES_URL)
+        .to_string()
 }
 
 #[cfg(test)]
@@ -727,6 +779,19 @@ mod tests {
         root.join("config")
             .join("stplug-in")
             .join("00_LetUpdate_override.lua")
+    }
+
+    /// Drive the background half of `steam_ready_jobs` the way the
+    /// real blocking task + completion message do: run the filesystem
+    /// work off-thread, then deliver the completion message so the
+    /// preserver starts in the handler.
+    fn drive_steam_startup(app: &mut App, root: &Path, helper_disabled: bool) {
+        prepare_steam_startup(root, helper_disabled);
+        let manifest_preserve = app.settings.get_bool(keys::MANIFEST_PRESERVE, true);
+        let _task = app.update(Message::SteamStartupBackgroundDone {
+            root: root.to_path_buf(),
+            manifest_preserve,
+        });
     }
 
     #[test]
@@ -788,6 +853,11 @@ mod tests {
         let mut app = steam_app(root.clone(), false);
 
         let _task = steam_ready_jobs(&mut app);
+        // The filesystem work is deferred to the blocking task; the
+        // UI thread only schedules it, so nothing exists yet.
+        assert!(!root.join("config/stplug-in").exists());
+        assert!(app.preserver.is_none());
+        drive_steam_startup(&mut app, &root, false);
 
         assert!(root.join("config/stplug-in").is_dir());
         assert!(root.join("depotcache").is_dir());
@@ -795,6 +865,10 @@ mod tests {
         assert!(body.contains("STEAMIDRA_EXCLUDED_DEPOTS: []"), "{body}");
         assert!(body.contains("skipmanifestpin"));
         assert!(body.contains("local auto_update_depots = {"));
+        assert!(
+            app.preserver.is_some(),
+            "preserver starts in the completion handler after backup"
+        );
     }
 
     #[test]
@@ -805,6 +879,7 @@ mod tests {
         let mut app = steam_app(root.clone(), true);
 
         let _task = steam_ready_jobs(&mut app);
+        drive_steam_startup(&mut app, &root, true);
 
         // Dirs are still created; the helper install is opted out.
         assert!(root.join("config/stplug-in").is_dir());
@@ -822,11 +897,50 @@ mod tests {
         let mut app = steam_app(root.clone(), false);
 
         let _task = steam_ready_jobs(&mut app);
+        drive_steam_startup(&mut app, &root, false);
 
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             "-- sentinel helper\n"
         );
+    }
+
+    #[test]
+    fn steam_startup_waits_for_path_then_runs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("steam");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = steam_app(root.clone(), false);
+        app.steam_path = None;
+
+        let _task = steam_ready_jobs(&mut app);
+        assert!(!app.steam_startup_done, "no path yet: jobs stay deferred");
+
+        app.steam_path = Some(root.clone());
+        let _task = steam_ready_jobs(&mut app);
+        assert!(app.steam_startup_done);
+
+        // A second call is a no-op (guard remains armed).
+        let _task = steam_ready_jobs(&mut app);
+        assert!(app.steam_startup_done);
+    }
+
+    #[test]
+    fn self_update_links_only_to_this_repo() {
+        let good = "https://github.com/drappula/NeoMidra-rs/releases/tag/v1.2.3";
+        assert_eq!(safe_update_url(Some(good)), good);
+        assert_eq!(safe_update_url(None), RELEASES_URL);
+        for bad in [
+            "http://github.com/drappula/NeoMidra-rs/releases/tag/v1",
+            "https://github.com/drappula/NeoMidra-rs-evil/releases/tag/v1",
+            "https://github.com/other/NeoMidra-rs/releases/tag/v1",
+            "https://evil.example/https://github.com/drappula/NeoMidra-rs/",
+            "https://github.com/drappula/NeoMidra-rs/",
+            "https://github.com/drappula/NeoMidra-rs/releases tag",
+            "https://github.com/drappula/NeoMidra-rs/releases\n",
+        ] {
+            assert_eq!(safe_update_url(Some(bad)), RELEASES_URL, "{bad:?}");
+        }
     }
 
     #[test]

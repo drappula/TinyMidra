@@ -38,6 +38,12 @@ unsafe_code = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
+# Dev-loop startup/test speed (iced/wgpu init and dataset parses are
+# otherwise unoptimized); first dev compiles are slower for it.
+# Release profile below is untouched.
+[profile.dev]
+opt-level = 1
+
 [profile.release]
 opt-level = 3
 lto = "thin"

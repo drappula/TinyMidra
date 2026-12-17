@@ -59,8 +59,6 @@ behavior, real keys, real DPAPI, real releases).
       Open Steam, and Steam shows the game ready to download.
 - [ ] Add a game via **Hubcap** with a valid key saved in Settings.
 - [ ] Add a game via **Ryuu** with a valid key saved in Settings.
-- [ ] (If DepotBox is the only configured key) the initial chain
-      starts at DepotBox and the add completes.
 - [ ] **Wrong-key recovery:** enter a wrong Hubcap/Ryuu key where
       the flow prompts for one — the key is rejected, the dead key
       is removed/not counted as keyed, and the flow re-prompts or
@@ -131,8 +129,7 @@ behavior, real keys, real DPAPI, real releases).
       five keep their values in `settings.bin` beside the exe.
 - [ ] Hubcap key: save via the guided wizard (verified before it
       persists), masked display afterwards; Remove clears it.
-- [ ] Ryuu key: same save/verify/remove cycle. (DepotBox key too
-      if configured.)
+- [ ] Ryuu key: same save/verify/remove cycle.
 - [ ] **Python → Rust upgrade on the same `settings.bin`:** back
       up the Python install folder's `settings.bin` +
       `.sff_encryption_key`, put the Rust `neomidra.exe` in that

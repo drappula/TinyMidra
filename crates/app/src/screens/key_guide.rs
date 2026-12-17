@@ -357,7 +357,7 @@ pub(crate) fn focus_targets(app: &App) -> Vec<FocusTarget> {
 /// Check / Checking… / Done).
 fn primary_button(label: String, message: Message, focused: bool) -> Element<'static, Message> {
     let p = theme::palette();
-    button(text(label).size(14))
+    button(text(label).size(14).align_y(Alignment::Center))
         .on_press(message)
         .padding(Padding {
             top: 6.0,
@@ -372,7 +372,7 @@ fn primary_button(label: String, message: Message, focused: bool) -> Element<'st
                 border: home::focus_ring(
                     focused,
                     iced::Border {
-                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+                        color: theme::white_blend_over(0.18, theme::palette().accent),
                         width: 1.0,
                         radius: 10.0.into(),
                     },
@@ -587,13 +587,13 @@ pub fn view(app: &App, kind: ProviderKind) -> Element<'_, Message> {
     mouse_area(
         scrollable(centered)
             .id("guide-scroll")
-            .on_scroll(|vp| home::scroll_view_message("guide-scroll", vp))
+            .on_scroll(|vp| home::scroll_bounds_message("guide-scroll", vp))
             .direction(home::slim_scrollbars())
             .style(home::slim_scrollbar_style)
             .width(Length::Fill)
             .height(Length::Fill),
     )
-    .on_scroll(|delta| home::smooth_wheel_message("guide-scroll", delta))
+    .on_scroll(|delta| home::wheel_pending_message("guide-scroll", delta))
     .into()
 }
 
@@ -740,24 +740,13 @@ fn guide_step_card(
 }
 
 /// The viewport's 64 px edge fade (`.simple-key-guide-viewport`
-/// `::before`/`::after`): the panel color dissolving into the
-/// track. `top` fades downward from solid; `false` upward.
-fn fade_mask(top: bool) -> Element<'static, Message> {
-    let p = theme::palette();
-    let solid = Color::from_rgba(p.bg.r, p.bg.g, p.bg.b, 1.0);
-    let clear = Color::from_rgba(p.bg.r, p.bg.g, p.bg.b, 0.0);
-    let (from, to) = if top { (solid, clear) } else { (clear, solid) };
-    let linear = iced::gradient::Linear::new(core::f32::consts::PI)
-        .add_stop(0.0, from)
-        .add_stop(1.0, to);
-    let style = container::Style {
-        background: Some(iced::Background::from(iced::Gradient::Linear(linear))),
-        ..container::Style::default()
-    };
+/// `::before`/`::after`) was a gradient mask; dropped with the
+/// frosted-glass fills (tiny-skia repaint cost). Kept as a plain
+/// 64 px spacer so the track layout is unchanged.
+fn fade_mask(_top: bool) -> Element<'static, Message> {
     container(Space::new())
         .width(Length::Fill)
         .height(64.0)
-        .style(move |_theme: &iced::Theme| style)
         .into()
 }
 

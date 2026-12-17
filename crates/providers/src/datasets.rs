@@ -16,40 +16,74 @@
 // You should have received a copy of the GNU General Public License
 // along with NeoMidra.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Bundled store metadata (games/names/ryuu DRM flags) and the fallback
-//! depot-key database: embedded `.gz` seeds merged with the writable
-//! cache under `<data_dir>/store_metadata/`, plus the 6 h provider-DB
-//! auto-refresh. Port of `sff/game_list_fallback.py` (store metadata)
-//! and the provider-DB parts of `sff/lua/provider.py`.
+//! Bundled store metadata (games/names/ryuu DRM flags): a packed
+//! embedded base (binary-search point lookups over static bytes —
+//! zero parse at startup) overlaid with the writable cache under
+//! `<data_dir>/store_metadata/`. Port of
+//! `sff/game_list_fallback.py` (store metadata). (games.json is the
+//! one dataset with no embedded seed — see below.)
+//!
+//! The embedded packs (`names.pack`/`ryuu.pack`) are generated from
+//! the gz seeds by `pack_embedded()` (see the pack-format section
+//! below); regenerate with
+//! `cargo run -p neomidra-providers --example pack_metadata`.
+//! Cache layers parse into overlay maps only, so a Python-install
+//! cache present in the data dir corrects embedded answers once the
+//! background overlay load lands — never before, never blocking.
+//!
+//! There is deliberately no fallback depot-key database: depot keys
+//! come from provider bundles (and, for the free cascade, the live
+//! Trionine dump), never from a bundled key DB.
 
-use neomidra_core::settings::{Settings, keys};
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-// Embedded seeds, copied from `store_metadata/` in the Python tree plus
-// `sff/lua/fallback_depotkeys.json.gz`.
-const EMBEDDED_GAMES_GZ: &[u8] = include_bytes!("../assets/games.json.gz");
+// Embedded seeds, copied from `store_metadata/` in the Python tree.
+// games.json deliberately has no embedded seed: its seed carried no
+// `drm` field at all (ryuu_flags is the DRM source) and 99.8% of its
+// names are duplicated in games_appid.json, so it loads from the
+// writable cache only.
 const EMBEDDED_GAMES_APPID_GZ: &[u8] = include_bytes!("../assets/games_appid.json.gz");
 const EMBEDDED_SOFTWARE_APPID_GZ: &[u8] = include_bytes!("../assets/software_appid.json.gz");
 const EMBEDDED_RYUU_FLAGS_GZ: &[u8] = include_bytes!("../assets/ryuu_flags.json.gz");
-const EMBEDDED_DEPOTKEYS_GZ: &[u8] = include_bytes!("../assets/fallback_depotkeys.json.gz");
+const EMBEDDED_NAMES_PACK: &[u8] = include_bytes!("../assets/names.pack");
+const EMBEDDED_RYUU_PACK: &[u8] = include_bytes!("../assets/ryuu.pack");
 
-/// Parsed bundled store metadata merged with the writable cache.
+/// Bundled store metadata: packed embedded base + writable-cache
+/// overlays.
 ///
 /// Precedence mirrors `sff/game_list_fallback.py` +
-/// `sff/lua/provider.py`: the embedded `.gz` seed is the base layer and
+/// `sff/lua/provider.py`: the embedded pack is the base layer and
 /// the writable cache under `<data_dir>/store_metadata/` (plain JSON
 /// preferred over `.gz`, as in `_resolve_metadata_file`) overrides it
 /// per entry. Existing Python-install cache files in the same data
 /// dir are reused, including the legacy provider-cache locations.
-#[derive(Default)]
+/// games.json is the exception: no embedded seed, so a fresh install
+/// takes games.json names/DRM only from a writable cache if one is
+/// present (its names are covered by games_appid and its DRM was
+/// always empty — ryuu_flags carries DRM).
 pub struct Metadata {
     games: HashMap<u32, GameInfo>,
-    names: HashMap<u32, String>,
-    ryuu_drm: HashMap<u32, bool>,
-    depot_keys: HashMap<String, String>,
+    cache_names: HashMap<u32, String>,
+    cache_ryuu: HashMap<u32, bool>,
+    embedded_names: &'static [u8],
+    embedded_ryuu: &'static [u8],
+}
+
+/// Truly empty metadata (no embedded base, no overlays): the test/default
+/// semantics `Metadata::default()` has always had. Production boot uses
+/// [`Metadata::embedded`] instead.
+impl Default for Metadata {
+    fn default() -> Self {
+        Self {
+            games: HashMap::new(),
+            cache_names: HashMap::new(),
+            cache_ryuu: HashMap::new(),
+            embedded_names: b"",
+            embedded_ryuu: b"",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -59,109 +93,106 @@ struct GameInfo {
 }
 
 impl Metadata {
-    /// Load once and share the resulting `Metadata` (e.g. behind an
-    /// `Arc`/mutex): parsing the embedded seeds (~24 MB of gz across
-    /// all datasets) plus any caches takes seconds, mirroring Python's
-    /// parse-once memoization in `load_provider`/`ensure_loaded`.
+    /// Embedded packed base only: no IO, no parse. Lookups answer
+    /// from the static packs immediately; writable-cache overlays are
+    /// empty until a [`Metadata::load`] (background task) lands them.
+    pub fn embedded() -> Metadata {
+        Self {
+            games: HashMap::new(),
+            cache_names: HashMap::new(),
+            cache_ryuu: HashMap::new(),
+            embedded_names: EMBEDDED_NAMES_PACK,
+            embedded_ryuu: EMBEDDED_RYUU_PACK,
+        }
+    }
+
+    /// Whether any writable-cache dataset file resolves under
+    /// `<data_dir>/store_metadata/`. Lets the startup task skip the
+    /// overlay parse entirely on fresh installs.
+    pub fn cache_present(data_dir: &Path) -> bool {
+        let store_dir = data_dir.join("store_metadata");
+        [
+            "games.json",
+            "games_appid.json",
+            "software_appid.json",
+            "ryuu_flags.json",
+        ]
+        .iter()
+        .any(|name| resolve_metadata_file(&store_dir, name).is_some())
+    }
+
+    /// Embedded packed base plus every writable-cache layer, merged in
+    /// the historical order. Share the result behind an `Arc`; the
+    /// cache parse is the only cost, mirroring Python's parse-once
+    /// memoization in `ensure_loaded`.
     pub fn load(data_dir: &Path) -> Metadata {
         tracing::debug!(
-            "datasets: loading metadata (embedded seeds + cache under {})",
+            "datasets: loading metadata (packed embedded + cache under {})",
             data_dir.display()
         );
-        let mut md = Metadata::default();
+        let mut md = Metadata::embedded();
         let store_dir = data_dir.join("store_metadata");
 
-        md.merge_games_reader("embedded games.json", gzip_reader(EMBEDDED_GAMES_GZ));
         if let Some(path) = resolve_metadata_file(&store_dir, "games.json") {
             if let Some(reader) = file_reader(&path) {
                 md.merge_games_reader(&format!("games.json ({})", path.display()), reader);
             }
         }
 
-        md.merge_names_reader(
-            "embedded games_appid.json",
-            gzip_reader(EMBEDDED_GAMES_APPID_GZ),
-        );
-        md.merge_names_reader(
-            "embedded software_appid.json",
-            gzip_reader(EMBEDDED_SOFTWARE_APPID_GZ),
-        );
         for fname in ["games_appid.json", "software_appid.json"] {
             if let Some(path) = resolve_metadata_file(&store_dir, fname) {
                 if let Some(reader) = file_reader(&path) {
-                    md.merge_names_reader(&format!("{fname} ({})", path.display()), reader);
+                    merge_names_into(
+                        &mut md.cache_names,
+                        &format!("{fname} ({})", path.display()),
+                        reader,
+                    );
                 }
             }
         }
 
-        md.merge_ryuu_reader(
-            "embedded ryuu_flags.json",
-            gzip_reader(EMBEDDED_RYUU_FLAGS_GZ),
-        );
         if let Some(path) = resolve_metadata_file(&store_dir, "ryuu_flags.json") {
             if let Some(reader) = file_reader(&path) {
-                md.merge_ryuu_reader(&format!("ryuu_flags.json ({})", path.display()), reader);
-            }
-        }
-
-        md.merge_depotkeys_reader(
-            "embedded fallback_depotkeys.json.gz",
-            gzip_reader(EMBEDDED_DEPOTKEYS_GZ),
-        );
-        // Legacy Python provider-cache locations (upgraded installs):
-        // frozen one-dir builds keep the writable cache beside the
-        // bundled seed under `_internal/sff/lua/`, source/dev runs keep
-        // it in `sff/lua/` next to the seed. Both merge over the seed
-        // (`.gz` first, then the plain writable cache) and under the
-        // Rust cache in `store_metadata/`, mirroring the candidate
-        // order in `provider_file_candidates()`.
-        for dir in [
-            data_dir.join("_internal").join("sff").join("lua"),
-            data_dir.join("sff").join("lua"),
-        ] {
-            for fname in ["fallback_depotkeys.json.gz", "fallback_depotkeys.json"] {
-                let path = dir.join(fname);
-                if path.is_file() {
-                    if let Some(reader) = file_reader(&path) {
-                        md.merge_depotkeys_reader(&format!("{fname} ({})", path.display()), reader);
-                    }
-                }
-            }
-        }
-        if let Some(path) = resolve_metadata_file(&store_dir, "fallback_depotkeys.json") {
-            if let Some(reader) = file_reader(&path) {
-                md.merge_depotkeys_reader(
-                    &format!("fallback_depotkeys.json ({})", path.display()),
+                merge_ryuu_into(
+                    &mut md.cache_ryuu,
+                    &format!("ryuu_flags.json ({})", path.display()),
                     reader,
                 );
             }
         }
 
         tracing::debug!(
-            "datasets: loaded ({} games, {} names, {} ryuu flags, {} depot keys)",
+            "datasets: loaded ({} cached games, {} cached names, {} cached ryuu flags; embedded {} names, {} ryuu flags)",
             md.games.len(),
-            md.names.len(),
-            md.ryuu_drm.len(),
-            md.depot_keys.len()
+            md.cache_names.len(),
+            md.cache_ryuu.len(),
+            packed_count(md.embedded_names),
+            packed_count(md.embedded_ryuu)
         );
         md
     }
 
     /// Mirrors `get_game_drm`: Ryuu flags are the source of truth and
     /// overlay any `drm` field from games.json; unknown appids are
-    /// not DRM-locked.
+    /// not DRM-locked. Cache ryuu beats packed embedded ryuu; an
+    /// explicit packed `false` still wins over `games.json` drm.
     pub fn drm_flag(&self, app_id: u32) -> bool {
-        if let Some(drm) = self.ryuu_drm.get(&app_id) {
+        if let Some(drm) = self.cache_ryuu.get(&app_id) {
             return *drm;
         }
+        if let Some(drm) = packed_drm(self.embedded_ryuu, app_id) {
+            return drm;
+        }
+        warn_corrupt_pack_once(self.embedded_ryuu);
         self.games
             .get(&app_id)
             .and_then(|game| game.drm)
             .unwrap_or(false)
     }
 
-    /// Mirrors `get_app_name`: the games.json name wins, then the
-    /// appid->name caches (`games_appid.json` + `software_appid.json`).
+    /// Mirrors `get_app_name`: the games.json (cache-loaded) name
+    /// wins, then the appid->name caches (`games_appid.json` +
+    /// `software_appid.json`), then the packed embedded names.
     pub fn app_name(&self, app_id: u32) -> Option<String> {
         if let Some(game) = self.games.get(&app_id) {
             if let Some(name) = &game.name {
@@ -170,21 +201,223 @@ impl Metadata {
                 }
             }
         }
-        self.names.get(&app_id).cloned()
+        if let Some(name) = self.cache_names.get(&app_id) {
+            return Some(name.clone());
+        }
+        let packed = packed_name(self.embedded_names, app_id);
+        if packed.is_none() {
+            warn_corrupt_pack_once(self.embedded_names);
+        }
+        packed.map(str::to_string)
     }
+}
 
-    /// Mirrors `get_key` in `sff/lua/provider.py`: returns the
-    /// lowercased 64-hex depot key, or `None` when the id is unknown
-    /// or its stored key is empty/invalid.
-    pub fn depot_key_hex(&self, depot_id: &str) -> Option<String> {
-        // Validity is enforced only at lookup (Python `get_key`): the
-        // merge stage stores the raw value per entry so an empty or
-        // invalid cached key shadows earlier layers instead of
-        // leaking a stale embedded key through.
-        self.depot_keys
-            .get(depot_id)
-            .and_then(|v| valid_depot_key(v))
+// ── Packed embedded format (v1) ─────────────────────────────────────
+// Little-endian throughout; reads go through `from_le_bytes` on
+// slices, never transmute, so alignment is irrelevant.
+//
+// names pack: magic "NMPK", version u32, count u32, blob_len u32,
+//   then count × {appid u32, offset u32} sorted by appid, then the
+//   name blob. Entry i's length is offset[i+1] − offset[i] (last:
+//   blob_len − offset).
+// ryuu pack: magic "NRPK", version u32, count u32, then
+//   count × {appid u32, drm u32} sorted by appid.
+
+const PACK_VERSION: u32 = 1;
+const NAMES_HEADER_LEN: usize = 16;
+const RYUU_HEADER_LEN: usize = 12;
+
+fn pack_u32(pack: &[u8], off: usize) -> Option<u32> {
+    let bytes = pack.get(off..off + 4)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// Warn at most once per process when a non-empty embedded pack
+/// fails validation (misses then behave as empty, never panic).
+fn warn_corrupt_pack_once(pack: &[u8]) {
+    if pack.is_empty() || packed_count(pack) > 0 {
+        return;
     }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            "datasets: embedded packed metadata failed validation; treating it as empty"
+        );
+    });
+}
+
+/// Entry count from either pack header; 0 when the header is invalid
+/// or the declared body does not fit in the slice.
+pub(crate) fn packed_count(pack: &[u8]) -> u32 {
+    let Some(version) = pack_u32(pack, 4) else {
+        return 0;
+    };
+    if version != PACK_VERSION {
+        return 0;
+    }
+    let Some(count) = pack_u32(pack, 8) else {
+        return 0;
+    };
+    let body = (count as usize).checked_mul(8).unwrap_or(usize::MAX);
+    if pack.starts_with(b"NMPK") {
+        let Some(blob_len) = pack_u32(pack, 12) else {
+            return 0;
+        };
+        let fits = NAMES_HEADER_LEN
+            .checked_add(body)
+            .and_then(|n| n.checked_add(blob_len as usize))
+            .is_some_and(|total| total == pack.len());
+        if fits { count } else { 0 }
+    } else if pack.starts_with(b"NRPK") {
+        let fits = RYUU_HEADER_LEN
+            .checked_add(body)
+            .is_some_and(|total| total == pack.len());
+        if fits { count } else { 0 }
+    } else {
+        0
+    }
+}
+
+fn pack_binary_search<F>(count: u32, mut appid_at: F, id: u32) -> Option<usize>
+where
+    F: FnMut(usize) -> Option<u32>,
+{
+    let (mut lo, mut hi) = (0usize, count as usize);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match appid_at(mid) {
+            Some(mid_id) if mid_id < id => lo = mid + 1,
+            Some(mid_id) if mid_id > id => hi = mid,
+            Some(_) => return Some(mid),
+            None => return None,
+        }
+    }
+    None
+}
+
+/// Point lookup in a names pack. `None` on miss or invalid pack.
+pub(crate) fn packed_name(pack: &[u8], id: u32) -> Option<&str> {
+    if !pack.starts_with(b"NMPK") {
+        return None;
+    }
+    let count = packed_count(pack);
+    if count == 0 {
+        return None;
+    }
+    let blob_len = pack_u32(pack, 12)? as usize;
+    let index_start = NAMES_HEADER_LEN;
+    let blob_start = index_start + count as usize * 8;
+    let at = |field: usize| pack_u32(pack, index_start + field);
+    let idx = pack_binary_search(count, |i| at(i * 8), id)?;
+    let offset = at(idx * 8 + 4)? as usize;
+    let end = if idx + 1 < count as usize {
+        at((idx + 1) * 8 + 4)? as usize
+    } else {
+        blob_len
+    };
+    let blob = pack.get(blob_start..blob_start + blob_len)?;
+    std::str::from_utf8(blob.get(offset..end)?).ok()
+}
+
+/// Point lookup in a ryuu pack; explicit `false` entries return `Some(false)`.
+pub(crate) fn packed_drm(pack: &[u8], id: u32) -> Option<bool> {
+    if !pack.starts_with(b"NRPK") {
+        return None;
+    }
+    let count = packed_count(pack);
+    if count == 0 {
+        return None;
+    }
+    let idx = pack_binary_search(count, |i| pack_u32(pack, RYUU_HEADER_LEN + i * 8), id)?;
+    let drm = pack_u32(pack, RYUU_HEADER_LEN + idx * 8 + 4)?;
+    Some(drm != 0)
+}
+
+fn pack_names(names: &HashMap<u32, String>) -> Vec<u8> {
+    let mut ids: Vec<u32> = names.keys().copied().collect();
+    ids.sort_unstable();
+    let blob_len: usize = ids.iter().map(|id| names[id].len()).sum();
+    let mut out = Vec::with_capacity(NAMES_HEADER_LEN + ids.len() * 8 + blob_len);
+    out.extend_from_slice(b"NMPK");
+    out.extend_from_slice(&PACK_VERSION.to_le_bytes());
+    out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(blob_len as u32).to_le_bytes());
+    let mut offset: u32 = 0;
+    for id in &ids {
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += names[id].len() as u32;
+    }
+    for id in &ids {
+        out.extend_from_slice(names[id].as_bytes());
+    }
+    out
+}
+
+fn pack_ryuu(flags: &HashMap<u32, bool>) -> Vec<u8> {
+    let mut ids: Vec<u32> = flags.keys().copied().collect();
+    ids.sort_unstable();
+    let mut out = Vec::with_capacity(RYUU_HEADER_LEN + ids.len() * 8);
+    out.extend_from_slice(b"NRPK");
+    out.extend_from_slice(&PACK_VERSION.to_le_bytes());
+    out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+    for id in &ids {
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&u32::from(flags[id]).to_le_bytes());
+    }
+    out
+}
+
+/// Tooling entry point: merge the embedded gz seeds through the same
+/// readers `Metadata::load` uses, then emit the packed blobs.
+/// Round-trip asserted — every merged entry must read back identical
+/// through the packed readers. Returns `(names_pack, ryuu_pack)`.
+#[doc(hidden)]
+pub fn pack_embedded() -> (Vec<u8>, Vec<u8>) {
+    let mut names_map: HashMap<u32, String> = HashMap::new();
+    merge_names_into(
+        &mut names_map,
+        "embedded games_appid.json",
+        gzip_reader(EMBEDDED_GAMES_APPID_GZ),
+    );
+    merge_names_into(
+        &mut names_map,
+        "embedded software_appid.json",
+        gzip_reader(EMBEDDED_SOFTWARE_APPID_GZ),
+    );
+    let mut ryuu_map: HashMap<u32, bool> = HashMap::new();
+    merge_ryuu_into(
+        &mut ryuu_map,
+        "embedded ryuu_flags.json",
+        gzip_reader(EMBEDDED_RYUU_FLAGS_GZ),
+    );
+    let names = pack_names(&names_map);
+    let ryuu = pack_ryuu(&ryuu_map);
+    assert_eq!(
+        packed_count(&names) as usize,
+        names_map.len(),
+        "names pack count mismatch"
+    );
+    assert_eq!(
+        packed_count(&ryuu) as usize,
+        ryuu_map.len(),
+        "ryuu pack count mismatch"
+    );
+    for (id, name) in &names_map {
+        assert_eq!(
+            packed_name(&names, *id),
+            Some(name.as_str()),
+            "names round-trip mismatch at appid {id}"
+        );
+    }
+    for (id, drm) in &ryuu_map {
+        assert_eq!(
+            packed_drm(&ryuu, *id),
+            Some(*drm),
+            "ryuu round-trip mismatch at appid {id}"
+        );
+    }
+    (names, ryuu)
 }
 
 fn gzip_reader(bytes: &[u8]) -> impl Read {
@@ -211,7 +444,17 @@ fn parse_json<T>(label: &str, reader: impl Read) -> Option<T>
 where
     T: serde::de::DeserializeOwned,
 {
-    match serde_json::from_reader(reader) {
+    // Read fully, then parse from the slice: `from_reader` on an
+    // unbuffered file reads byte-by-byte (a multi-MB cache file took
+    // ~100 s that way), while `from_slice` parses the same bytes in
+    // well under a second.
+    let mut bytes = Vec::new();
+    let mut reader = reader;
+    if let Err(err) = reader.read_to_end(&mut bytes) {
+        tracing::warn!("Failed to load {label}: {err}");
+        return None;
+    }
+    match serde_json::from_slice(&bytes) {
         Ok(value) => Some(value),
         Err(err) => {
             tracing::warn!("Failed to load {label}: {err}");
@@ -232,13 +475,6 @@ fn resolve_metadata_file(dir: &Path, name: &str) -> Option<PathBuf> {
         return Some(gz);
     }
     None
-}
-
-fn now_epoch() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 /// Python truthiness for JSON values (`bool(value)`).
@@ -370,483 +606,111 @@ fn data_type_name(value: &serde_json::Value) -> &'static str {
 // Value-based per-entry normalization mirroring Python, including the
 // `[appid, name]` pair-list form: malformed entries are skipped.
 
-impl Metadata {
-    fn merge_names_reader(&mut self, label: &str, reader: impl Read) {
-        let Some(data) = parse_json::<serde_json::Value>(label, reader) else {
-            return;
-        };
-        use serde_json::Value;
-        match &data {
-            Value::Object(map) => {
-                for (key, value) in map {
-                    let Some(id) = parse_appid_str(key) else {
-                        continue;
-                    };
-                    let name = match value {
-                        Value::String(_) => value.clone(),
-                        Value::Object(_) => value.get("name").cloned().unwrap_or(Value::Null),
-                        _ => continue,
-                    };
-                    self.insert_name(id, &name);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    let (appid, name): (&Value, &Value) = match item {
-                        Value::Object(_) => {
-                            // Python: appid = get("appid") or get("app_id") or get("id")
-                            let Some(appid) = ["appid", "app_id", "id"]
-                                .iter()
-                                .find_map(|k| item.get(*k).filter(|v| py_bool(v)))
-                            else {
-                                continue;
-                            };
-                            let Some(name) = item.get("name") else {
-                                continue;
-                            };
-                            (appid, name)
-                        }
-                        Value::Array(pair) if pair.len() >= 2 => (&pair[0], &pair[1]),
-                        _ => continue,
-                    };
-                    let Some(id) = appid_of(appid) else {
-                        continue;
-                    };
-                    self.insert_name(id, name);
-                }
-            }
-            _ => {
-                tracing::warn!(
-                    "appid name list: expected dict or list, got {}",
-                    data_type_name(&data)
-                );
+fn merge_names_into(out: &mut HashMap<u32, String>, label: &str, reader: impl Read) {
+    let Some(data) = parse_json::<serde_json::Value>(label, reader) else {
+        return;
+    };
+    use serde_json::Value;
+    match &data {
+        Value::Object(map) => {
+            for (key, value) in map {
+                let Some(id) = parse_appid_str(key) else {
+                    continue;
+                };
+                let name = match value {
+                    Value::String(_) => value.clone(),
+                    Value::Object(_) => value.get("name").cloned().unwrap_or(Value::Null),
+                    _ => continue,
+                };
+                insert_name_into(out, id, &name);
             }
         }
-    }
-
-    /// Mirrors the `str(appid).isdigit() and name` gate plus
-    /// `str(name)` coercion in `_normalize_name_data`.
-    fn insert_name(&mut self, id: u32, name: &serde_json::Value) {
-        if py_bool(name) {
-            let text = py_str(name);
-            if !text.is_empty() {
-                self.names.insert(id, text);
+        Value::Array(items) => {
+            for item in items {
+                let (appid, name): (&Value, &Value) = match item {
+                    Value::Object(_) => {
+                        // Python: appid = get("appid") or get("app_id") or get("id")
+                        let Some(appid) = ["appid", "app_id", "id"]
+                            .iter()
+                            .find_map(|k| item.get(*k).filter(|v| py_bool(v)))
+                        else {
+                            continue;
+                        };
+                        let Some(name) = item.get("name") else {
+                            continue;
+                        };
+                        (appid, name)
+                    }
+                    Value::Array(pair) if pair.len() >= 2 => (&pair[0], &pair[1]),
+                    _ => continue,
+                };
+                let Some(id) = appid_of(appid) else {
+                    continue;
+                };
+                insert_name_into(out, id, name);
             }
+        }
+        _ => {
+            tracing::warn!(
+                "appid name list: expected dict or list, got {}",
+                data_type_name(&data)
+            );
+        }
+    }
+}
+
+/// Mirrors the `str(appid).isdigit() and name` gate plus
+/// `str(name)` coercion in `_normalize_name_data`.
+fn insert_name_into(map: &mut HashMap<u32, String>, id: u32, name: &serde_json::Value) {
+    if py_bool(name) {
+        let text = py_str(name);
+        if !text.is_empty() {
+            map.insert(id, text);
         }
     }
 }
 
 // ── ryuu_flags.json (`_load_ryuu_flags`) ────────────────────────────
 
-impl Metadata {
-    fn merge_ryuu_reader(&mut self, label: &str, reader: impl Read) {
-        let Some(data) = parse_json::<serde_json::Value>(label, reader) else {
-            return;
-        };
-        // `_load_ryuu_flags`: keep only list/tuple values with >= 2
-        // items, coercing the first two with `bool(...)` (we store
-        // only the DRM flag at index 0).
-        let serde_json::Value::Object(map) = &data else {
-            tracing::warn!(
-                "ryuu_flags.json: expected dict, got {}",
-                data_type_name(&data)
-            );
-            return;
-        };
-        for (key, value) in map {
-            let serde_json::Value::Array(flags) = value else {
-                continue;
-            };
-            if flags.len() < 2 {
-                continue;
-            }
-            if let Some(id) = parse_appid_str(key) {
-                self.ryuu_drm.insert(id, py_bool(&flags[0]));
-            }
-        }
-    }
-}
-
-// ── fallback depot keys (`load_provider`/`get_key`) ─────────────────
-
-/// Mirrors `is_valid_key`: exactly 64 hex chars and not all zeros.
-/// Applied only at lookup time (`get_key`), never during the merge.
-fn valid_depot_key(value: &str) -> Option<String> {
-    let key = value.trim().to_lowercase();
-    if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) && key.trim_matches('0') != ""
-    {
-        Some(key)
-    } else {
-        None
-    }
-}
-
-impl Metadata {
-    fn merge_depotkeys_reader(&mut self, label: &str, reader: impl Read) {
-        let Some(data) = parse_json::<serde_json::Value>(label, reader) else {
-            return;
-        };
-        let serde_json::Value::Object(map) = &data else {
-            tracing::warn!("provider load failed for {label}: provider root must be an object");
-            return;
-        };
-        use serde_json::Value;
-        for (id, entry) in map {
-            // `validate_provider_data` skips non-digit ids and entries
-            // that are neither a plain key string nor an object; those
-            // do not shadow earlier layers.
-            if !is_valid_id(id) {
-                continue;
-            }
-            let raw = match entry {
-                // Plain-string form: `{"key": value}` via normalize_entry.
-                Value::String(s) => s.trim().to_lowercase(),
-                Value::Object(_) => py_str_or(entry.get("key")).trim().to_lowercase(),
-                _ => continue,
-            };
-            // Store the raw trimmed/lowercased value (including "")
-            // overwriting prior layers, mirroring `merged.update(...)`
-            // in `load_provider`: an empty/invalid cache key shadows
-            // the embedded seed and resolves to None at lookup.
-            self.depot_keys.insert(id.clone(), raw);
-        }
-    }
-}
-
-/// Provider-DB refresh mirrors `sff/lua/provider.py`: the two
-/// `PROVIDER_URLS` sources are tried in order and the validated DB is
-/// written atomically to the writable cache; the due check and the
-/// `provider_last_update_*` stamps mirror `provider_update_state` /
-/// `_record_provider_update_attempt`.
-const PROVIDER_URLS: [&str; 2] = [
-    "https://raw.githubusercontent.com/KoriaPolis/Steam-Depot/main/fallback_depotkeys.json",
-    "https://pub-d3ba7941fdf24c2c84da530b93221e1c.r2.dev/fallback_depotkeys.json",
-];
-/// `PROVIDER_REFRESH_INTERVAL_SECONDS` in `sff/lua/provider.py`.
-const PROVIDER_REFRESH_INTERVAL_SECONDS: i64 = 6 * 60 * 60;
-
-fn provider_cache_path(data_dir: &Path) -> PathBuf {
-    data_dir
-        .join("store_metadata")
-        .join("fallback_depotkeys.json")
-}
-
-/// Mirrors `_provider_epoch`: parse a settings timestamp (stored as a
-/// stringified epoch), invalid/missing values read as 0.
-fn provider_epoch(value: Option<&str>) -> i64 {
-    match value.and_then(|v| v.trim().parse::<f64>().ok()) {
-        Some(f) if f.is_finite() && f > 0.0 => f as i64,
-        _ => 0,
-    }
-}
-
-/// Mirrors `provider_update_due`: due when there is no recorded
-/// attempt yet, or the last attempt is at least 6 h old.
-fn provider_update_due(settings: &Settings, now: i64) -> bool {
-    let last_attempt = provider_epoch(
-        settings
-            .get_string(keys::PROVIDER_LAST_UPDATE_ATTEMPT)
-            .as_deref(),
-    );
-    last_attempt == 0 || now - last_attempt >= PROVIDER_REFRESH_INTERVAL_SECONDS
-}
-
-/// Refresh the fallback depot-key DB when the last attempt is older
-/// than 6 h; stamps the `provider_last_update_*` settings keys.
-/// Runs only from the app's periodic timer (the cadence check itself
-/// is the timer's job).
-pub async fn maybe_refresh(http: &reqwest::Client, data_dir: &Path, settings: &mut Settings) {
-    if !provider_update_due(settings, now_epoch()) {
-        tracing::debug!("datasets: provider DB refresh not due; skipping");
+fn merge_ryuu_into(out: &mut HashMap<u32, bool>, label: &str, reader: impl Read) {
+    let Some(data) = parse_json::<serde_json::Value>(label, reader) else {
         return;
-    }
-    let urls: Vec<String> = PROVIDER_URLS.iter().map(|u| u.to_string()).collect();
-    maybe_refresh_with_urls(http, data_dir, settings, &urls).await;
-}
-
-async fn maybe_refresh_with_urls(
-    http: &reqwest::Client,
-    data_dir: &Path,
-    settings: &mut Settings,
-    urls: &[String],
-) {
-    tracing::debug!(
-        "datasets: provider DB refresh starting ({} source(s))",
-        urls.len()
-    );
-    let attempted_at = now_epoch();
-    let mut errors: Vec<String> = Vec::new();
-    for url in urls {
-        match fetch_provider_db(http, url).await {
-            Ok(cleaned) => {
-                let target = provider_cache_path(data_dir);
-                match atomic_write_provider_cache(&target, &cleaned) {
-                    Ok(()) => {
-                        tracing::debug!(
-                            "datasets: provider DB refreshed from {url} ({} entries) -> {}",
-                            cleaned.len(),
-                            target.display()
-                        );
-                        record_provider_update_attempt(settings, attempted_at, true, "");
-                        return;
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            "datasets: could not write provider DB cache {}: {err}",
-                            target.display()
-                        );
-                        errors.push(format!("{}: {err}", target.display()));
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::debug!("datasets: provider DB fetch from {url} failed: {err}");
-                errors.push(format!("{url}: {err}"));
-            }
-        }
-    }
-    let error = errors
-        .iter()
-        .filter(|e| !e.trim().is_empty())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("; ");
-    if !error.is_empty() {
-        tracing::warn!("datasets: provider DB refresh failed: {error}");
-    }
-    record_provider_update_attempt(settings, attempted_at, false, &error);
-}
-
-/// Mirrors `_record_provider_update_attempt`: always stamps attempt +
-/// check; success also stamps success and clears the error, failure
-/// records the joined error text.
-fn record_provider_update_attempt(
-    settings: &mut Settings,
-    attempted_at: i64,
-    ok: bool,
-    error: &str,
-) {
-    let stamp = attempted_at.to_string();
-    settings.set_string(keys::PROVIDER_LAST_UPDATE_ATTEMPT, &stamp);
-    settings.set_string(keys::PROVIDER_LAST_UPDATE_CHECK, &stamp);
-    if ok {
-        settings.set_string(keys::PROVIDER_LAST_UPDATE_SUCCESS, &stamp);
-        settings.set_string(keys::PROVIDER_LAST_UPDATE_ERROR, "");
-    } else {
-        let error = if error.trim().is_empty() {
-            "Provider update failed"
-        } else {
-            error
+    };
+    // `_load_ryuu_flags`: keep only list/tuple values with >= 2
+    // items, coercing the first two with `bool(...)` (we store
+    // only the DRM flag at index 0).
+    let serde_json::Value::Object(map) = &data else {
+        tracing::warn!(
+            "ryuu_flags.json: expected dict, got {}",
+            data_type_name(&data)
+        );
+        return;
+    };
+    for (key, value) in map {
+        let serde_json::Value::Array(flags) = value else {
+            continue;
         };
-        settings.set_string(keys::PROVIDER_LAST_UPDATE_ERROR, error);
-    }
-    if let Err(err) = settings.save() {
-        tracing::warn!("Failed to save settings after provider update stamp: {err}");
-    }
-}
-
-async fn fetch_provider_db(
-    http: &reqwest::Client,
-    url: &str,
-) -> Result<Vec<(String, serde_json::Value)>, String> {
-    let resp = http
-        .get(url)
-        .timeout(std::time::Duration::from_secs(20))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    // Python `download_provider_update` accepts exactly HTTP 200.
-    if resp.status().as_u16() != 200 {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-    let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    validate_provider_data(&data)
-}
-
-/// Transliteration of `normalize_entry` + `validate_provider_data`:
-/// the root must be an object; entries keep only
-/// `key`/`name`/`kind` (+ parent fields for non-root kinds), keys are
-/// trimmed/lowercased, names are single-line and capped at 160 chars.
-/// Scalar field values are coerced with Python `str()` semantics
-/// (`str(value or "")`); entries are returned sorted by numeric id,
-/// mirroring Python's `sorted(..., key=lambda kv: int(kv[0]))`.
-fn validate_provider_data(
-    data: &serde_json::Value,
-) -> Result<Vec<(String, serde_json::Value)>, String> {
-    use serde_json::Value;
-    let Value::Object(map) = data else {
-        return Err("provider root must be an object".to_string());
-    };
-    const ALLOWED_KINDS: [&str; 6] = ["game", "software", "dlc", "depot", "dlc_depot", "unknown"];
-    const ROOT_KINDS: [&str; 2] = ["game", "software"];
-
-    // `_clean_text`: `str(value or "")`, CR/LF → space, strip, [:160].
-    let clean_text = |value: Option<&Value>| -> String {
-        py_str_or(value)
-            .replace('\r', " ")
-            .replace('\n', " ")
-            .trim()
-            .chars()
-            .take(160)
-            .collect()
-    };
-
-    let mut cleaned: Vec<(String, Value)> = Vec::new();
-    for (item_id, value) in map {
-        if !is_valid_id(item_id) {
+        if flags.len() < 2 {
             continue;
         }
-        let mut owned = serde_json::Map::new();
-        let fields: &serde_json::Map<String, Value> = match value {
-            Value::String(s) => {
-                owned.insert("key".to_string(), Value::String(s.clone()));
-                &owned
-            }
-            Value::Object(o) => o,
-            _ => continue,
-        };
-        let raw_key = py_str_or(fields.get("key")).trim().to_lowercase();
-        // `str(value.get("kind") or "unknown")`: missing/falsy → "unknown".
-        let kind_text = py_str_or(fields.get("kind"));
-        let kind_text = if kind_text.is_empty() {
-            "unknown".to_string()
-        } else {
-            kind_text
-        };
-        let mut kind = kind_text.trim().to_lowercase();
-        if !ALLOWED_KINDS.contains(&kind.as_str()) {
-            kind = "unknown".to_string();
+        if let Some(id) = parse_appid_str(key) {
+            out.insert(id, py_bool(&flags[0]));
         }
-        let name = clean_text(fields.get("name"));
-        let mut parent_appid = py_str_or(fields.get("parent_appid")).trim().to_string();
-        if !parent_appid.is_empty() && !is_valid_id(&parent_appid) {
-            parent_appid.clear();
-        }
-        let parent_name = clean_text(fields.get("parent_name"));
-
-        let is_root = ROOT_KINDS.contains(&kind.as_str());
-        let mut out = serde_json::Map::new();
-        out.insert("key".to_string(), Value::String(raw_key));
-        out.insert("name".to_string(), Value::String(name));
-        out.insert("kind".to_string(), Value::String(kind));
-        if !is_root {
-            if !parent_appid.is_empty() {
-                out.insert("parent_appid".to_string(), Value::String(parent_appid));
-            }
-            if !parent_name.is_empty() {
-                out.insert("parent_name".to_string(), Value::String(parent_name));
-            }
-        }
-        cleaned.push((item_id.clone(), Value::Object(out)));
     }
-    cleaned.sort_by(|a, b| numeric_id_cmp(&a.0, &b.0));
-    Ok(cleaned)
-}
-
-/// Numeric ordering for digit-string ids (`int(kv[0])` in Python),
-/// without overflowing on very long ids.
-fn numeric_id_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let a = a.trim_start_matches('0');
-    let b = b.trim_start_matches('0');
-    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
-}
-
-/// Render cleaned provider entries as JSON text preserving the
-/// numeric key order (Python `json.dump` writes the numerically
-/// sorted dict in insertion order; a `serde_json::Map` would
-/// re-sort the keys lexicographically).
-fn provider_data_to_json_text(entries: &[(String, serde_json::Value)]) -> String {
-    let mut out = String::from("{\n");
-    for (index, (id, value)) in entries.iter().enumerate() {
-        let body = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".to_string());
-        let indented = body.replace('\n', "\n  ");
-        out.push_str(&format!(
-            "  {}: {indented}",
-            serde_json::to_string(id).unwrap_or_default()
-        ));
-        if index + 1 < entries.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str("}\n");
-    out
-}
-
-/// Write the provider cache atomically (temp file in the same
-/// directory, then rename), mirroring `atomic_save_provider`.
-fn atomic_write_provider_cache(
-    path: &Path,
-    entries: &[(String, serde_json::Value)],
-) -> Result<(), String> {
-    atomic_write_text(path, &provider_data_to_json_text(entries))
-}
-
-fn atomic_write_text(path: &Path, text: &str) -> Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "fallback_depotkeys.json".to_string());
-    let tmp_path = parent.join(format!("{file_name}.{}.{nanos}.tmp", std::process::id()));
-    let write = || -> Result<(), String> {
-        std::fs::write(&tmp_path, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp_path, path).map_err(|e| e.to_string())?;
-        Ok(())
-    };
-    let result = write();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use neomidra_core::settings::keys;
-    use std::sync::Once;
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    static MOCK_KEYRING: Once = Once::new();
-
-    fn force_mock_keyring() {
-        MOCK_KEYRING.call_once(|| {
-            keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
-            #[cfg(windows)]
-            {
-                let entry =
-                    keyring::Entry::new_with_target("sff_tool", "sff_tool", "master_key").unwrap();
-                entry.set_password(&STANDARD.encode([7u8; 32])).unwrap();
-            }
-            #[cfg(not(windows))]
-            {
-                let entry = keyring::Entry::new("sff_tool", "master_key").unwrap();
-                entry.set_password(&STANDARD.encode([7u8; 32])).unwrap();
-            }
-        });
-    }
-
-    fn test_settings(dir: &Path) -> Settings {
-        force_mock_keyring();
-        std::fs::write(dir.join(".sff_encryption_key"), STANDARD.encode([7u8; 32])).unwrap();
-        Settings::load(dir)
-    }
 
     #[test]
     fn embedded_metadata_loads() {
         let dir = tempfile::tempdir().unwrap();
         let md = Metadata::load(dir.path());
-        // Pinned from the copied games.json.gz / ryuu_flags.json.gz:
-        // appid 400 is "Portal" with ryuu flags [false, false]; appid
-        // 1900 ("Earth 2160") has ryuu flags [true, false].
+        // Pinned from the copied games_appid.json.gz /
+        // ryuu_flags.json.gz: appid 400 is "Portal" with ryuu flags
+        // [false, false]; appid 1900 ("Earth 2160") has ryuu flags
+        // [true, false].
         assert_eq!(md.app_name(400).as_deref(), Some("Portal"));
         assert!(!md.drm_flag(400));
         assert!(md.drm_flag(1900));
@@ -860,10 +724,10 @@ mod tests {
         let cache_dir = dir.path().join("store_metadata");
         std::fs::create_dir_all(&cache_dir).unwrap();
         // Python's refresh writes games.json as a list of per-appid
-        // dicts (the entry dict wholesale replaces the embedded one
+        // dicts (the entry dict wholesale replaces the cached one
         // field-by-field, like `{**base, **entry}`). Appid 1620
         // ("Jagged Alliance 2 Gold") is pinned from the copied
-        // games.json.gz and has no ryuu_flags entry, so no ryuu
+        // games_appid.json.gz and has no ryuu_flags entry, so no ryuu
         // overlay applies over the cache value (Python applies ryuu
         // flags over games.json after load).
         std::fs::write(
@@ -874,7 +738,7 @@ mod tests {
 
         let md = Metadata::load(dir.path());
         assert!(md.drm_flag(1620));
-        // The cache entry has no name, so the embedded name survives.
+        // The cache entry has no name, so the games_appid name survives.
         assert_eq!(md.app_name(1620).as_deref(), Some("Jagged Alliance 2 Gold"));
     }
 
@@ -891,77 +755,6 @@ mod tests {
 
         let md = Metadata::load(dir.path());
         assert!(md.drm_flag(400));
-    }
-
-    #[test]
-    fn depot_key_lookup_from_fallback_db() {
-        let dir = tempfile::tempdir().unwrap();
-        let md = Metadata::load(dir.path());
-        // Pinned from the copied fallback_depotkeys.json.gz: depot "1"
-        // ("Base Goldsrc Shared Content") has this key; depot "0" has
-        // an empty key in the seed and must not resolve.
-        let key = md.depot_key_hex("1").expect("depot 1 key present");
-        assert_eq!(
-            key,
-            "b465d45ab2a7c396f7d1c08a6644e68529ec86b14da77e18588abbbcd2412060"
-        );
-        assert_eq!(key.len(), 64);
-        assert_eq!(md.depot_key_hex("0"), None);
-        assert_eq!(md.depot_key_hex("999999999"), None);
-    }
-
-    #[test]
-    fn writable_provider_cache_overrides_embedded() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache_dir = dir.path().join("store_metadata");
-        std::fs::create_dir_all(&cache_dir).unwrap();
-        let replacement = "a".repeat(64);
-        std::fs::write(
-            cache_dir.join("fallback_depotkeys.json"),
-            format!(r#"{{"1": "{replacement}"}}"#),
-        )
-        .unwrap();
-
-        let md = Metadata::load(dir.path());
-        assert_eq!(md.depot_key_hex("1").as_deref(), Some(replacement.as_str()));
-    }
-
-    #[test]
-    fn legacy_python_provider_cache_is_reused() {
-        let dir = tempfile::tempdir().unwrap();
-        // A frozen Python install keeps its writable provider cache at
-        // <data_dir>/_internal/sff/lua/fallback_depotkeys.json.
-        let legacy_dir = dir.path().join("_internal").join("sff").join("lua");
-        std::fs::create_dir_all(&legacy_dir).unwrap();
-        let legacy_key = "b".repeat(64);
-        std::fs::write(
-            legacy_dir.join("fallback_depotkeys.json"),
-            format!(r#"{{"2": "{legacy_key}"}}"#),
-        )
-        .unwrap();
-
-        let md = Metadata::load(dir.path());
-        assert_eq!(md.depot_key_hex("2").as_deref(), Some(legacy_key.as_str()));
-    }
-
-    #[test]
-    fn depot_key_empty_cache_entry_shadows_embedded() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache_dir = dir.path().join("store_metadata");
-        std::fs::create_dir_all(&cache_dir).unwrap();
-        // Python `load_provider` merges whole validated entries
-        // (`merged.update`), so an empty/invalid cached key shadows
-        // the embedded seed and `get_key` then reports no key — a
-        // stale embedded key must not leak through.
-        std::fs::write(
-            cache_dir.join("fallback_depotkeys.json"),
-            r#"{"1": "", "2": {"key": "not-a-valid-key"}}"#,
-        )
-        .unwrap();
-
-        let md = Metadata::load(dir.path());
-        assert_eq!(md.depot_key_hex("1"), None);
-        assert_eq!(md.depot_key_hex("2"), None);
     }
 
     #[test]
@@ -1000,166 +793,106 @@ mod tests {
         assert_eq!(md.app_name(999_000_002).as_deref(), Some("Object Game"));
         // Cache ryuu [true, false] for 570 wins over the embedded
         // [false, false]; 8780's malformed ryuu entry is ignored and
-        // it has no drm anywhere (pinned: in games.json.gz, not in
-        // ryuu_flags.json.gz).
+        // it has no drm anywhere (no ryuu entry, no drm in its cache
+        // games entry, and no embedded games.json seed).
         assert!(md.drm_flag(570));
         assert!(!md.drm_flag(8780));
     }
 
+    /// Hand-built names pack (not via the writer): ids 10→"AB",
+    /// 20→"CDE", 30→"F" over blob "ABCDEF".
+    fn synthetic_names_pack() -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"NMPK");
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&6u32.to_le_bytes());
+        for (id, off) in [(10u32, 0u32), (20, 2), (30, 5)] {
+            v.extend_from_slice(&id.to_le_bytes());
+            v.extend_from_slice(&off.to_le_bytes());
+        }
+        v.extend_from_slice(b"ABCDEF");
+        v
+    }
+
+    /// Hand-built ryuu pack: (10, true), (30, false).
+    fn synthetic_ryuu_pack() -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"NRPK");
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&2u32.to_le_bytes());
+        for (id, drm) in [(10u32, 1u32), (30, 0)] {
+            v.extend_from_slice(&id.to_le_bytes());
+            v.extend_from_slice(&drm.to_le_bytes());
+        }
+        v
+    }
+
     #[test]
-    fn validate_provider_data_normalizes_and_sorts() {
-        let data = serde_json::json!({
-            "10": {"key": "ABCDEF", "name": "Root Game", "kind": "game",
-                   "parent_appid": "5", "parent_name": "Dropped Parent"},
-            "2": {"key": 123, "name": true, "kind": "depot",
-                  "parent_appid": 400, "parent_name": 999},
-            "bad-id": {"key": "abc"},
-            "3": "PLAINKEY",
-            "4": {"key": "k4", "name": ["non", "scalar"], "kind": "weird"},
-            "5": {"key": "k5", "name": "x".repeat(200), "kind": "dlc"},
-            "6": {"key": "k6", "name": "Kind Number", "kind": 123}
-        });
-        let entries = validate_provider_data(&data).unwrap();
-        let text = provider_data_to_json_text(&entries);
-        let written: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let get = |id: &str| written.get(id).expect("entry present");
-
-        // Root kinds drop parent fields; key is lowercased.
-        assert_eq!(get("10")["key"], "abcdef");
-        assert!(get("10").get("parent_appid").is_none());
-        assert!(get("10").get("parent_name").is_none());
-        // Python str() coercion for scalar key/name/parent fields.
-        assert_eq!(get("2")["key"], "123");
-        assert_eq!(get("2")["name"], "True");
-        assert_eq!(get("2")["parent_appid"], "400");
-        assert_eq!(get("2")["parent_name"], "999");
-        // Plain-string entries become {"key": ...} with defaults.
-        assert_eq!(get("3")["key"], "plainkey");
-        assert_eq!(get("3")["name"], "");
-        assert_eq!(get("3")["kind"], "unknown");
-        // Non-scalar name is dropped; unknown kind coerces to "unknown".
-        assert_eq!(get("4")["name"], "");
-        assert_eq!(get("4")["kind"], "unknown");
-        // Names are capped at 160 chars (`_clean_text`).
-        assert_eq!(get("5")["name"].as_str().unwrap().len(), 160);
-        assert_eq!(get("5")["kind"], "dlc");
-        // Numeric kind coerces via str() then falls back to "unknown".
-        assert_eq!(get("6")["kind"], "unknown");
-        // Invalid ids are skipped entirely.
-        assert!(written.get("bad-id").is_none());
-        // Non-object roots are rejected (Python ValueError).
-        assert!(validate_provider_data(&serde_json::json!([])).is_err());
-
-        // Written JSON keys are in numeric (not lexicographic) order.
-        let pos = |id: &str| text.find(&format!("\"{id}\"")).unwrap();
-        assert!(pos("2") < pos("3"));
-        assert!(pos("3") < pos("4"));
-        assert!(pos("4") < pos("5"));
-        assert!(pos("5") < pos("6"));
-        assert!(pos("6") < pos("10"));
+    fn packed_name_boundaries() {
+        let pack = synthetic_names_pack();
+        assert_eq!(packed_name(&pack, 10), Some("AB"));
+        assert_eq!(packed_name(&pack, 20), Some("CDE"));
+        assert_eq!(packed_name(&pack, 30), Some("F")); // last entry: len from blob_len
+        assert_eq!(packed_name(&pack, 0), None);
+        assert_eq!(packed_name(&pack, 15), None);
+        assert_eq!(packed_name(&pack, u32::MAX), None);
+        assert_eq!(packed_count(&pack), 3);
     }
 
-    #[tokio::test]
-    async fn refresh_not_due_skips_fetch() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut settings = test_settings(dir.path());
-        let attempt = now_epoch().to_string();
-        settings.set_string(keys::PROVIDER_LAST_UPDATE_ATTEMPT, &attempt);
-
-        let http = reqwest::Client::new();
-        maybe_refresh(&http, dir.path(), &mut settings).await;
-
-        // A fresh attempt means nothing is fetched or re-stamped.
-        assert_eq!(
-            settings.get_string(keys::PROVIDER_LAST_UPDATE_ATTEMPT),
-            Some(attempt)
-        );
-        assert_eq!(
-            settings.get_string(keys::PROVIDER_LAST_UPDATE_SUCCESS),
-            None
-        );
-        assert!(
-            !dir.path()
-                .join("store_metadata")
-                .join("fallback_depotkeys.json")
-                .exists()
-        );
+    #[test]
+    fn packed_drm_present_and_absent() {
+        let pack = synthetic_ryuu_pack();
+        assert_eq!(packed_drm(&pack, 10), Some(true));
+        assert_eq!(packed_drm(&pack, 30), Some(false)); // explicit false ≠ miss
+        assert_eq!(packed_drm(&pack, 20), None);
     }
 
-    #[tokio::test]
-    async fn refresh_due_success_stamps_and_writes_cache() {
-        let server = MockServer::start().await;
-        let key = "c".repeat(64);
-        Mock::given(method("GET"))
-            .and(path("/fallback_depotkeys.json"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "42": {"key": key, "name": "Depot 42", "kind": "depot",
-                       "parent_appid": "400", "parent_name": "Portal"}
-            })))
-            .mount(&server)
-            .await;
+    #[test]
+    fn embedded_answers_without_cache() {
+        let md = Metadata::embedded();
+        assert_eq!(md.app_name(400).as_deref(), Some("Portal"));
+        assert!(md.drm_flag(1900));
+        assert!(!md.drm_flag(400));
+        // default() stays truly empty (existing state.rs test relies on this)
+        assert_eq!(Metadata::default().app_name(400), None);
+    }
 
+    #[test]
+    fn cache_overrides_packed() {
         let dir = tempfile::tempdir().unwrap();
-        let mut settings = test_settings(dir.path());
-        let url = format!("{}/fallback_depotkeys.json", server.uri());
-
-        let http = reqwest::Client::new();
-        maybe_refresh_with_urls(&http, dir.path(), &mut settings, &[url]).await;
-
-        let attempt = settings.get_string(keys::PROVIDER_LAST_UPDATE_ATTEMPT);
-        assert!(attempt.is_some());
-        assert_eq!(
-            settings.get_string(keys::PROVIDER_LAST_UPDATE_CHECK),
-            attempt
-        );
-        assert_eq!(
-            settings.get_string(keys::PROVIDER_LAST_UPDATE_SUCCESS),
-            attempt
-        );
-        assert_eq!(
-            settings.get_string(keys::PROVIDER_LAST_UPDATE_ERROR),
-            Some(String::new())
-        );
-
+        let cache_dir = dir.path().join("store_metadata");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        // Cache games_appid overrides packed Portal; cache ryuu flips 1900 off.
+        std::fs::write(
+            cache_dir.join("games_appid.json"),
+            "{\"400\":\"Cached Portal\"}",
+        )
+        .unwrap();
+        std::fs::write(cache_dir.join("ryuu_flags.json"), "{\"1900\":[false,0]}").unwrap();
         let md = Metadata::load(dir.path());
-        assert_eq!(md.depot_key_hex("42").as_deref(), Some(key.as_str()));
+        assert_eq!(md.app_name(400).as_deref(), Some("Cached Portal"));
+        assert!(!md.drm_flag(1900));
+        // Untouched ids still answer from packed embedded (570 pinned
+        // from the copied games_appid.json.gz).
+        assert_eq!(md.app_name(570).as_deref(), Some("Dota 2"));
     }
 
-    #[tokio::test]
-    async fn refresh_due_failure_stamps_attempt_and_error() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/fallback_depotkeys.json"))
-            .respond_with(ResponseTemplate::new(500))
-            .mount(&server)
-            .await;
-
+    #[test]
+    fn cache_present_detects_layers() {
         let dir = tempfile::tempdir().unwrap();
-        let mut settings = test_settings(dir.path());
-        let url = format!("{}/fallback_depotkeys.json", server.uri());
+        assert!(!Metadata::cache_present(dir.path()));
+        let cache_dir = dir.path().join("store_metadata");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join("ryuu_flags.json.gz"), b"x").unwrap();
+        assert!(Metadata::cache_present(dir.path()));
+    }
 
-        let http = reqwest::Client::new();
-        maybe_refresh_with_urls(&http, dir.path(), &mut settings, &[url]).await;
-
-        let attempt = settings.get_string(keys::PROVIDER_LAST_UPDATE_ATTEMPT);
-        assert!(attempt.is_some());
-        assert_eq!(
-            settings.get_string(keys::PROVIDER_LAST_UPDATE_CHECK),
-            attempt
-        );
-        assert_eq!(
-            settings.get_string(keys::PROVIDER_LAST_UPDATE_SUCCESS),
-            None
-        );
-        let err = settings
-            .get_string(keys::PROVIDER_LAST_UPDATE_ERROR)
-            .expect("error stamped");
-        assert!(!err.is_empty(), "error must be recorded");
-        assert!(
-            !dir.path()
-                .join("store_metadata")
-                .join("fallback_depotkeys.json")
-                .exists()
-        );
+    #[test]
+    fn packed_corrupt_header_misses() {
+        assert_eq!(packed_name(b"", 400), None);
+        assert_eq!(packed_name(b"NMPK\x02\x00\x00\x00", 400), None); // bad version/short
+        assert_eq!(packed_drm(b"XXXX", 400), None);
+        assert_eq!(packed_count(b""), 0);
     }
 }

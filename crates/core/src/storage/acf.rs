@@ -113,10 +113,20 @@ pub(crate) struct AcfInfo {
 
 impl AcfInfo {
     /// `<root>/steamapps/common/<installdir>` when the ACF names one.
+    /// Require a single plain folder component so a corrupt/hostile ACF
+    /// cannot escape `steamapps/common` via absolute or parent paths.
     pub fn install_path(&self) -> Option<PathBuf> {
-        self.installdir
-            .as_ref()
-            .map(|dir| self.library_root.join("steamapps").join("common").join(dir))
+        let dir = self.installdir.as_deref()?;
+        if dir.is_empty() || dir.ends_with('.') || dir.ends_with(' ') || dir.contains(':') {
+            return None;
+        }
+        let mut components = Path::new(dir).components();
+        match (components.next(), components.next()) {
+            (Some(std::path::Component::Normal(_)), None) => {
+                Some(self.library_root.join("steamapps").join("common").join(dir))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -238,4 +248,58 @@ pub(crate) fn readiness(acf: Option<&AcfInfo>) -> (bool, Reason) {
 /// `AppState`) reports `(false, Reason::NotDownloaded)`.
 pub fn status_for(steam_paths: &[PathBuf], app_id: &str) -> (bool, Reason) {
     readiness(find_acf(steam_paths, app_id).as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Component;
+
+    fn info(installdir: &str) -> AcfInfo {
+        AcfInfo {
+            library_root: PathBuf::from("steam"),
+            name: None,
+            installdir: Some(installdir.to_string()),
+            state_flags: 0,
+            bytes_downloaded: 0,
+            bytes_total: 0,
+            has_app_state: true,
+            installed_depots: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn install_path_accepts_plain_folder_name() {
+        assert_eq!(
+            info("Portal").install_path(),
+            Some(PathBuf::from("steam/steamapps/common/Portal"))
+        );
+    }
+
+    #[test]
+    fn install_path_rejects_escaping_or_multi_component_installdir() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "..\\..\\Windows",
+            "../outside",
+            "Portal/..",
+            "Portal/sub",
+            "C:\\Windows",
+            "/etc",
+            "Portal.",
+            "Portal ",
+            "Portal:ads",
+        ] {
+            assert_eq!(info(bad).install_path(), None, "installdir {bad:?}");
+        }
+    }
+
+    #[test]
+    fn install_path_requires_single_normal_component() {
+        let path = info("Portal").install_path().unwrap();
+        let components: Vec<_> = path.components().collect();
+        assert!(matches!(components.last(), Some(Component::Normal(_))));
+    }
 }

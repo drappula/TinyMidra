@@ -15,12 +15,12 @@
 ; /DVERSION=x.y.z or the exe location with /DNEOMIDRA_EXE=<path>.
 
 !define APPNAME    "NeoMidra"
-!define COMPANY    "Midrags"
+!define COMPANY    "drappula"
 !ifndef VERSION
   !define VERSION  "0.1.0"
 !endif
 !define EXENAME    "neomidra.exe"
-!define PUBLISHER  "Midrags"
+!define PUBLISHER  "drappula"
 
 !ifndef NEOMIDRA_EXE
   !define NEOMIDRA_EXE "${__FILEDIR__}\..\..\..\target\release\neomidra.exe"
@@ -100,6 +100,55 @@ dir_leave_ok:
 FunctionEnd
 
 ; ============================================================
+; WaitForExeUnlock — poll until $INSTDIR\neomidra.exe can be opened
+; for writing again. taskkill is asynchronous: the process may be
+; dying (and the OS/AV may hold the image locked) for a beat after
+; the kill returns, and a fixed sleep races that — the File copy
+; then fails with "error opening file for writing" even though
+; NeoMidra is already gone. Polls up to 10s, then gives up and lets
+; the caller's File/RMDir surface its own error.
+; ============================================================
+Function WaitForExeUnlock
+    Push $0
+    Push $1
+    StrCpy $1 0
+  wait_unlock_loop:
+    FileOpen $0 "$INSTDIR\${EXENAME}" a
+    IfErrors wait_unlock_locked
+    FileClose $0
+    Goto wait_unlock_done
+  wait_unlock_locked:
+    Sleep 500
+    IntOp $1 $1 + 1
+    IntCmp $1 20 wait_unlock_done
+    Goto wait_unlock_loop
+  wait_unlock_done:
+    Pop $1
+    Pop $0
+FunctionEnd
+
+; Uninstaller twin of WaitForExeUnlock (NSIS functions called from
+; the uninstaller must carry the un. prefix).
+Function un.WaitForExeUnlock
+    Push $0
+    Push $1
+    StrCpy $1 0
+  un_wait_unlock_loop:
+    FileOpen $0 "$INSTDIR\${EXENAME}" a
+    IfErrors un_wait_unlock_locked
+    FileClose $0
+    Goto un_wait_unlock_done
+  un_wait_unlock_locked:
+    Sleep 500
+    IntOp $1 $1 + 1
+    IntCmp $1 20 un_wait_unlock_done
+    Goto un_wait_unlock_loop
+  un_wait_unlock_done:
+    Pop $1
+    Pop $0
+FunctionEnd
+
+; ============================================================
 ; Main install section
 ; ============================================================
 ; Refuse to install into a folder that isn't named NeoMidra.
@@ -117,8 +166,14 @@ install_dir_ok:
 
     ; Stop a running instance first — its EXE is locked and the
     ; install would fail with "Error opening file for writing".
+    ; taskkill returns before the lock clears, so poll for the
+    ; unlock instead of sleeping a fixed beat.
     nsExec::ExecToLog 'taskkill /F /IM "${EXENAME}" /T'
-    Sleep 2000
+    IfFileExists "$INSTDIR\${EXENAME}" install_exe_present
+    Goto install_skip_wait
+  install_exe_present:
+    Call WaitForExeUnlock
+  install_skip_wait:
 
     SetOutPath "$INSTDIR"
     File /oname=${EXENAME} "${NEOMIDRA_EXE}"
@@ -197,8 +252,10 @@ un_ok:
 FunctionEnd
 
 Section "Uninstall"
-    ; Terminate the app before deleting files
+    ; Terminate the app before deleting files, then wait for the
+    ; exe lock to actually clear (see WaitForExeUnlock).
     nsExec::ExecToLog 'taskkill /F /IM "${EXENAME}" /T'
+    Call un.WaitForExeUnlock
 
     ; Remove files
     RMDir /r "$INSTDIR"

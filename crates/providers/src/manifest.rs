@@ -102,6 +102,8 @@ pub enum ManifestError {
     TruncatedSection { section: &'static str },
     #[error("manifest protobuf invalid: {0}")]
     Protobuf(#[from] prost::DecodeError),
+    #[error("manifest invalid: {0}")]
+    Invalid(String),
     #[error("manifest filename cannot be decrypted with this depot key: {0}")]
     FilenameDecrypt(String),
     #[error("manifest zip container unreadable: {0}")]
@@ -220,15 +222,55 @@ pub fn inspect_manifest(bytes: &[u8]) -> Result<ManifestInfo, ManifestError> {
 
 fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest, ManifestError> {
     let data = unwrap_zip_entry0(bytes)?;
+    if !(28..=MAX_MANIFEST_BYTES).contains(&data.len()) {
+        return Err(ManifestError::Invalid(
+            "Manifest size out of bounds".to_string(),
+        ));
+    }
     let mut pos = 0usize;
-    let payload_bytes = read_section(&data, &mut pos, PROTOBUF_PAYLOAD_MAGIC, "payload")?;
-    let metadata_bytes = read_section(&data, &mut pos, PROTOBUF_METADATA_MAGIC, "metadata")?;
-    // Read and magic-check the signature section (contents are
-    // discarded, as in the decrypt paths; only `view_manifest`
-    // prints it).
-    let _signature = read_section(&data, &mut pos, PROTOBUF_SIGNATURE_MAGIC, "signature")?;
-    if data.len() - pos < 4 {
-        return Err(ManifestError::TruncatedSection { section: "end" });
+    let mut field_count = 0usize;
+    let mut payload_bytes: Option<&[u8]> = None;
+    let mut metadata_bytes: Option<&[u8]> = None;
+    let sections: [(u32, WireKind, &'static str); 3] = [
+        (PROTOBUF_PAYLOAD_MAGIC, WireKind::Payload, "payload"),
+        (PROTOBUF_METADATA_MAGIC, WireKind::Metadata, "metadata"),
+        (PROTOBUF_SIGNATURE_MAGIC, WireKind::Signature, "signature"),
+    ];
+    for (index, (expected_magic, kind, section)) in sections.iter().enumerate() {
+        if data.len() - pos < 8 {
+            return Err(ManifestError::TruncatedSection { section });
+        }
+        let magic = u32::from_le_bytes(data[pos..pos + 4].try_into().expect("magic bytes"));
+        let size =
+            u32::from_le_bytes(data[pos + 4..pos + 8].try_into().expect("size bytes")) as usize;
+        if magic != *expected_magic {
+            return Err(ManifestError::BadMagic {
+                expected: *expected_magic,
+                got: magic,
+            });
+        }
+        pos += 8;
+        if size > data.len() - pos {
+            return Err(ManifestError::TruncatedSection { section });
+        }
+        if index > 0 && size > 65_536 {
+            return Err(ManifestError::Invalid(
+                "Invalid manifest section".to_string(),
+            ));
+        }
+        let body = &data[pos..pos + size];
+        validate_wire(body, *kind, &mut field_count).map_err(ManifestError::Invalid)?;
+        match index {
+            0 => payload_bytes = Some(body),
+            1 => metadata_bytes = Some(body),
+            _ => {}
+        }
+        pos += size;
+    }
+    if data.len() - pos != 4 {
+        return Err(ManifestError::Invalid(
+            "Invalid manifest terminal".to_string(),
+        ));
     }
     let end = u32::from_le_bytes(data[pos..pos + 4].try_into().expect("4-byte end magic"));
     if end != PROTOBUF_ENDOFMANIFEST_MAGIC {
@@ -238,9 +280,149 @@ fn parse_manifest(bytes: &[u8]) -> Result<ParsedManifest, ManifestError> {
         });
     }
     Ok(ParsedManifest {
-        payload: ContentManifestPayload::decode(payload_bytes)?,
-        metadata: ContentManifestMetadata::decode(metadata_bytes)?,
+        payload: ContentManifestPayload::decode(payload_bytes.expect("payload section"))?,
+        metadata: ContentManifestMetadata::decode(metadata_bytes.expect("metadata section"))?,
     })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WireKind {
+    Payload,
+    Metadata,
+    Signature,
+    File,
+    Chunk,
+}
+
+#[derive(Default)]
+struct WireIdentity {
+    depot: Option<u64>,
+    gid: Option<u64>,
+}
+
+/// `_varint` in `sff/manifest/identity.py`: canonical 64-bit varint,
+/// max 10 bytes, last byte <= 1, no overlong zero tails.
+fn wire_varint(data: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let mut value: u64 = 0;
+    for i in 0..10 {
+        if *pos >= data.len() {
+            return Err("Truncated manifest varint".to_string());
+        }
+        let byte = data[*pos];
+        *pos += 1;
+        if i == 9 && byte > 1 {
+            return Err("Manifest varint overflow".to_string());
+        }
+        value |= ((byte & 127) as u64) << (i * 7);
+        if byte & 128 == 0 {
+            if i > 0 && byte == 0 {
+                return Err("Overlong manifest varint".to_string());
+            }
+            return Ok(value);
+        }
+    }
+    Err("Overlong manifest varint".to_string())
+}
+
+/// Bounded protobuf wire validation mirroring `_wire` in
+/// `sff/manifest/identity.py` before prost ever sees the bytes:
+/// per-kind field/wire-type rules, integer-overflow bounds, duplicate
+/// metadata identity rejection, truncated-field checks, and the shared
+/// 4,000,000-field cap.
+fn validate_wire(data: &[u8], kind: WireKind, count: &mut usize) -> Result<WireIdentity, String> {
+    let mut pos = 0usize;
+    let mut ids = WireIdentity::default();
+    while pos < data.len() {
+        *count += 1;
+        if *count > 4_000_000 {
+            return Err("Manifest field limit".to_string());
+        }
+        let tag = wire_varint(data, &mut pos)?;
+        let field = tag >> 3;
+        let wire = (tag & 7) as u8;
+        if field == 0 || field > 0x1fff_ffff {
+            return Err("Invalid manifest field".to_string());
+        }
+        match kind {
+            WireKind::Metadata if field <= 9 && wire != 0 => {
+                return Err("Invalid metadata wire type".to_string());
+            }
+            WireKind::File if field <= 7 => {
+                let expected = if field == 2 || field == 3 { 0 } else { 2 };
+                if wire != expected {
+                    return Err("Invalid file wire type".to_string());
+                }
+            }
+            WireKind::Chunk if field <= 5 => {
+                let expected = match field {
+                    1 => 2,
+                    2 => 5,
+                    _ => 0,
+                };
+                if wire != expected {
+                    return Err("Invalid chunk wire type".to_string());
+                }
+            }
+            _ => {}
+        }
+        if ((kind == WireKind::Payload && field == 1)
+            || (kind == WireKind::File && field == 6)
+            || (kind == WireKind::Signature && field == 1))
+            && wire != 2
+        {
+            return Err("Invalid manifest message wire type".to_string());
+        }
+        match wire {
+            0 => {
+                let value = wire_varint(data, &mut pos)?;
+                if ((kind == WireKind::File && field == 3)
+                    || (kind == WireKind::Chunk && (field == 4 || field == 5)))
+                    && value > 0xffff_ffff
+                {
+                    return Err("Manifest field integer overflow".to_string());
+                }
+                if kind == WireKind::Metadata {
+                    if ([1u64, 3, 7, 8, 9].contains(&field) && value > 0xffff_ffff)
+                        || (field == 4 && value > 1)
+                    {
+                        return Err("Metadata integer overflow".to_string());
+                    }
+                    if field == 1 {
+                        if ids.depot.is_some() {
+                            return Err("Duplicate manifest identity".to_string());
+                        }
+                        ids.depot = Some(value);
+                    } else if field == 2 {
+                        if ids.gid.is_some() {
+                            return Err("Duplicate manifest identity".to_string());
+                        }
+                        ids.gid = Some(value);
+                    }
+                }
+            }
+            1 => pos += 8,
+            5 => pos += 4,
+            2 => {
+                let length = wire_varint(data, &mut pos)?;
+                if length > (data.len() - pos) as u64 {
+                    return Err("Truncated manifest field".to_string());
+                }
+                let length = length as usize;
+                let child = &data[pos..pos + length];
+                if kind == WireKind::Payload && field == 1 {
+                    validate_wire(child, WireKind::File, count)?;
+                } else if kind == WireKind::File && field == 6 {
+                    validate_wire(child, WireKind::Chunk, count)?;
+                }
+                pos += length;
+            }
+            _ => return Err("Unsupported manifest wire type".to_string()),
+        }
+        if pos > data.len() {
+            return Err("Truncated manifest field".to_string());
+        }
+    }
+    Ok(ids)
 }
 
 /// `_stream_from_manifest_bytes` in `crypto.py`: entry 0 of the
@@ -276,35 +458,6 @@ fn unwrap_zip_entry0(bytes: &[u8]) -> Result<Cow<'_, [u8]>, ManifestError> {
         )));
     }
     Ok(Cow::Owned(data))
-}
-
-/// `_read_manifest_section`: `<II` header (magic, size), then
-/// exactly `size` bytes.
-fn read_section<'a>(
-    data: &'a [u8],
-    pos: &mut usize,
-    expected_magic: u32,
-    section: &'static str,
-) -> Result<&'a [u8], ManifestError> {
-    if data.len() - *pos < 8 {
-        return Err(ManifestError::TruncatedHeader);
-    }
-    let magic = u32::from_le_bytes(data[*pos..*pos + 4].try_into().expect("magic bytes"));
-    let size =
-        u32::from_le_bytes(data[*pos + 4..*pos + 8].try_into().expect("size bytes")) as usize;
-    if magic != expected_magic {
-        return Err(ManifestError::BadMagic {
-            expected: expected_magic,
-            got: magic,
-        });
-    }
-    *pos += 8;
-    if size > data.len() - *pos {
-        return Err(ManifestError::TruncatedSection { section });
-    }
-    let body = &data[*pos..*pos + size];
-    *pos += size;
-    Ok(body)
 }
 
 /// Decrypt every mapping filename/linktarget in place when the
@@ -443,14 +596,35 @@ mod tests {
         out
     }
 
+    fn signature_bytes() -> Vec<u8> {
+        // ContentManifestSignature: field 1 (bytes), a 32-byte signature.
+        let mut out = vec![0x0A, 0x20];
+        out.extend_from_slice(&[0x99; 32]);
+        out
+    }
+
     /// Sections in the order `crypto.py` reads them: payload,
     /// metadata, signature, then the bare end-of-manifest magic.
     fn assemble(payload_bytes: &[u8], metadata_bytes: &[u8]) -> Vec<u8> {
         let mut out = section(0x71F6_17D0, payload_bytes);
         out.extend(section(0x1F48_12BE, metadata_bytes));
-        out.extend(section(0x1B81_B817, &[0x99; 32]));
+        out.extend(section(0x1B81_B817, &signature_bytes()));
         out.extend_from_slice(&0x32C4_15AB_u32.to_le_bytes());
         out
+    }
+
+    fn varint(mut value: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let byte = (value & 0x7F) as u8;
+            value >>= 7;
+            if value != 0 {
+                out.push(byte | 0x80);
+            } else {
+                out.push(byte);
+                return out;
+            }
+        }
     }
 
     fn build_manifest(key: &[u8; 32], filenames_encrypted: bool) -> Vec<u8> {
@@ -531,7 +705,10 @@ mod tests {
         // Bad section magic / truncated input are ManifestErrors too.
         assert!(matches!(
             inspect_manifest(b"<html>404</html>"),
-            Err(ManifestError::BadMagic { .. } | ManifestError::TruncatedHeader)
+            Err(ManifestError::Invalid(_)
+                | ManifestError::BadMagic { .. }
+                | ManifestError::TruncatedHeader
+                | ManifestError::TruncatedSection { .. })
         ));
         let valid = build_manifest(&KEY, true);
         assert!(inspect_manifest(&valid[..valid.len() - 2]).is_err());
@@ -569,13 +746,95 @@ mod tests {
         let (payload, metadata) = fixture_parts(&KEY, true);
         let mut bytes = section(0x71F6_17D0, &payload);
         bytes.extend(section(0xDEAD_BEEF, &metadata));
-        bytes.extend(section(0x1B81_B817, &[0x99; 32]));
+        bytes.extend(section(0x1B81_B817, &signature_bytes()));
         bytes.extend_from_slice(&0x32C4_15AB_u32.to_le_bytes());
         let err = decrypt_manifest(&bytes, &KEY).expect_err("bad metadata magic must fail");
         assert!(
             matches!(err, ManifestError::BadMagic { .. }),
             "expected BadMagic, got {err:?}"
         );
+    }
+
+    #[test]
+    fn inspect_manifest_rejects_oversize_and_short_raw() {
+        let short = inspect_manifest(b"<html>404</html>").expect_err("short input must reject");
+        assert!(short.to_string().contains("size out of bounds"), "{short}");
+        let oversize = vec![0u8; MAX_MANIFEST_BYTES + 1];
+        let err = inspect_manifest(&oversize).expect_err("oversize raw must reject");
+        assert!(err.to_string().contains("size out of bounds"), "{err}");
+    }
+
+    #[test]
+    fn inspect_manifest_rejects_oversize_metadata_section() {
+        let (_, mut metadata) = fixture_parts(&KEY, true);
+        // Append valid unknown fields (field 10, varint 0) until the
+        // section crosses Python's 64 KiB secondary-section cap while
+        // staying a decodable protobuf for prost.
+        while metadata.len() <= 65536 {
+            metadata.extend_from_slice(&[0x50, 0x00]);
+        }
+        let raw = assemble(&[], &metadata);
+        let err = inspect_manifest(&raw).expect_err("metadata section over 64 KiB must reject");
+        assert!(err.to_string().contains("section"), "{err}");
+    }
+
+    #[test]
+    fn inspect_manifest_rejects_duplicate_identity() {
+        let mut metadata = Vec::new();
+        for _ in 0..2 {
+            metadata.push(0x08); // field 1, wire 0 (depot_id)
+            metadata.extend(varint(400));
+        }
+        metadata.push(0x10); // field 2, wire 0 (gid_manifest)
+        metadata.extend(varint(GID));
+        let raw = assemble(&[], &metadata);
+        let err = inspect_manifest(&raw).expect_err("duplicate depot identity must reject");
+        assert!(
+            err.to_string().contains("Duplicate manifest identity"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn inspect_manifest_rejects_invalid_wire_types() {
+        // Metadata field 1 must be varint; a length-delimited value is
+        // a wire-type violation Python rejects before prost.
+        let raw = assemble(&[], &[0x0A, 0x00, 0x10, 0x01]);
+        let err = inspect_manifest(&raw).expect_err("wrong metadata wire type must reject");
+        assert!(
+            err.to_string().contains("Invalid metadata wire type"),
+            "{err}"
+        );
+        // Payload field 1 is a nested file message and must be wire 2.
+        let raw = assemble(&[0x08, 0x00], &fixture_parts(&KEY, true).1);
+        let err = inspect_manifest(&raw).expect_err("wrong payload wire type must reject");
+        assert!(
+            err.to_string()
+                .contains("Invalid manifest message wire type"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn inspect_manifest_rejects_malformed_varint_and_field_cap() {
+        let metadata = fixture_parts(&KEY, true).1;
+        // Overlong tag varint (continuation followed by zero).
+        let raw = assemble(&[0x80, 0x00], &metadata);
+        let err = inspect_manifest(&raw).expect_err("overlong varint must reject");
+        assert!(
+            err.to_string().contains("Overlong manifest varint"),
+            "{err}"
+        );
+
+        // One past the 4,000,000-field cap across all sections, using
+        // unknown varint fields (2 bytes each) so prost would accept.
+        let mut payload = Vec::with_capacity(4_000_001 * 2);
+        for _ in 0..4_000_001 {
+            payload.extend_from_slice(&[0x50, 0x00]);
+        }
+        let raw = assemble(&payload, &metadata);
+        let err = inspect_manifest(&raw).expect_err("field cap must reject");
+        assert!(err.to_string().contains("Manifest field limit"), "{err}");
     }
 
     #[test]

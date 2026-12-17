@@ -38,10 +38,9 @@
 //!   name, and members failing inspect are skipped — Python's
 //!   `_collect_manifests` semantics (fix round 1 withdrew the
 //!   Task 11b whole-bundle rejection the brief had prescribed).
-//! * `_apply_pins`' steam-copy step (`install_lua_to_steam`,
-//!   providers-side) is not done: pins are written to the first
-//!   existing Lua candidate, which is the stplug-in file in the
-//!   normal case.
+//! * Shared-depot `setManifestid` conflicts are resolved against
+//!   other stplug-in Lua files: pins for uninstalled apps are
+//!   commented so they cannot override an installed/fixed game's pin.
 //! * The manifests `DownloadRequired` stage carries
 //!   `Reason::Busy` as a placeholder: core `Reason` has no
 //!   manifests-pending variant, and the stage's `message` carries
@@ -1178,9 +1177,9 @@ fn lua_pin_paths(ctx: &FixesCtx, app_id: &str) -> Vec<PathBuf> {
 }
 
 /// Python `_apply_pins`: write the pins into the first existing Lua
-/// candidate (failures logged, next candidate tried). Its
-/// `install_lua_to_steam` copy step is providers-side and deferred
-/// (see module docs).
+/// candidate, then install that pinned Lua into the primary Steam
+/// `config/stplug-in/{app_id}.lua` (`install_lua_to_steam`) so Steam
+/// actually loads the pins before the update lock runs.
 fn apply_pins(ctx: &FixesCtx, app_id: &str, manifest_map: &HashMap<String, String>) -> usize {
     tracing::debug!(
         "fixes: applying pins for app {app_id} ({} depot(s))",
@@ -1193,6 +1192,9 @@ fn apply_pins(ctx: &FixesCtx, app_id: &str, manifest_map: &HashMap<String, Strin
         match write_manifest_pins_to_lua(&path, manifest_map) {
             Ok(pinned) => {
                 tracing::debug!("fixes: pinned {pinned} depot(s) into {}", path.display());
+                if pinned > 0 {
+                    install_pinned_lua_to_steam(ctx, app_id, &path);
+                }
                 return pinned;
             }
             Err(err) => {
@@ -1203,6 +1205,43 @@ fn apply_pins(ctx: &FixesCtx, app_id: &str, manifest_map: &HashMap<String, Strin
     }
     tracing::debug!("fixes: no Lua found to pin for {app_id}");
     0
+}
+
+/// Install a pinned Lua into the primary Steam stplug-in dir,
+/// mirroring Python `_apply_pins`'s `install_lua_to_steam` step.
+/// Sanitizes shared-depot pin conflicts before writing.
+fn install_pinned_lua_to_steam(ctx: &FixesCtx, app_id: &str, source_path: &Path) {
+    let Some(primary) = ctx.steam_paths.first() else {
+        return;
+    };
+    let text = match fs::read_to_string(source_path) {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::warn!(
+                "fixes: could not read pinned Lua {}: {err}",
+                source_path.display()
+            );
+            return;
+        }
+    };
+    let sanitized = crate::update_pins::sanitize_shared_depot_pins(primary, app_id, &text);
+    let dest = primary
+        .join("config")
+        .join("stplug-in")
+        .join(format!("{app_id}.lua"));
+    if source_path == dest && sanitized == text {
+        return;
+    }
+    match crate::fs_atomic::write_atomic(&dest, sanitized.as_bytes()) {
+        Ok(()) => tracing::debug!(
+            "fixes: installed pinned Lua to Steam config: {}",
+            dest.display()
+        ),
+        Err(err) => tracing::warn!(
+            "fixes: could not install pinned Lua to {}: {err}",
+            dest.display()
+        ),
+    }
 }
 
 /// Set one AppState field to a string value, inserting the key when
@@ -1283,7 +1322,8 @@ fn clear_acf_error_state(ctx: &FixesCtx, app_id: &str) {
             }
         }
         if patched {
-            fs::write(&acf_path, crate::storage::vdf::render(&doc))
+            let rendered = crate::storage::vdf::render(&doc);
+            crate::fs_atomic::write_atomic(&acf_path, rendered.as_bytes())
                 .map_err(|err| err.to_string())?;
         }
         Ok(patched)
@@ -1461,14 +1501,131 @@ fn guess_suffix(head: &[u8], name: &str) -> &'static str {
     }
 }
 
+/// Windows path normalization strips trailing dots/spaces and treats
+/// `:` as an alternate-data-stream separator; reject such members plus
+/// empty/dot/parent components before extraction.
+fn unsafe_member_name(name: &str, is_dir: bool) -> bool {
+    if name.is_empty() || name.contains('\0') || name.starts_with('/') || name.starts_with('\\') {
+        return true;
+    }
+    let parts: Vec<&str> = name.split(['/', '\\']).collect();
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            if is_dir && idx > 0 && idx + 1 == parts.len() {
+                continue;
+            }
+            return true;
+        }
+        if *part == "." || *part == ".." {
+            return true;
+        }
+        if part.ends_with('.') || part.ends_with(' ') || part.contains(':') {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_reparse_metadata(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Create `dir` (which must be `root` or below it) one component at a
+/// time, refusing symlink/junction components and verifying every
+/// existing component canonicalizes inside `root`.
+fn ensure_safe_dir(root: &Path, dir: &Path) -> Result<(), String> {
+    let root_canon = fs::canonicalize(root).map_err(|err| err.to_string())?;
+    let rel = dir.strip_prefix(root).map_err(|_| {
+        format!(
+            "{} escapes destination root {}",
+            dir.display(),
+            root.display()
+        )
+    })?;
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(format!("invalid path component in {}", dir.display()));
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(md) => {
+                if is_reparse_metadata(&md) {
+                    return Err(format!(
+                        "refusing symlink/junction path {}",
+                        current.display()
+                    ));
+                }
+                if !md.is_dir() {
+                    return Err(format!("{} is not a directory", current.display()));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let md = fs::symlink_metadata(&current).map_err(|err| err.to_string())?;
+                        if is_reparse_metadata(&md) || !md.is_dir() {
+                            return Err(format!("unsafe directory {}", current.display()));
+                        }
+                    }
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+        let canon = fs::canonicalize(&current).map_err(|err| err.to_string())?;
+        if !canon.starts_with(&root_canon) {
+            return Err(format!(
+                "{} escapes destination root {}",
+                current.display(),
+                root.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_safe_target(target: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(target) {
+        Ok(md) if is_reparse_metadata(&md) || md.is_dir() => Err(format!(
+            "refusing unsafe existing target {}",
+            target.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 /// Mirror of Python's `safe_extract_zip` (via `enclosed_name`, which
-/// refuses absolute/`..` members): write every member under `dest`.
+/// refuses absolute/`..` members), further rejecting Windows-unsafe
+/// member components and verifying containment before writing.
 fn extract_zip<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     dest: &Path,
 ) -> Result<(), String> {
     for idx in 0..archive.len() {
         let mut entry = archive.by_index(idx).map_err(|err| err.to_string())?;
+        let is_dir = entry.is_dir();
+        if unsafe_member_name(entry.name(), is_dir) {
+            tracing::warn!(
+                "fixes: skipping unsafe zip member {:?} (Windows-unsafe component)",
+                entry.name()
+            );
+            continue;
+        }
         let Some(rel) = entry.enclosed_name() else {
             tracing::warn!(
                 "fixes: skipping unsafe zip member {:?} (absolute or parent-traversing path)",
@@ -1477,28 +1634,36 @@ fn extract_zip<R: Read + Seek>(
             continue;
         };
         let target = dest.join(&rel);
-        if entry.is_dir() {
-            fs::create_dir_all(&target).map_err(|err| err.to_string())?;
+        if is_dir {
+            ensure_safe_dir(dest, &target)?;
             continue;
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-        }
+        let parent = target.parent().unwrap_or(dest);
+        ensure_safe_dir(dest, parent)?;
+        ensure_safe_target(&target)?;
         let mut out = fs::File::create(&target).map_err(|err| err.to_string())?;
         std::io::copy(&mut entry, &mut out).map_err(|err| err.to_string())?;
     }
     Ok(())
 }
 
-fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
-    fs::create_dir_all(destination).map_err(|err| err.to_string())?;
+fn copy_tree(source: &Path, destination: &Path, root: &Path) -> Result<(), String> {
+    ensure_safe_dir(root, destination)?;
     for entry in fs::read_dir(source).map_err(|err| err.to_string())? {
         let entry = entry.map_err(|err| err.to_string())?;
         let path = entry.path();
+        let md = fs::symlink_metadata(&path).map_err(|err| err.to_string())?;
+        if is_reparse_metadata(&md) {
+            return Err(format!(
+                "refusing symlink/junction in fix payload {}",
+                path.display()
+            ));
+        }
         let target = destination.join(entry.file_name());
-        if path.is_dir() {
-            copy_tree(&path, &target)?;
+        if md.is_dir() {
+            copy_tree(&path, &target, root)?;
         } else {
+            ensure_safe_target(&target)?;
             fs::copy(&path, &target).map_err(|err| err.to_string())?;
         }
     }
@@ -1514,22 +1679,42 @@ fn merge_tree(source: &Path, destination: &Path) -> Result<usize, String> {
         .flatten()
         .map(|entry| entry.path())
         .collect();
-    let root = if entries.len() == 1 && entries[0].is_dir() {
-        entries[0].clone()
+    let root = if entries.len() == 1 {
+        let md = fs::symlink_metadata(&entries[0]).map_err(|err| err.to_string())?;
+        if is_reparse_metadata(&md) {
+            return Err(format!(
+                "refusing symlink/junction in fix payload {}",
+                entries[0].display()
+            ));
+        }
+        if md.is_dir() {
+            entries[0].clone()
+        } else {
+            source.to_path_buf()
+        }
     } else {
         source.to_path_buf()
     };
+    ensure_safe_dir(destination, destination)?;
     let mut written = 0;
     for entry in fs::read_dir(&root).map_err(|err| err.to_string())? {
         let entry = entry.map_err(|err| err.to_string())?;
         let path = entry.path();
+        let md = fs::symlink_metadata(&path).map_err(|err| err.to_string())?;
+        if is_reparse_metadata(&md) {
+            return Err(format!(
+                "refusing symlink/junction in fix payload {}",
+                path.display()
+            ));
+        }
         let target = destination.join(entry.file_name());
-        if path.is_dir() {
-            copy_tree(&path, &target)?;
+        if md.is_dir() {
+            copy_tree(&path, &target, destination)?;
         } else {
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                ensure_safe_dir(destination, parent)?;
             }
+            ensure_safe_target(&target)?;
             fs::copy(&path, &target).map_err(|err| err.to_string())?;
         }
         written += 1;
@@ -2054,6 +2239,83 @@ mod tests {
         buf.into_inner()
     }
 
+    #[test]
+    fn extract_zip_skips_windows_unsafe_member_names() {
+        let dest = tempfile::tempdir().unwrap();
+        let bytes = zip_bytes(&[
+            ("safe.txt", b"OK"),
+            ("dir./evil.txt", b"BAD"),
+            ("trail /evil2.txt", b"BAD"),
+            ("ads.txt:zone", b"BAD"),
+            ("colon:dir/evil3.txt", b"BAD"),
+        ]);
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        extract_zip(&mut archive, dest.path()).unwrap();
+        assert_eq!(std::fs::read(dest.path().join("safe.txt")).unwrap(), b"OK");
+        let mut found = Vec::new();
+        fn walk(dir: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+        }
+        walk(dest.path(), &mut found);
+        for name in ["evil.txt", "evil2.txt", "evil3.txt", "ads.txt"] {
+            assert!(
+                !found.iter().any(|n| n == name),
+                "unsafe file written: {name}"
+            );
+        }
+        assert!(
+            !dest.path().join("ads.txt:zone").exists(),
+            "alternate data stream member must be rejected"
+        );
+    }
+
+    #[test]
+    fn merge_tree_refuses_junction_parent_in_destination() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("linked")).unwrap();
+        std::fs::write(src.path().join("linked/evil.txt"), b"BAD").unwrap();
+        // A second top-level entry prevents merge_tree's single-folder unwrap.
+        std::fs::write(src.path().join("other.txt"), b"OK").unwrap();
+        let link = dest.path().join("linked");
+        #[cfg(windows)]
+        let created = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &outside.path().to_string_lossy(),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        #[cfg(not(windows))]
+        let created = false;
+        if !created {
+            return;
+        }
+        let result = merge_tree(src.path(), dest.path());
+        assert!(result.is_err(), "merge_tree must refuse junction parent");
+        assert!(
+            !outside.path().join("evil.txt").exists(),
+            "file escaped through junction into outside dir"
+        );
+    }
+
     fn fix_zip() -> Vec<u8> {
         zip_bytes(&[("fix.txt", b"FIXED"), ("sub/nested.txt", b"NESTED")])
     }
@@ -2228,6 +2490,72 @@ mod tests {
             let trimmed = line.trim_start();
             trimmed.starts_with("setManifestid(4001")
         })
+    }
+
+    #[tokio::test]
+    async fn apply_fix_pins_saved_lua_copy_into_stplug_in_and_locks() {
+        let (_dir, steam, data) = make_tree();
+        write_acf_depots(&steam, READY_FLAGS, 100, 100, &[("4001", "123")]);
+        // No stplug-in Lua: `_apply_pins` finds the saved_lua copy and
+        // must install it to Steam before the update lock runs.
+        fs::remove_file(steam.join("config/stplug-in/400.lua")).ok();
+        fs::create_dir_all(data.join("saved_lua")).unwrap();
+        fs::write(
+            data.join("saved_lua/400.lua"),
+            "addappid(400)\n-- setManifestid(4001, \"111\")\n",
+        )
+        .unwrap();
+        seed_game_files(&steam);
+        let server = TestServer::start(fix_zip(), manifest_zip(), Arc::new(|| {}));
+        seed_index(
+            &data,
+            json!({
+                "400": {
+                    "name": "Test Game",
+                    "fix": [server.url("catbox.moe/fix.zip")],
+                    "manifests": [server.url("manifests.zip")],
+                }
+            }),
+        );
+        let ctx = Arc::new(test_ctx(steam.clone(), data.clone()));
+        let (supply_tx, supply_rx) = tokio::sync::mpsc::channel(4);
+        let (events_tx, events_rx) = tokio::sync::mpsc::channel(256);
+        let spawned_ctx = Arc::clone(&ctx);
+        let handle = tokio::spawn(async move {
+            apply_fix(
+                &spawned_ctx,
+                "400",
+                CancellationToken::new(),
+                supply_rx,
+                events_tx,
+            )
+            .await
+        });
+        let stages = collect(events_rx).await;
+        let result = handle.await.unwrap();
+        drop(supply_tx);
+
+        assert!(result.is_ok(), "apply_fix failed: {result:?}");
+        assert!(
+            stages
+                .iter()
+                .any(|stage| matches!(stage, FixStage::Done { .. })),
+            "stages: {stages:?}"
+        );
+        assert!(lua_has_active_pin(&steam), "pins must reach stplug-in");
+        let lua = fs::read_to_string(steam.join("config/stplug-in/400.lua")).unwrap();
+        assert!(lua.contains("setManifestid(4001, \"123\")"), "lua: {lua}");
+        let lock = crate::update_pins::set_game_allow_update(&steam, "400", false);
+        assert!(
+            lock.ok && lock.target_found,
+            "lock found pinned lua: {lock:?}"
+        );
+        assert!(
+            steam
+                .join("config/stplug-in/00_LetUpdate_override.lua")
+                .is_file(),
+            "update lock override installed"
+        );
     }
 
     #[tokio::test]

@@ -63,6 +63,7 @@
 //!   the library rows (Task 25).
 
 use crate::cover;
+use crate::screens::DISCORD_URL;
 use crate::screens::home;
 use crate::screens::library::reason_label;
 use crate::screens::provider_flow::{self, success_color};
@@ -85,9 +86,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
-
-/// Discord invite on the empty list (`DISCORD_URL` in `fixes.js`).
-pub(crate) const DISCORD_URL: &str = "https://discord.gg/steamidra";
 
 /// The list footer's explanatory line (`renderList` in `fixes.js`).
 const LIST_INTRO: &str = "Fixes replace files inside a game you already downloaded. \
@@ -405,18 +403,27 @@ fn load_task(app: &App) -> Task<Message> {
     let Some(root) = app.steam_path.clone() else {
         return Task::none();
     };
+    let generation = app.fixes_generation.load(Ordering::SeqCst);
     Task::perform(
         async move {
             let ctx = FixesCtx::new(steam_path::libraries(&root), data_dir());
             list_games(&ctx).await
         },
-        Message::FixesListLoaded,
+        move |games| Message::FixesListLoaded(generation, games),
     )
 }
 
 /// The scan landed: store the rows and kick off their covers (the
 /// JS `bindRows` `setCover` walk), deduped against the cache.
-pub(crate) fn loaded(app: &mut App, mut games: Vec<FixGameRow>) -> Task<Message> {
+pub(crate) fn loaded(app: &mut App, generation: u64, mut games: Vec<FixGameRow>) -> Task<Message> {
+    let current = app.fixes_generation.load(Ordering::SeqCst);
+    if generation != current {
+        tracing::debug!(
+            "fixes: dropping stale list scan (generation {generation} != current {current}, {} row(s) discarded)",
+            games.len()
+        );
+        return Task::none();
+    }
     // Store-name resolution first, as in the library list
     // (Python's `_resolve_name` over the shared game-list cache).
     for game in &mut games {
@@ -931,13 +938,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
     mouse_area(
         scrollable(centered)
             .id("fixes-scroll")
-            .on_scroll(|vp| home::scroll_view_message("fixes-scroll", vp))
+            .on_scroll(|vp| home::scroll_bounds_message("fixes-scroll", vp))
             .direction(home::slim_scrollbars())
             .style(home::slim_scrollbar_style)
             .width(Length::Fill)
             .height(Length::Fill),
     )
-    .on_scroll(|delta| home::smooth_wheel_message("fixes-scroll", delta))
+    .on_scroll(|delta| home::wheel_pending_message("fixes-scroll", delta))
     .into()
 }
 
@@ -1009,24 +1016,25 @@ fn fixes_row<'a>(
     let p = theme::palette();
     let tile: Element<'_, Message> = if let Some(handle) = app.covers.get(&game.app_id) {
         image(handle.clone())
-            .width(48.0)
-            .height(32.0)
+            .width(53.0)
+            .height(35.0)
             .content_fit(iced::ContentFit::Cover)
             .into()
     } else {
-        container(Space::new()).width(48.0).height(32.0).into()
+        container(Space::new()).width(53.0).height(35.0).into()
     };
     let cover_box =
         container(tile)
-            .width(48.0)
-            .height(32.0)
+            .width(53.0)
+            .height(35.0)
             .clip(true)
             .style(move |_theme: &iced::Theme| container::Style {
-                background: Some(iced::Background::Color(Color::from_rgba(
-                    1.0, 1.0, 1.0, 0.05,
+                background: Some(iced::Background::Color(theme::white_blend_over(
+                    0.05,
+                    theme::card_bg(),
                 ))),
                 border: iced::Border {
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+                    color: theme::white_blend_over(0.10, theme::card_bg()),
                     width: 1.0,
                     radius: 4.0.into(),
                 },
@@ -1035,7 +1043,7 @@ fn fixes_row<'a>(
     let name_color = if game.ready { p.fg } else { p.muted };
     let text_column = column![
         text(game.name.clone())
-            .size(13)
+            .size(14)
             .font(home::semibold())
             .color(name_color),
         status_chip(game),
@@ -1044,25 +1052,30 @@ fn fixes_row<'a>(
     .width(Length::Fill);
     let focused = app.focus_target == Some(FocusTarget::FixesRow(game.app_id.clone()));
     let widget = button(
-        row![cover_box, text_column, home::chevron_icon(16.0)]
-            .spacing(12)
+        row![cover_box, text_column, home::chevron_icon(18.0)]
+            .spacing(13)
             .align_y(Alignment::Center)
             .padding(Padding {
-                top: 7.0,
-                right: 12.0,
-                bottom: 7.0,
-                left: 12.0,
+                top: 8.0,
+                right: 13.0,
+                bottom: 8.0,
+                left: 13.0,
             })
             .width(Length::Fill),
     )
     .width(Length::Fill)
+    // The row inside already carries its own padding; the button's
+    // default padding would squeeze the fixed-height row's contents
+    // (chip text clipped at small heights).
+    .padding(0.0)
     .on_press(Message::FixGameClicked(game.app_id.clone()))
     .style(move |_theme: &iced::Theme, status: button::Status| {
         // `.simple-result:hover` (glass override): a faint white wash.
         let hovered = home::is_hovered(status);
         button::Style {
-            background: hovered.then_some(iced::Background::Color(Color::from_rgba(
-                1.0, 1.0, 1.0, 0.06,
+            background: hovered.then_some(iced::Background::Color(theme::white_blend_over(
+                0.06,
+                theme::card_bg(),
             ))),
             border: home::focus_ring(
                 focused,
@@ -1077,13 +1090,14 @@ fn fixes_row<'a>(
             ..button::Style::default()
         }
     });
-    // `.simple-result` rows are a fixed 54px with centered content;
+    // `.simple-result` rows are a fixed 59px (1.1× the CSS 54px)
+    // with centered content;
     // the button's auto height hugged its content and cramped the
     // cover/name/chip against the card edges.
     container(widget)
         .width(Length::Fill)
-        .height(Length::Fixed(54.0))
-        .center_y(Length::Fixed(54.0))
+        .height(Length::Fixed(59.0))
+        .center_y(Length::Fixed(59.0))
         .into()
 }
 
@@ -1094,29 +1108,27 @@ fn status_chip(game: &FixGameRow) -> Element<'static, Message> {
     let (fg, bg, border) = if game.ready {
         (
             success_color(),
-            iced::Background::Color(Color::from_rgba(
-                95.0 / 255.0,
-                208.0 / 255.0,
-                138.0 / 255.0,
-                0.12,
-            )),
-            Color::from_rgba(95.0 / 255.0, 208.0 / 255.0, 138.0 / 255.0, 0.35),
+            iced::Background::Color(p.success_soft),
+            theme::blend_over(
+                Color::from_rgba(95.0 / 255.0, 208.0 / 255.0, 138.0 / 255.0, 0.35),
+                theme::card_bg(),
+            ),
         )
     } else {
         (
             p.muted,
-            iced::Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.045)),
-            Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+            iced::Background::Color(theme::white_blend_over(0.045, theme::card_bg())),
+            theme::white_blend_over(0.10, theme::card_bg()),
         )
     };
     let marker: Element<'static, Message> = if game.ready {
-        check_icon(10.0).into()
+        check_icon(11.0).into()
     } else if game.reason == neomidra_core::library::Reason::NotDownloaded {
-        x_icon(10.0).into()
+        x_icon(11.0).into()
     } else {
         container(Space::new())
-            .width(5.0)
-            .height(5.0)
+            .width(5.5)
+            .height(5.5)
             .style(move |_theme: &iced::Theme| container::Style {
                 background: Some(iced::Background::Color(fg)),
                 border: iced::Border {
@@ -1131,18 +1143,18 @@ fn status_chip(game: &FixGameRow) -> Element<'static, Message> {
         row![
             marker,
             text(status_line(game))
-                .size(11)
+                .size(12)
                 .font(home::semibold())
                 .color(fg)
         ]
-        .spacing(6)
+        .spacing(7)
         .align_y(Alignment::Center),
     )
     .padding(Padding {
         top: 2.0,
-        right: 9.0,
+        right: 10.0,
         bottom: 2.0,
-        left: 9.0,
+        left: 10.0,
     })
     .style(move |_theme: &iced::Theme| container::Style {
         background: Some(bg),
@@ -1369,7 +1381,7 @@ fn flow_button_widgets(app: &App, stage: &FixStage) -> Vec<Element<'static, Mess
 /// A `.simple-primary` button (accent fill).
 fn primary_button(label: &str, message: Message, focused: bool) -> Element<'static, Message> {
     let p = theme::palette();
-    button(text(label.to_string()).size(14))
+    button(text(label.to_string()).size(14).align_y(Alignment::Center))
         .on_press(message)
         .padding(Padding {
             top: 6.0,
@@ -1384,7 +1396,7 @@ fn primary_button(label: &str, message: Message, focused: bool) -> Element<'stat
                 border: home::focus_ring(
                     focused,
                     iced::Border {
-                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+                        color: theme::white_blend_over(0.18, theme::palette().accent),
                         width: 1.0,
                         radius: 10.0.into(),
                     },
@@ -1400,7 +1412,7 @@ fn primary_button(label: &str, message: Message, focused: bool) -> Element<'stat
 /// The disabled "Steam is open" primary button: no press target.
 fn disabled_primary(label: &str) -> Element<'static, Message> {
     let p = theme::palette();
-    button(text(label.to_string()).size(14))
+    button(text(label.to_string()).size(14).align_y(Alignment::Center))
         .padding(Padding {
             top: 6.0,
             right: 20.0,
@@ -1494,15 +1506,52 @@ mod tests {
         }
     }
 
+    fn current_fixes_generation(app: &App) -> u64 {
+        app.fixes_generation.load(Ordering::SeqCst)
+    }
+
+    fn load_rows(app: &mut App, rows: Vec<FixGameRow>) {
+        let generation = current_fixes_generation(app);
+        let _task = app.update(Message::FixesListLoaded(generation, rows));
+    }
+
     fn loaded_app(rows: Vec<FixGameRow>) -> App {
         let mut app = make_app();
         let _task = app.update(Message::FixesOpened);
-        let _task = app.update(Message::FixesListLoaded(rows));
+        let generation = current_fixes_generation(&app);
+        let _task = app.update(Message::FixesListLoaded(generation, rows));
         app
     }
 
     fn button_labels(stage: &FixStage) -> Vec<&'static str> {
         flow_buttons(stage).iter().map(|b| b.label()).collect()
+    }
+
+    #[test]
+    fn stale_list_load_from_previous_open_is_ignored() {
+        let mut app = make_app();
+        let _task = app.update(Message::FixesOpened);
+        let stale = current_fixes_generation(&app);
+        let _task = app.update(Message::FixesOpened);
+        let fresh = current_fixes_generation(&app);
+        assert_ne!(stale, fresh);
+
+        let _task = app.update(Message::FixesListLoaded(
+            stale,
+            vec![row("999", "Stale", true, Reason::Ready, true)],
+        ));
+        assert!(
+            app.fixes.games.is_none(),
+            "stale list scan must not land on the fresh panel"
+        );
+
+        let _task = app.update(Message::FixesListLoaded(
+            fresh,
+            vec![row("400", "Portal", true, Reason::Ready, true)],
+        ));
+        let games = app.fixes.games.as_ref().expect("fresh scan landed");
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].app_id, "400");
     }
 
     #[test]
@@ -1863,7 +1912,7 @@ mod tests {
 
         let ready = row("400", "Portal", true, Reason::Ready, true);
         let busy = row("401", "Half-Life", false, Reason::Busy, true);
-        let _task = app.update(Message::FixesListLoaded(vec![ready, busy]));
+        load_rows(&mut app, vec![ready, busy]);
         assert_eq!(app.fixes.games.as_ref().unwrap().len(), 2);
         drop(app.view());
 
@@ -2004,13 +2053,10 @@ mod tests {
         assert!(app.fixes.active.is_none());
 
         // Closing the panel outright also cancels a running flow.
-        let _task = app.update(Message::FixesListLoaded(vec![row(
-            "400",
-            "Portal",
-            true,
-            Reason::Ready,
-            true,
-        )]));
+        load_rows(
+            &mut app,
+            vec![row("400", "Portal", true, Reason::Ready, true)],
+        );
         let _task = app.update(Message::FixGameClicked("400".to_string()));
         let token = app.fixes.cancel.clone().expect("cancel token");
         let _task = app.update(Message::ClosePanel);
@@ -2027,13 +2073,10 @@ mod tests {
     fn flow_button_clicks_are_wired() {
         let (mut app, opened) = recorder_app();
         let _task = app.update(Message::FixesOpened);
-        let _task = app.update(Message::FixesListLoaded(vec![row(
-            "400",
-            "Portal",
-            true,
-            Reason::Ready,
-            true,
-        )]));
+        load_rows(
+            &mut app,
+            vec![row("400", "Portal", true, Reason::Ready, true)],
+        );
         let _task = app.update(Message::FixGameClicked("400".to_string()));
 
         // Download in Steam opens the install URI once (no ACF in
@@ -2119,13 +2162,10 @@ mod tests {
         // Start game on the done screen opens the rungame URI.
         let (mut app, opened) = recorder_app();
         let _task = app.update(Message::FixesOpened);
-        let _task = app.update(Message::FixesListLoaded(vec![row(
-            "400",
-            "Portal",
-            true,
-            Reason::Ready,
-            true,
-        )]));
+        load_rows(
+            &mut app,
+            vec![row("400", "Portal", true, Reason::Ready, true)],
+        );
         let _task = app.update(Message::FixGameClicked("400".to_string()));
         let _task = app.update(Message::FixStageReceived(FixStage::Done {
             message: String::new(),
@@ -2142,10 +2182,13 @@ mod tests {
         // launch the real Steam from the test suite.
         let (mut app, opened) = recorder_app();
         let _task = app.update(Message::FixesOpened);
-        let _task = app.update(Message::FixesListLoaded(vec![
-            row("400", "Portal", true, Reason::Ready, true),
-            row("401", "Half-Life", false, Reason::Busy, true),
-        ]));
+        load_rows(
+            &mut app,
+            vec![
+                row("400", "Portal", true, Reason::Ready, true),
+                row("401", "Half-Life", false, Reason::Busy, true),
+            ],
+        );
         assert_eq!(
             focus_targets(&app),
             vec![
@@ -2286,13 +2329,10 @@ mod tests {
         // `_bridge_fixes_open_download` verb selection).
         let (mut app, opened) = recorder_app();
         let _task = app.update(Message::FixesOpened);
-        let _task = app.update(Message::FixesListLoaded(vec![row(
-            "400",
-            "Portal",
-            true,
-            Reason::Ready,
-            true,
-        )]));
+        load_rows(
+            &mut app,
+            vec![row("400", "Portal", true, Reason::Ready, true)],
+        );
         let _task = app.update(Message::FixGameClicked("400".to_string()));
         let _task = app.update(Message::FixStageReceived(FixStage::DownloadRequired {
             reason: Reason::Busy,

@@ -23,7 +23,7 @@
 //! Mirrors the Windows path in `sff/gui/bridges/download_bridge.py`
 //! (`_bridge_run_windows_fastest` steps 1–6) over the in-memory
 //! bundle: `download_lua_direct`/`_download_from_endpoint` +
-//! `get_hubcap`/`get_ryuu`/`get_depotbox`/`get_freelua`
+//! `get_hubcap`/`get_ryuu`/`get_freelua`
 //! (`sff/lua/endpoints.py`, `sff/lua/choices.py`) for the fetch,
 //! `install_lua_to_steam` for the install, and
 //! `apply_new_game_update_default` (`sff/game/auto_update_defaults.py`)
@@ -41,22 +41,19 @@
 //!   in place) before fetching. This fn's signature has no dest /
 //!   `saved_lua` path — the ctx carries only the Steam path and
 //!   settings, and the clients are in-memory — so every add fetches
-//!   fresh. (Hubcap/Ryuu/DepotBox never reused dest in Python either;
+//!   fresh. (Hubcap/Ryuu never reused dest in Python either;
 //!   only the free cascade did, on retries.)
-//! - `_update_fallback_depotkeys` write-back omitted: Python feeds
-//!   keys learned from each downloaded Lua into the fallback depotkey
-//!   DB (`update_cache_from_lua_bytes` → atomic cache save). That
-//!   needs a mutable `Metadata` plus a data-dir seam this signature
-//!   lacks (`&Metadata` only). Learned keys still register in
-//!   `config.vdf` via install; the fallback DB is refreshed by the
-//!   6 h provider-DB auto-refresh in `datasets` instead.
+//! - No fallback depot-key DB (deliberate removal): depot keys come
+//!   from provider bundles themselves and, for the free cascade, the
+//!   live Trionine dump. Python's `_update_fallback_depotkeys`
+//!   write-back and 6 h DB refresh are not ported.
 //! - Every manifest passes the keyless identity gate
 //!   (`manifest::inspect_manifest`, mirroring `zip.py`'s
 //!   `inspect_manifest`/`validate_manifest` check at unzip:
 //!   filename numerically equal to the embedded non-zero identity);
 //!   decrypt-validation additionally runs only for entries whose
 //!   depot has a bundle key, since decryption needs the key.
-//! - Ryuu/DepotBox bare-Lua bundles get missing-pin seeding here
+//! - Ryuu bare-Lua bundles get missing-pin seeding here
 //!   (Python `_seed_missing_manifests`), best-effort; Hubcap bundles
 //!   carry their manifests and the free cascade seeds inside its
 //!   fetch, so neither is re-seeded.
@@ -64,8 +61,6 @@
 //!   write, library registration, download tracking) and the
 //!   depotless-DLC enricher are outside this fn; later tasks own them.
 
-use crate::datasets::Metadata;
-use crate::depotbox::{DEPOTBOX_BASE_URL, DepotBoxClient};
 use crate::freelua::{FreeluaEndpoints, fetch_bundle_free_at, parse_setmanifestid_pins, seed_pins};
 use crate::hubcap::{HUBCAP_BASE_URL, HubcapClient};
 use crate::install::{InstallStep, install_lua_to_steam};
@@ -96,7 +91,6 @@ pub struct AddGameCtx<'a> {
 pub async fn add_game(
     ctx: &AddGameCtx<'_>,
     http: &reqwest::Client,
-    metadata: &Metadata,
     app_id: &str,
     source: ProviderKind,
     progress: &(dyn Fn(InstallStep) + Sync),
@@ -104,13 +98,11 @@ pub async fn add_game(
     add_game_at(
         ctx,
         http,
-        metadata,
         app_id,
         source,
         progress,
         HUBCAP_BASE_URL,
         RYUU_BASE_URL,
-        DEPOTBOX_BASE_URL,
         &FreeluaEndpoints::default(),
     )
     .await
@@ -123,13 +115,11 @@ pub async fn add_game(
 pub(crate) async fn add_game_at(
     ctx: &AddGameCtx<'_>,
     http: &reqwest::Client,
-    metadata: &Metadata,
     app_id: &str,
     source: ProviderKind,
     progress: &(dyn Fn(InstallStep) + Sync),
     hubcap_base: &str,
     ryuu_base: &str,
-    depotbox_base: &str,
     freelua_endpoints: &FreeluaEndpoints,
 ) -> Result<(), ProviderError> {
     let app_id = app_id.trim();
@@ -142,9 +132,7 @@ pub(crate) async fn add_game_at(
     // a missing/blank key is KeyRejected before any HTTP (the
     // clients re-check, but their pre-flight is itself HTTP).
     let mut bundle = match source {
-        ProviderKind::Free => {
-            fetch_bundle_free_at(http, metadata, app_id, freelua_endpoints).await?
-        }
+        ProviderKind::Free => fetch_bundle_free_at(http, app_id, freelua_endpoints).await?,
         ProviderKind::Hubcap => {
             let Some(key) = configured_key(ctx.settings.get_secret(keys::MORRENUS_KEY)) else {
                 tracing::debug!("add_game: no Hubcap key configured for app {app_id}");
@@ -163,15 +151,6 @@ pub(crate) async fn add_game_at(
                 .fetch_bundle_at(ryuu_base, &key, app_id)
                 .await?
         }
-        ProviderKind::DepotBox => {
-            let Some(key) = configured_key(ctx.settings.get_secret(keys::DEPOTBOX_KEY)) else {
-                tracing::debug!("add_game: no DepotBox key configured for app {app_id}");
-                return Err(ProviderError::KeyRejected);
-            };
-            DepotBoxClient { http }
-                .fetch_bundle_at(depotbox_base, &key, app_id)
-                .await?
-        }
     };
     tracing::debug!(
         "add_game: fetched {source:?} bundle for app {app_id} ({} manifest(s), {} depot key(s))",
@@ -179,9 +158,9 @@ pub(crate) async fn add_game_at(
         bundle.depot_keys.len()
     );
 
-    // Python `_seed_missing_manifests` (Ryuu save / DepotBox): seed
+    // Python `_seed_missing_manifests` (Ryuu save): seed
     // pinned manifests a bare-Lua bundle lacks, best-effort.
-    if matches!(source, ProviderKind::Ryuu | ProviderKind::DepotBox) {
+    if source == ProviderKind::Ryuu {
         seed_missing_manifests(http, freelua_endpoints, ctx.steam_path, app_id, &mut bundle).await;
     }
 
@@ -579,11 +558,11 @@ mod tests {
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, Once};
-    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const HUBCAP_KEY: &str = "smm_addgame_key";
-    const DEPOTBOX_KEY: &str = "depotbox_addgame_key_1234567890";
+    const RYUU_KEY: &str = "ryuu_addgame_key_1234567890";
     const APP_ID: &str = "440";
     const DEPOT_KEY_HEX: &str = "abababababababababababababababababababababababababababababababab";
     const GID: u64 = 123_456_789;
@@ -682,11 +661,10 @@ mod tests {
 
     /// Wiremock endpoints for the internal seam: providers point at the
     /// mock server, freelua seeding mirrors too.
-    fn test_bases(server: &MockServer) -> (String, String, String, FreeluaEndpoints) {
+    fn test_bases(server: &MockServer) -> (String, String, FreeluaEndpoints) {
         let base = server.uri();
         (
             hubcap_bases(server),
-            base.clone(),
             base.clone(),
             FreeluaEndpoints {
                 steamcmd_template: format!("{base}/v1/info/{{app_id}}"),
@@ -741,7 +719,6 @@ mod tests {
             let mut settings = test_settings(dir.path());
             settings.set_secret(keys::MORRENUS_KEY, HUBCAP_KEY);
             settings.set_bool(keys::AUTO_ENABLE_UPDATES_NEW_GAMES, auto_enable);
-            let metadata = crate::datasets::Metadata::default();
 
             let server = MockServer::start().await;
             let manifest = build_manifest(441, GID);
@@ -751,7 +728,7 @@ mod tests {
             ]);
             mount_hubcap_ok(&server, zip).await;
 
-            let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
+            let (hubcap_base, ryuu_base, endpoints) = test_bases(&server);
             let ctx = AddGameCtx {
                 steam_path: &root,
                 staging_dir: &dir.path().join("manifests"),
@@ -763,13 +740,11 @@ mod tests {
             add_game_at(
                 &ctx,
                 &http,
-                &metadata,
                 APP_ID,
                 ProviderKind::Hubcap,
                 &progress,
                 &hubcap_base,
                 &ryuu_base,
-                &depotbox_base,
                 &endpoints,
             )
             .await
@@ -827,7 +802,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = steam_root(dir.path());
         let settings = test_settings(dir.path());
-        let metadata = crate::datasets::Metadata::default();
 
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -836,7 +810,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
+        let (hubcap_base, ryuu_base, endpoints) = test_bases(&server);
         let ctx = AddGameCtx {
             steam_path: &root,
             staging_dir: &dir.path().join("manifests"),
@@ -848,13 +822,11 @@ mod tests {
         let err = add_game_at(
             &ctx,
             &http,
-            &metadata,
             APP_ID,
             ProviderKind::Hubcap,
             &progress,
             &hubcap_base,
             &ryuu_base,
-            &depotbox_base,
             &endpoints,
         )
         .await
@@ -877,7 +849,6 @@ mod tests {
         let root = steam_root(dir.path());
         let mut settings = test_settings(dir.path());
         settings.set_secret(keys::MORRENUS_KEY, HUBCAP_KEY);
-        let metadata = crate::datasets::Metadata::default();
 
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -896,7 +867,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
+        let (hubcap_base, ryuu_base, endpoints) = test_bases(&server);
         let ctx = AddGameCtx {
             steam_path: &root,
             staging_dir: &dir.path().join("manifests"),
@@ -908,13 +879,11 @@ mod tests {
         let err = add_game_at(
             &ctx,
             &http,
-            &metadata,
             APP_ID,
             ProviderKind::Hubcap,
             &progress,
             &hubcap_base,
             &ryuu_base,
-            &depotbox_base,
             &endpoints,
         )
         .await
@@ -947,7 +916,6 @@ mod tests {
         let mut settings = test_settings(dir.path());
         settings.set_secret(keys::MORRENUS_KEY, HUBCAP_KEY);
         settings.set_bool(keys::AUTO_ENABLE_UPDATES_NEW_GAMES, true);
-        let metadata = crate::datasets::Metadata::default();
 
         let server = MockServer::start().await;
         let manifest = build_manifest(441, GID);
@@ -957,7 +925,7 @@ mod tests {
         ]);
         mount_hubcap_ok(&server, zip).await;
 
-        let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
+        let (hubcap_base, ryuu_base, endpoints) = test_bases(&server);
         let ctx = AddGameCtx {
             steam_path: &root,
             staging_dir: &dir.path().join("manifests"),
@@ -969,13 +937,11 @@ mod tests {
         add_game_at(
             &ctx,
             &http,
-            &metadata,
             APP_ID,
             ProviderKind::Hubcap,
             &progress,
             &hubcap_base,
             &ryuu_base,
-            &depotbox_base,
             &endpoints,
         )
         .await
@@ -1008,14 +974,13 @@ mod tests {
             let root = steam_root(dir.path());
             let mut settings = test_settings(dir.path());
             settings.set_secret(keys::MORRENUS_KEY, HUBCAP_KEY);
-            let metadata = crate::datasets::Metadata::default();
 
             let server = MockServer::start().await;
             let manifest = build_manifest(embedded_depot, embedded_gid);
             let zip = zip_bytes(&[("440.lua", LUA.as_bytes()), (file_name, &manifest)]);
             mount_hubcap_ok(&server, zip).await;
 
-            let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
+            let (hubcap_base, ryuu_base, endpoints) = test_bases(&server);
             let ctx = AddGameCtx {
                 steam_path: &root,
                 staging_dir: &dir.path().join("manifests"),
@@ -1027,13 +992,11 @@ mod tests {
             let err = add_game_at(
                 &ctx,
                 &http,
-                &metadata,
                 APP_ID,
                 ProviderKind::Hubcap,
                 &progress,
                 &hubcap_base,
                 &ryuu_base,
-                &depotbox_base,
                 &endpoints,
             )
             .await
@@ -1063,7 +1026,6 @@ mod tests {
         let root = steam_root(dir.path());
         let mut settings = test_settings(dir.path());
         settings.set_secret(keys::MORRENUS_KEY, HUBCAP_KEY);
-        let metadata = crate::datasets::Metadata::default();
 
         let server = MockServer::start().await;
         let zip = zip_bytes(&[
@@ -1072,7 +1034,7 @@ mod tests {
         ]);
         mount_hubcap_ok(&server, zip).await;
 
-        let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
+        let (hubcap_base, ryuu_base, endpoints) = test_bases(&server);
         let ctx = AddGameCtx {
             steam_path: &root,
             staging_dir: &dir.path().join("manifests"),
@@ -1084,13 +1046,11 @@ mod tests {
         let err = add_game_at(
             &ctx,
             &http,
-            &metadata,
             APP_ID,
             ProviderKind::Hubcap,
             &progress,
             &hubcap_base,
             &ryuu_base,
-            &depotbox_base,
             &endpoints,
         )
         .await
@@ -1119,7 +1079,6 @@ mod tests {
         let mut settings = test_settings(dir.path());
         settings.set_secret(keys::MORRENUS_KEY, HUBCAP_KEY);
         settings.set_bool(keys::AUTO_ENABLE_UPDATES_NEW_GAMES, true);
-        let metadata = crate::datasets::Metadata::default();
 
         let server = MockServer::start().await;
         let manifest = build_manifest(441, GID);
@@ -1129,7 +1088,7 @@ mod tests {
         ]);
         mount_hubcap_ok(&server, zip).await;
 
-        let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
+        let (hubcap_base, ryuu_base, endpoints) = test_bases(&server);
         let ctx = AddGameCtx {
             steam_path: &root,
             staging_dir: &dir.path().join("manifests"),
@@ -1141,13 +1100,11 @@ mod tests {
         add_game_at(
             &ctx,
             &http,
-            &metadata,
             APP_ID,
             ProviderKind::Hubcap,
             &progress,
             &hubcap_base,
             &ryuu_base,
-            &depotbox_base,
             &endpoints,
         )
         .await
@@ -1182,14 +1139,13 @@ mod tests {
             let root = steam_root(dir.path());
             let mut settings = test_settings(dir.path());
             settings.set_secret(keys::MORRENUS_KEY, HUBCAP_KEY);
-            let metadata = crate::datasets::Metadata::default();
 
             let server = MockServer::start().await;
             let manifest = build_manifest(embedded_depot, embedded_gid);
             let zip = zip_bytes(&[("440.lua", LUA.as_bytes()), (file_name, &manifest)]);
             mount_hubcap_ok(&server, zip).await;
 
-            let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
+            let (hubcap_base, ryuu_base, endpoints) = test_bases(&server);
             let ctx = AddGameCtx {
                 steam_path: &root,
                 staging_dir: &dir.path().join("manifests"),
@@ -1201,13 +1157,11 @@ mod tests {
             let err = add_game_at(
                 &ctx,
                 &http,
-                &metadata,
                 APP_ID,
                 ProviderKind::Hubcap,
                 &progress,
                 &hubcap_base,
                 &ryuu_base,
-                &depotbox_base,
                 &endpoints,
             )
             .await
@@ -1236,7 +1190,6 @@ mod tests {
         let root = steam_root(dir.path());
         let mut settings = test_settings(dir.path());
         settings.set_secret(keys::MORRENUS_KEY, HUBCAP_KEY);
-        let metadata = crate::datasets::Metadata::default();
 
         let server = MockServer::start().await;
         let manifest = build_manifest(441, GID);
@@ -1246,7 +1199,7 @@ mod tests {
         ]);
         mount_hubcap_ok(&server, zip).await;
 
-        let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
+        let (hubcap_base, ryuu_base, endpoints) = test_bases(&server);
         let ctx = AddGameCtx {
             steam_path: &root,
             staging_dir: &dir.path().join("manifests"),
@@ -1258,13 +1211,11 @@ mod tests {
         add_game_at(
             &ctx,
             &http,
-            &metadata,
             APP_ID,
             ProviderKind::Hubcap,
             &progress,
             &hubcap_base,
             &ryuu_base,
-            &depotbox_base,
             &endpoints,
         )
         .await
@@ -1278,25 +1229,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_game_depotbox_seeds_missing_pins() {
-        // Python _seed_missing_manifests: DepotBox returns a bare lua,
+    async fn add_game_ryuu_seeds_missing_pins() {
+        // Python _seed_missing_manifests: Ryuu returns a bare lua,
         // so pinned manifests missing from the bundle are seeded from
         // the free mirrors (best-effort) before install.
         let dir = tempfile::tempdir().unwrap();
         let root = steam_root(dir.path());
         let mut settings = test_settings(dir.path());
-        settings.set_secret(keys::DEPOTBOX_KEY, DEPOTBOX_KEY);
-        let metadata = crate::datasets::Metadata::default();
+        settings.set_secret(keys::RYUU_API_KEY, RYUU_KEY);
 
         let server = MockServer::start().await;
         let lua = format!(
-            "-- DepotBox lua\naddappid(440)\naddappid(441,0,\"{DEPOT_KEY_HEX}\")\nsetManifestid(441,\"111\")\n"
+            "-- Ryuu lua\naddappid(440)\naddappid(441,0,\"{DEPOT_KEY_HEX}\")\nsetManifestid(441,\"111\")\n"
         );
         Mock::given(method("GET"))
-            .and(path("/api/direct-lua"))
-            .and(query_param("appid", "440"))
-            .and(header("x-api-key", DEPOTBOX_KEY))
-            .respond_with(ResponseTemplate::new(200).set_body_string(lua.clone()))
+            .and(path("/api/download/440"))
+            .and(header("x-auth-key", RYUU_KEY))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(zip_bytes(&[("440.lua", lua.as_bytes())])),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -1308,7 +1260,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
+        let (hubcap_base, ryuu_base, endpoints) = test_bases(&server);
         let ctx = AddGameCtx {
             steam_path: &root,
             staging_dir: &dir.path().join("manifests"),
@@ -1320,20 +1272,17 @@ mod tests {
         add_game_at(
             &ctx,
             &http,
-            &metadata,
             APP_ID,
-            ProviderKind::DepotBox,
+            ProviderKind::Ryuu,
             &progress,
             &hubcap_base,
             &ryuu_base,
-            &depotbox_base,
             &endpoints,
         )
         .await
-        .expect("depotbox add-game installs with seeded pin");
+        .expect("ryuu add-game installs with seeded pin");
 
-        // The DepotBox client trims the response body before bundling.
-        assert_eq!(read_lua(&root), lua.trim());
+        assert_eq!(read_lua(&root), lua);
         assert_eq!(
             std::fs::read(root.join("depotcache/441_111.manifest")).unwrap(),
             seeded
@@ -1351,7 +1300,6 @@ mod tests {
         let root = steam_root(dir.path());
         let mut settings = test_settings(dir.path());
         settings.set_secret(keys::MORRENUS_KEY, HUBCAP_KEY);
-        let metadata = crate::datasets::Metadata::default();
 
         let server = MockServer::start().await;
         let manifest = build_manifest(441, GID);
@@ -1362,7 +1310,7 @@ mod tests {
         mount_hubcap_ok(&server, zip).await;
 
         let staging = dir.path().join("manifests");
-        let (hubcap_base, ryuu_base, depotbox_base, endpoints) = test_bases(&server);
+        let (hubcap_base, ryuu_base, endpoints) = test_bases(&server);
         let ctx = AddGameCtx {
             steam_path: &root,
             settings: &settings,
@@ -1374,13 +1322,11 @@ mod tests {
         add_game_at(
             &ctx,
             &http,
-            &metadata,
             APP_ID,
             ProviderKind::Hubcap,
             &progress,
             &hubcap_base,
             &ryuu_base,
-            &depotbox_base,
             &endpoints,
         )
         .await

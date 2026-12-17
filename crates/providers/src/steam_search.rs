@@ -24,6 +24,7 @@
 //! from the URL chain itself (Task 22).
 
 use crate::datasets::{Metadata, py_bool, py_str_or};
+use crate::{MAX_JSON_BYTES, read_body_capped};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::time::Duration;
 
@@ -206,7 +207,7 @@ fn appdetails_url(base_url: &str, app_id: &str) -> String {
 /// One suggestions GET with the Python `_HEADERS` (minus
 /// `Accept-Encoding`, which reqwest manages itself and — without a
 /// gzip feature — must not advertise bodies it cannot decode).
-async fn fetch_suggestions(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, reqwest::Error> {
+async fn fetch_suggestions(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
     let response = http
         .get(url)
         .header(reqwest::header::USER_AGENT, USER_AGENT)
@@ -215,9 +216,11 @@ async fn fetch_suggestions(http: &reqwest::Client, url: &str) -> Result<Vec<u8>,
         .header(reqwest::header::REFERER, REFERER)
         .timeout(SEARCH_TIMEOUT)
         .send()
-        .await?
-        .error_for_status()?;
-    response.bytes().await.map(|bytes| bytes.to_vec())
+        .await
+        .map_err(|err| err.to_string())?
+        .error_for_status()
+        .map_err(|err| err.to_string())?;
+    read_body_capped(response, MAX_JSON_BYTES).await
 }
 
 /// Steam appdetails name lookup for cache misses. Mirrors the Python
@@ -233,7 +236,14 @@ async fn fetch_app_name(http: &reqwest::Client, base_url: &str, app_id: &str) ->
     };
     // Python ignores the HTTP status here (no `raise_for_status`): it
     // parses the JSON body and checks the per-app `success` flag.
-    let json: serde_json::Value = match response.json().await {
+    let body = match read_body_capped(response, MAX_JSON_BYTES).await {
+        Ok(body) => body,
+        Err(err) => {
+            tracing::debug!("simple search: Steam appdetails failed for {app_id}: {err}");
+            return String::new();
+        }
+    };
+    let json: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(json) => json,
         Err(err) => {
             tracing::debug!("simple search: Steam appdetails failed for {app_id}: {err}");

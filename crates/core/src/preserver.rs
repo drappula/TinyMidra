@@ -43,21 +43,23 @@
 //!   own downloads). It never overwrites an existing staged copy — the
 //!   staged copy is canonical and depotcache copies may be stale.
 //! * One `notify` watcher thread serves every watched directory
-//!   (Python spawns a thread per directory). Python's polling fallback
-//!   is dropped: `notify` ships a backend per platform, and a directory
-//!   whose watch fails is skipped with a warning instead.
+//!   (Python spawns a thread per directory). A low-frequency polling
+//!   safety net complements `notify`: it re-arms watches on depotcache
+//!   folders created/recreated after startup and restores manifests
+//!   removed while a watch was stale or missing (Python's polling
+//!   fallback covers analogous cases).
 //!
 //! Failures (missing depotcache, broken disk) log and continue without
 //! raising, mirroring Python.
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::FileTimes;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How long the watcher thread waits for more events before flushing a
 /// restore batch. Coalesces bursts (e.g. an uninstall wiping many
@@ -66,6 +68,9 @@ use std::time::{Duration, SystemTime};
 const DEBOUNCE: Duration = Duration::from_millis(50);
 /// Poll interval for the stop flag while idle.
 const STOP_POLL: Duration = Duration::from_millis(100);
+/// Polling safety-net interval: re-arm watches for created/recreated
+/// depotcache dirs and restore manifests removed without an event.
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Owns the watcher and its background thread. Dropping the handle
 /// signals the thread to stop and joins it (dropping the `notify`
@@ -119,17 +124,17 @@ pub fn start(
     }
 
     let candidates = depotcache_candidates(&steam_paths);
-    let mut watched: Vec<PathBuf> = Vec::new();
-    for dir in &candidates {
-        if dir.is_dir() {
-            watched.push(dir.clone());
-        } else {
-            tracing::debug!("preserver: skipping {} (folder missing)", dir.display());
-        }
-    }
-    if watched.is_empty() {
+    if candidates.is_empty() {
         tracing::info!("preserver: no depotcache folders found under Steam paths");
         return None;
+    }
+    for dir in &candidates {
+        if !dir.is_dir() {
+            tracing::debug!(
+                "preserver: {} missing at start; polling will arm it when created",
+                dir.display()
+            );
+        }
     }
 
     let (tx, rx) = mpsc::channel::<Result<Event, notify::Error>>();
@@ -143,28 +148,27 @@ pub fn start(
         }
     };
 
-    let mut armed_any = false;
-    for dir in &watched {
+    let mut armed: HashSet<PathBuf> = HashSet::new();
+    for dir in candidates.iter().filter(|dir| dir.is_dir()) {
         match watcher.watch(dir, RecursiveMode::NonRecursive) {
             Ok(()) => {
                 tracing::info!("preserver: watching {}", dir.display());
-                armed_any = true;
+                armed.insert(dir.clone());
             }
             Err(err) => {
                 tracing::warn!("preserver: could not watch {}: {err}", dir.display());
             }
         }
     }
-    if !armed_any {
-        tracing::warn!("preserver: no depotcache folders could be watched");
-        return None;
+    if armed.is_empty() {
+        tracing::debug!("preserver: no depotcache folders armed at startup; polling only");
     }
 
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
     let thread = match thread::Builder::new()
         .name("neomidra-manifest-preserver".to_string())
-        .spawn(move || watch_loop(rx, watcher, staging_dir, thread_stop))
+        .spawn(move || watch_loop(rx, watcher, candidates, armed, staging_dir, thread_stop))
     {
         Ok(thread) => thread,
         Err(err) => {
@@ -226,10 +230,15 @@ pub fn backup_manifests(steam_paths: &[PathBuf], staging_dir: &Path) {
                 );
                 continue;
             }
-            match std::fs::copy(&path, &dest) {
-                Ok(_) => {
-                    tracing::debug!("preserver: backed up {} into staging dir", path.display());
-                }
+            match std::fs::read(&path) {
+                Ok(bytes) => match crate::fs_atomic::write_atomic(&dest, &bytes) {
+                    Ok(()) => {
+                        tracing::debug!("preserver: backed up {} into staging dir", path.display());
+                    }
+                    Err(err) => {
+                        tracing::debug!("preserver: backup of {} failed: {err}", path.display());
+                    }
+                },
                 Err(err) => {
                     tracing::debug!("preserver: backup of {} failed: {err}", path.display());
                 }
@@ -324,12 +333,8 @@ fn restore_inner(deleted_path: &Path, staging: &Path) -> std::io::Result<bool> {
         );
         return Ok(false);
     }
-    if let Some(parent) = deleted_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    std::fs::copy(&source, deleted_path)?;
+    let bytes = std::fs::read(&source)?;
+    crate::fs_atomic::write_atomic(deleted_path, &bytes)?;
     bump_times(deleted_path);
     tracing::info!(
         "restore_manifest: restored {} from staging dir",
@@ -367,12 +372,26 @@ fn bump_times(path: &Path) {
 /// the watches down.
 fn watch_loop(
     rx: mpsc::Receiver<Result<Event, notify::Error>>,
-    _watcher: RecommendedWatcher,
+    mut watcher: RecommendedWatcher,
+    candidates: Vec<PathBuf>,
+    mut armed: HashSet<PathBuf>,
     staging_dir: PathBuf,
     stop: Arc<AtomicBool>,
 ) {
+    let mut seen: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    let mut last_poll = Instant::now();
     let mut pending: Vec<PathBuf> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
+        if last_poll.elapsed() >= POLL_INTERVAL {
+            poll_safety_net(
+                &mut watcher,
+                &candidates,
+                &mut armed,
+                &mut seen,
+                &staging_dir,
+            );
+            last_poll = Instant::now();
+        }
         match rx.recv_timeout(STOP_POLL) {
             Ok(Ok(event)) => {
                 collect_manifest_paths(&event, &mut pending);
@@ -413,6 +432,67 @@ fn collect_manifest_paths(event: &Event, pending: &mut Vec<PathBuf>) {
         if is_manifest_path(path) && !pending.contains(path) {
             pending.push(path.clone());
         }
+    }
+}
+
+fn list_manifests(dir: &Path) -> Option<HashSet<String>> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut names = HashSet::new();
+    for entry in entries.flatten() {
+        if entry.path().is_file()
+            && let Some(name) = entry.file_name().to_str()
+            && is_manifest_path(Path::new(name))
+        {
+            names.insert(name.to_string());
+        }
+    }
+    Some(names)
+}
+
+fn poll_safety_net(
+    watcher: &mut RecommendedWatcher,
+    candidates: &[PathBuf],
+    armed: &mut HashSet<PathBuf>,
+    seen: &mut HashMap<PathBuf, HashSet<String>>,
+    staging_dir: &Path,
+) {
+    for dir in candidates {
+        let present = dir.is_dir();
+        if present && !armed.contains(dir) {
+            match watcher.watch(dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    armed.insert(dir.clone());
+                    tracing::info!("preserver: watching {}", dir.display());
+                }
+                Err(err) => {
+                    tracing::debug!("preserver: re-arm failed for {}: {err}", dir.display());
+                }
+            }
+        } else if !present && armed.remove(dir) {
+            tracing::debug!(
+                "preserver: {} disappeared; watch dropped until it returns",
+                dir.display()
+            );
+            let _ = watcher.unwatch(dir);
+        }
+
+        let Some(current) = list_manifests(dir) else {
+            // Missing/inaccessible dir: keep the previous snapshot,
+            // mirroring Python's polling loop (`except OSError: continue`).
+            continue;
+        };
+        let previous = seen.entry(dir.clone()).or_default();
+        let mut snapshot = current;
+        let gone: Vec<String> = previous.difference(&snapshot).cloned().collect();
+        for filename in gone {
+            if restore_manifest(&dir.join(&filename), staging_dir) {
+                // Keep the restored name in the snapshot even if the
+                // file is deleted again before the next poll (avoid a
+                // re-list race swallowing the deletion).
+                snapshot.insert(filename);
+            }
+        }
+        *seen.entry(dir.clone()).or_default() = snapshot;
     }
 }
 
@@ -480,6 +560,62 @@ mod tests {
         assert!(
             wait_restored(&depotcache.join("401.manifest"), bytes),
             "deleted config/depotcache manifest should be restored from staging"
+        );
+        drop(handle);
+    }
+
+    #[test]
+    fn missing_depotcache_created_later_restores_deleted_manifest() {
+        let steam = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let depotcache = steam.path().join("depotcache");
+        let staging = staging_dir(data.path());
+        std::fs::create_dir_all(&staging).unwrap();
+        let bytes = b"manifest-bytes-402";
+        std::fs::write(staging.join("402.manifest"), bytes).unwrap();
+
+        let handle = start(vec![steam.path().to_path_buf()], staging.clone(), true)
+            .expect("preserver should start even when depotcache is initially missing");
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::create_dir_all(&depotcache).unwrap();
+        std::fs::write(depotcache.join("402.manifest"), bytes).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::remove_file(depotcache.join("402.manifest")).unwrap();
+
+        assert!(
+            wait_restored(&depotcache.join("402.manifest"), bytes),
+            "manifest in a depotcache created after start should be restored"
+        );
+        drop(handle);
+    }
+
+    #[test]
+    fn recreated_depotcache_dir_still_restores_deleted_manifest() {
+        let steam = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let depotcache = steam.path().join("depotcache");
+        std::fs::create_dir_all(&depotcache).unwrap();
+        let staging = staging_dir(data.path());
+        std::fs::create_dir_all(&staging).unwrap();
+        let bytes = b"manifest-bytes-403";
+        std::fs::write(depotcache.join("403.manifest"), bytes).unwrap();
+        std::fs::write(staging.join("403.manifest"), bytes).unwrap();
+
+        let handle = start(vec![steam.path().to_path_buf()], staging.clone(), true)
+            .expect("enabled preserver should start");
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::remove_dir_all(&depotcache).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::create_dir_all(&depotcache).unwrap();
+        assert!(
+            wait_restored(&depotcache.join("403.manifest"), bytes),
+            "manifest should be restored after depotcache directory recreate"
+        );
+        std::fs::remove_file(depotcache.join("403.manifest")).unwrap();
+
+        assert!(
+            wait_restored(&depotcache.join("403.manifest"), bytes),
+            "manifest deleted after depotcache directory was recreated should be restored"
         );
         drop(handle);
     }

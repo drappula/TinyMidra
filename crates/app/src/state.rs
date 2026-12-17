@@ -30,7 +30,7 @@ use iced::widget::image::Handle;
 use iced::widget::{Space, button, column, container, mouse_area, row, stack, text};
 use iced::{Alignment, Color, Element, Length, Padding, Subscription, Task, window};
 use neomidra_core::fixes::{FixGameRow, FixStage};
-use neomidra_core::library::InstalledInfo;
+use neomidra_core::library::{InstalledInfo, Reason};
 use neomidra_core::lumacore::LcStatus;
 use neomidra_core::preserver::PreserverHandle;
 use neomidra_core::remove::RemoveMode;
@@ -43,7 +43,7 @@ use neomidra_providers::steam_search::SearchResult;
 use neomidra_providers::{Availability, KeyVerdict, ProviderError, ProviderKind};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
@@ -195,17 +195,21 @@ pub enum Message {
     /// handler is a no-op and views read the clock directly.
     FrameTick,
     /// A wheel event captured over a scrollable (by its
-    /// `mouse_area` wrapper): accumulate the smooth-scroll target
-    /// by this pixel delta (already sign-converted).
-    SmoothWheel(String, f32),
-    /// A scrollable's viewport changed natively (scrollbar drag,
-    /// our own animated `scroll_to`): (id, translation.y, max y).
-    ScrollViewChanged(String, f32, f32),
+    /// `mouse_area` wrapper): add this pixel delta (already
+    /// sign-converted) to the scrollable's pending smooth-scroll
+    /// delta, to be applied by the FrameTick easing.
+    ScrollPending(String, f32),
+    /// A scrollable's latest native bounds: (id, offset.y, max y).
+    /// Only used to clamp pending deltas at the content edges.
+    ScrollBounds(String, f32, f32),
     /// The search input gained/lost real widget focus.
     SearchInputFocusChanged(bool),
     /// The pointer entered/left a search result row (`Some` =
     /// entered that app id's row): drives the full-row hover wash.
     ResultHoverChanged(Option<String>),
+    /// The pointer entered/left a provider-choice row (`Some` =
+    /// entered that provider's row): drives its hover wash.
+    ProviderChoiceHoverChanged(Option<ProviderKind>),
     // Task 23 additions (provider-flow cascade):
     /// A search result was handed off to the provider flow
     /// (`beginProviderFlow` in `simple.js`).
@@ -311,7 +315,7 @@ pub enum Message {
     LibraryCancelPressed,
     /// The library delete task finished (reloads when the pending game
     /// matches, like `onTask`'s delete_game branch).
-    LibraryRemoveFinished(String, Result<String, String>),
+    LibraryRemoveFinished(u64, String, Result<String, String>),
     // Task 26 additions (fixes panel). An empty `FixFileSupplied`
     // path is the picker-cancelled case (the brief's variant carries
     // no Option); the handler treats it as a no-op. Fix round 1:
@@ -323,7 +327,7 @@ pub enum Message {
     /// (`FixesUI.open` in `fixes.js`).
     FixesOpened,
     /// A `fixes::list_games` scan finished; replaces the loading rows.
-    FixesListLoaded(Vec<FixGameRow>),
+    FixesListLoaded(u64, Vec<FixGameRow>),
     /// A list row was clicked; starts that game's apply flow.
     FixGameClicked(String),
     /// One stage of the running apply flow (`fixes_progress`).
@@ -353,9 +357,9 @@ pub enum Message {
     // a non-Clone `io::Error`, and `Message` derives `Clone`. The
     // brief's `UpdateNoticeChecked(Option<String>)` carries the
     // parsed `(tag, url)` pair for the same reason (one string
-    // cannot name both). `DatasetsTick`, `BackgroundTaskDone`, and
-    // `WindowPositionFetched` are beyond the brief: the 10 min
-    // subscription tick, the fire-and-forget jobs' sink, and the
+    // cannot name both). `BackgroundTaskDone` and
+    // `WindowPositionFetched` are beyond the brief: the
+    // fire-and-forget jobs' sink, and the
     // close-time geometry save's position reply.
     /// A LumaCore version check landed (`lc_version_checked`).
     LcStatusChecked(LcStatus),
@@ -373,15 +377,19 @@ pub enum Message {
     UpdateNoticeChecked(Option<UpdateNotice>),
     /// The update notice's Dismiss button.
     NoticeDismissed,
-    /// The 10 min subscription tick: one dataset refresh pass.
-    DatasetsTick,
     /// Sink for fire-and-forget startup jobs (warmup, prewarm)
     /// whose completion changes nothing.
     BackgroundTaskDone,
-    /// A dataset refresh pass finished and reloaded the provider
-    /// metadata; `Some` swaps `App::metadata` so refreshed datasets
-    /// reach the running app, `None` (reload failed) keeps the
-    /// booted metadata.
+    /// The blocking Steam filesystem startup work (migration, dirs,
+    /// helper, manifest staging backfill) finished; starts the
+    /// manifest preserver now that staging is populated.
+    SteamStartupBackgroundDone {
+        root: PathBuf,
+        manifest_preserve: bool,
+    },
+    /// The background bundled-metadata load finished; `Some` swaps
+    /// `App::metadata`, `None` (load failed) keeps the current
+    /// (still empty) metadata.
     DatasetsRefreshed(Option<MetadataSwap>),
     /// The single-instance activation poll (200 ms tick): drains the
     /// named-pipe channel a second launch wrote to, and shows/
@@ -393,14 +401,31 @@ pub enum Message {
     WindowPositionFetched(Option<iced::Point>),
 }
 
-/// One scrollable's smooth-scroll animation: `current` is the
-/// offset last applied (or natively reported), `target` the
-/// wheel-accumulated destination, `max` the content overflow.
+/// One scrollable's smooth-scroll state: `pending` is the
+/// not-yet-applied wheel delta (the FrameTick applies a fraction
+/// per tick via `scroll_by`), `current`/`max` are the last native
+/// bounds, used only to clamp `pending` at the content edges.
 #[derive(Clone, Debug, Default)]
-pub struct SmoothScroll {
+pub struct ScrollAnim {
+    pub pending: f32,
     pub current: f32,
-    pub target: f32,
     pub max: f32,
+}
+
+impl ScrollAnim {
+    /// Clamp `pending` to the range scrollable from the last
+    /// reported bounds (no-op until a report has arrived).
+    fn clamp_pending(&mut self) {
+        if self.max <= 0.0 && self.current <= 0.0 {
+            return;
+        }
+        let hi = self.max - self.current;
+        if hi >= -self.current {
+            self.pending = self.pending.clamp(-self.current, hi);
+        } else {
+            self.pending = 0.0;
+        }
+    }
 }
 
 /// A keyboard-focusable element for the custom focus-visible ring.
@@ -556,8 +581,9 @@ pub struct App {
     pub settings: Settings,
     pub steam_path: Option<PathBuf>,
     pub toasts: Vec<Toast>,
-    /// Bundled store metadata, loaded once at startup (`Metadata::load`
-    /// re-parses ~24 MB of embedded gz; never load it per screen).
+    /// Bundled store metadata, loaded in the background at startup
+    /// and swapped in when ready (starts empty so the first frame
+    /// never waits on parsing; never load it per screen).
     // Consumed by the screen tasks (22+) from App state.
     #[allow(dead_code)]
     pub metadata: Arc<Metadata>,
@@ -568,6 +594,14 @@ pub struct App {
     pub tray: Option<Tray>,
     pub window_id: Option<window::Id>,
     pub window_visible: bool,
+    /// When the window opened; drives the delayed first show (the
+    /// window starts hidden so its creation flash is never seen —
+    /// see `startup::window_opened` and the `ActivationPoll` arm).
+    pub window_opened_at: Option<Instant>,
+    /// Whether the delayed first show already happened (separate
+    /// from `window_visible` so a later hide-to-tray is not undone
+    /// by the poll).
+    pub startup_shown: bool,
     /// Set when the app should exit (first-run cancel, tray Quit, or a
     /// close that is not hiding to tray). Mirrors Python's `sys.exit(0)`
     /// / `app.quit()` paths; the returned `iced::exit` task does the
@@ -603,11 +637,13 @@ pub struct App {
     pub dropdown_anim_at: Option<Instant>,
     /// The search result row under the pointer, if any.
     pub hovered_result: Option<String>,
-    /// Per-scrollable smooth-scroll animation state, keyed by the
-    /// scrollable's widget id (see `SmoothWheel`): wheel input is
+    /// The provider-choice row under the pointer, if any.
+    pub hovered_provider_choice: Option<ProviderKind>,
+    /// Per-scrollable smooth-scroll state, keyed by the
+    /// scrollable's widget id (see `ScrollPending`): wheel input is
     /// captured by a mouse-area wrapper and eased here instead of
     /// jumping natively (`scroll-behavior: smooth`).
-    pub smooth_scrolls: HashMap<String, SmoothScroll>,
+    pub scroll_anims: HashMap<String, ScrollAnim>,
     /// The search input holds real widget focus right now.
     pub search_input_focused: bool,
     /// The keyboard-focus ring target (fix round 1); `None` until
@@ -684,18 +720,19 @@ pub struct App {
 }
 
 impl App {
-    /// Production construction: loads the bundled metadata once from
-    /// `data_dir`. `steam_path` is the already-resolved result of
-    /// `steam_path::find` (saved setting, then registry).
-    pub fn new(settings: Settings, steam_path: Option<PathBuf>, data_dir: &Path) -> Self {
-        let metadata = Arc::new(Metadata::load(data_dir));
-        Self::from_parts(settings, steam_path, metadata)
+    /// Production construction: metadata is the packed embedded base
+    /// (zero-cost static lookups from the first frame); writable-cache
+    /// overlays land later via the background task at `WindowOpened`
+    /// (see `startup.rs`). `steam_path` is the already-resolved result
+    /// of `steam_path::find` (saved setting, then registry).
+    pub fn new(settings: Settings, steam_path: Option<PathBuf>) -> Self {
+        Self::from_parts(settings, steam_path, Arc::new(Metadata::embedded()))
     }
 
     /// Test construction: same state transitions as [`App::new`] but with
-    /// an empty metadata set (loading the real seeds takes seconds) and
-    /// an explicitly supplied resolved Steam path, so tests never touch
-    /// the registry.
+    /// an empty metadata set (deterministic misses; production answers
+    /// embedded lookups immediately) and an explicitly supplied
+    /// resolved Steam path, so tests never touch the registry.
     #[allow(dead_code)]
     pub fn with_settings_for_test(settings: Settings, steam_path: Option<PathBuf>) -> Self {
         Self::from_parts(settings, steam_path, Arc::new(Metadata::default()))
@@ -722,6 +759,8 @@ impl App {
             tray: None,
             window_id: None,
             window_visible: true,
+            window_opened_at: None,
+            startup_shown: false,
             quit_requested: false,
             first_run_error: None,
             picker_open: false,
@@ -732,7 +771,8 @@ impl App {
             screen_anim_at: None,
             dropdown_anim_at: None,
             hovered_result: None,
-            smooth_scrolls: HashMap::new(),
+            hovered_provider_choice: None,
+            scroll_anims: HashMap::new(),
             search_input_focused: false,
             focus_target: None,
             provider: None,
@@ -766,7 +806,7 @@ impl App {
         let dir = data_dir();
         let settings = Settings::load(&dir);
         let resolved = steam_path::find(&settings);
-        Self::new(settings, resolved, &dir)
+        Self::new(settings, resolved)
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -910,51 +950,50 @@ impl App {
             Message::ActivateFocused => home::activate_focused(self),
             Message::FocusOperationDone => Task::none(),
             Message::FrameTick => {
-                // Drive smooth-scroll animations one eased step
-                // per tick (the wheel target is accumulated by
-                // SmoothWheel; this closes 30% of the gap per
-                // frame, ~120ms to settle).
+                // Drive smooth-scroll animations: apply a fraction
+                // of each pending wheel delta per tick (`scroll_by`
+                // is relative; the widget clamps at the bounds and
+                // `clamp_pending` stops a fling past the end from
+                // fighting the edge). Paced by the 16ms subscription
+                // only: mapping completion back to FrameTick would
+                // re-enter update/view immediately in a tight loop
+                // until the animation settles, starving redraws
+                // (scroll lag). FocusOperationDone is the inert sink.
                 let mut tasks = Vec::new();
-                for (id, s) in &mut self.smooth_scrolls {
-                    let diff = s.target - s.current;
-                    if diff.abs() > 0.5 {
-                        s.current += diff * 0.3;
-                        if (s.target - s.current).abs() <= 0.5 {
-                            s.current = s.target;
-                        }
-                        let y = s.current;
-                        tasks.push(
-                            iced::advanced::widget::operate(
-                                iced::advanced::widget::operation::scrollable::scroll_to::<()>(
-                                    iced::widget::Id::from(id.clone()),
-                                    iced::advanced::widget::operation::scrollable::AbsoluteOffset {
-                                        x: None,
-                                        y: Some(y),
-                                    },
-                                ),
-                            )
-                            .map(|_| Message::FrameTick),
-                        );
+                self.scroll_anims.retain(|id, anim| {
+                    anim.clamp_pending();
+                    if anim.pending.abs() <= 0.5 {
+                        return false;
                     }
-                }
+                    let step = anim.pending * 0.35;
+                    anim.pending -= step;
+                    tasks.push(
+                        iced::advanced::widget::operate(
+                            iced::advanced::widget::operation::scrollable::scroll_by::<()>(
+                                iced::widget::Id::from(id.clone()),
+                                iced::advanced::widget::operation::scrollable::AbsoluteOffset {
+                                    x: 0.0,
+                                    y: step,
+                                },
+                            ),
+                        )
+                        .map(|_| Message::FocusOperationDone),
+                    );
+                    true
+                });
                 Task::batch(tasks)
             }
-            Message::SmoothWheel(id, dy) => {
-                let s = self.smooth_scrolls.entry(id).or_default();
-                s.target = (s.target + dy).clamp(0.0, s.max);
+            Message::ScrollPending(id, dy) => {
+                let anim = self.scroll_anims.entry(id).or_default();
+                anim.pending += dy;
+                anim.clamp_pending();
                 Task::none()
             }
-            Message::ScrollViewChanged(id, ty, max_y) => {
-                let s = self.smooth_scrolls.entry(id).or_default();
-                // Native changes (scrollbar drag) snap the target
-                // along; our own animated steps report back the
-                // value we just applied and leave the target be.
-                if (ty - s.current).abs() > 2.0 {
-                    s.target = ty;
-                }
-                s.current = ty;
-                s.max = max_y;
-                s.target = s.target.clamp(0.0, max_y);
+            Message::ScrollBounds(id, ty, max_y) => {
+                let anim = self.scroll_anims.entry(id).or_default();
+                anim.current = ty;
+                anim.max = max_y;
+                anim.clamp_pending();
                 Task::none()
             }
             Message::SearchInputFocusChanged(focused) => {
@@ -963,6 +1002,10 @@ impl App {
             }
             Message::ResultHoverChanged(id) => {
                 self.hovered_result = id;
+                Task::none()
+            }
+            Message::ProviderChoiceHoverChanged(kind) => {
+                self.hovered_provider_choice = kind;
                 Task::none()
             }
             // Task 23 additions: provider-flow handling lives in
@@ -1038,13 +1081,15 @@ impl App {
             Message::RemoveModePicked(mode) => library_screen::remove_mode_picked(self, mode),
             Message::RemoveFromLibraryConfirmed => library_screen::remove_confirmed(self),
             Message::LibraryCancelPressed => library_screen::cancel_pressed(self),
-            Message::LibraryRemoveFinished(app_id, result) => {
-                library_screen::remove_finished(self, app_id, result)
+            Message::LibraryRemoveFinished(generation, app_id, result) => {
+                library_screen::remove_finished(self, generation, app_id, result)
             }
             // Task 26 additions: fixes handling lives in
             // `screens::fixes`; these arms only route.
             Message::FixesOpened => fixes_screen::opened(self),
-            Message::FixesListLoaded(games) => fixes_screen::loaded(self, games),
+            Message::FixesListLoaded(generation, games) => {
+                fixes_screen::loaded(self, generation, games)
+            }
             Message::FixGameClicked(app_id) => fixes_screen::game_clicked(self, app_id),
             Message::FixStageReceived(stage) => fixes_screen::stage_received(self, stage),
             Message::FixOpenSteamClicked => fixes_screen::open_steam_clicked(self),
@@ -1073,11 +1118,14 @@ impl App {
                 lumacore_gate_screen::update_notice_checked(self, notice)
             }
             Message::NoticeDismissed => lumacore_gate_screen::notice_dismissed(self),
-            Message::DatasetsTick => startup::datasets_tick(self),
             Message::BackgroundTaskDone => Task::none(),
+            Message::SteamStartupBackgroundDone {
+                root,
+                manifest_preserve,
+            } => startup::steam_background_done(self, root, manifest_preserve),
             Message::DatasetsRefreshed(metadata) => {
                 if let Some(metadata) = metadata {
-                    tracing::debug!("datasets: refreshed metadata swapped into app state");
+                    tracing::debug!("datasets: loaded metadata swapped into app state");
                     self.metadata = metadata.0;
                 }
                 Task::none()
@@ -1088,14 +1136,30 @@ impl App {
                 let now = Instant::now();
                 self.toasts
                     .retain(|toast| now.duration_since(toast.shown_at) < Duration::from_secs(4));
+                let mut tasks = Vec::new();
+                // Delayed first show: the window starts hidden (see
+                // `startup::window_opened`); once the renderer has
+                // initialized (~300ms) and the maximize has landed,
+                // show it — on this 200ms poll, which is already
+                // always subscribed. Fires once (`startup_shown`).
+                if !self.startup_shown
+                    && let Some(id) = self.window_id
+                    && self
+                        .window_opened_at
+                        .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(500))
+                {
+                    self.startup_shown = true;
+                    self.window_visible = true;
+                    tracing::debug!("startup: showing window after delayed first show");
+                    tasks.push(window::set_mode(id, window::Mode::Windowed));
+                }
                 if crate::single_instance::poll_activation() {
                     tracing::debug!(
                         "single-instance: second-launch activation received via pipe; showing window"
                     );
-                    self.show_window()
-                } else {
-                    Task::none()
+                    tasks.push(self.show_window());
                 }
+                Task::batch(tasks)
             }
             Message::WindowPositionFetched(position) => startup::position_fetched(self, position),
         }
@@ -1131,6 +1195,7 @@ impl App {
         match self.window_id {
             Some(id) => {
                 self.window_visible = true;
+                self.startup_shown = true;
                 let show: Task<Message> = window::set_mode(id, window::Mode::Windowed);
                 show.then(move |_| window::gain_focus(id))
             }
@@ -1152,21 +1217,30 @@ impl App {
             || self.home.searching
             || self.home.clicked_app_id.is_some()
             || (self.panel == Panel::Library && self.library.games.is_none())
+            || (self.panel == Panel::Library
+                && self
+                    .library
+                    .games
+                    .as_ref()
+                    .is_some_and(|games| games.iter().any(|game| game.reason == Reason::Busy)))
             || (self.panel == Panel::Fixes && self.fixes.games.is_none())
             || self.provider.as_ref().is_some_and(|flow| {
                 matches!(
                     flow.screen,
                     crate::screens::provider_flow::ProviderScreen::Searching(_)
-                )
+                ) || flow.choice_anim.as_ref().is_some_and(|anim| {
+                    now.duration_since(anim.at)
+                        < Duration::from_millis(crate::screens::provider_flow::CHOICE_ANIM_MS + 32)
+                })
             })
             || self
                 .settings_panel
                 .switch_anim
                 .is_some_and(|(_, at)| now.duration_since(at) < Duration::from_millis(280))
             || self
-                .smooth_scrolls
+                .scroll_anims
                 .values()
-                .any(|s| (s.target - s.current).abs() > 0.5)
+                .any(|anim| anim.pending.abs() > 0.5)
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -1184,11 +1258,6 @@ impl App {
         // tray-hidden primary must still wake; the drain is a no-op
         // when nothing signaled).
         subscriptions.push(iced::time::every(TRAY_POLL_INTERVAL).map(|_| Message::ActivationPoll));
-        // Provider dataset refresh tick (10 min; due-checked inside
-        // `maybe_refresh`, like the bridge's cache timer).
-        subscriptions.push(
-            iced::time::every(startup::DATASET_REFRESH_INTERVAL).map(|_| Message::DatasetsTick),
-        );
         // Window size drives the title clamp and dropdown cap.
         subscriptions.push(window::resize_events().map(|(_id, size)| Message::WindowResized(size)));
         // Esc acts as the visible Back button (`simple.js` keydown
@@ -1197,9 +1266,8 @@ impl App {
         // Animation frames: a 16ms tick only while something is
         // animating (spinners, transitions, toast fades).
         if self.needs_frame_tick() {
-            subscriptions.push(
-                iced::time::every(Duration::from_millis(16)).map(|_| Message::FrameTick),
-            );
+            subscriptions
+                .push(iced::time::every(Duration::from_millis(16)).map(|_| Message::FrameTick));
         }
         subscriptions.push(iced::event::listen_with(|event, _status, _window| {
             let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) =
@@ -1294,21 +1362,22 @@ impl App {
         // The fade is a bg-colored overlay dissolving over the new
         // screen (the CSS enter fade+rise, approximated; iced has
         // no widget opacity or transforms).
-        let notice_layer: Element<'_, Message> = container(match lumacore_gate_screen::update_notice_view(self) {
-            Some(notice) => notice,
-            None => Space::new().width(Length::Fill).height(0.0).into(),
-        })
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Start)
-        .padding(Padding {
-            top: 20.0,
-            right: 24.0,
-            bottom: 0.0,
-            left: 24.0,
-        })
-        .into();
+        let notice_layer: Element<'_, Message> =
+            container(match lumacore_gate_screen::update_notice_view(self) {
+                Some(notice) => notice,
+                None => Space::new().width(Length::Fill).height(0.0).into(),
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Start)
+            .padding(Padding {
+                top: 20.0,
+                right: 24.0,
+                bottom: 0.0,
+                left: 24.0,
+            })
+            .into();
         let screen_t = theme::anim_progress(self.screen_anim_at, 200);
         let fade_layer: Element<'_, Message> = container(Space::new())
             .width(Length::Fill)
@@ -1553,14 +1622,18 @@ mod tests {
         // included), so this is deterministic in any test environment.
         let mut app = App::with_settings_for_test(settings, None);
         assert_eq!(app.screen, Screen::FirstRun);
-        // Test construction carries an empty (unloaded) metadata set;
-        // production `App::new` loads the embedded seeds once instead.
+        // Test construction carries an empty metadata set (production
+        // `App::new` answers packed embedded lookups from frame 1).
         assert_eq!(app.metadata.app_name(400), None);
         // The first-run view builds without panicking.
         drop(app.view());
 
         let _task = app.update(Message::SteamPathChosen(Some(valid_path.clone())));
         assert_eq!(app.screen, Screen::Home);
+        assert!(
+            app.steam_startup_done,
+            "first-run pick kicks the Steam-dependent startup jobs"
+        );
         // The pick is canonicalized before persisting (Python
         // `path.resolve()`), and app state shares that spelling.
         let canonical = valid_path.canonicalize().unwrap();
@@ -1571,6 +1644,16 @@ mod tests {
         let mut app = App::with_settings_for_test(test_settings(data_dir.path()), None);
         let _task = app.update(Message::SteamPathChosen(None));
         assert!(app.quit_requested);
+    }
+
+    #[test]
+    fn production_new_answers_embedded_immediately() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            test_settings(data_dir.path()),
+            Some(PathBuf::from("C:\\steam")),
+        );
+        assert_eq!(app.metadata.app_name(400).as_deref(), Some("Portal"));
     }
 
     #[test]
@@ -1634,7 +1717,19 @@ mod tests {
         // The id from `open_events()` lands in state directly, so tray
         // show/hide can target the window from the first frame.
         assert_eq!(app.window_id, Some(id));
-        assert!(app.window_visible);
+        assert!(
+            app.steam_startup_done,
+            "WindowOpened kicks the Steam-dependent startup jobs when the path is known"
+        );
+        // The window starts hidden (creation-flash suppression) and
+        // is shown by the activation poll once past renderer init.
+        assert!(!app.window_visible);
+        assert!(!app.startup_shown);
+        assert!(app.window_opened_at.is_some());
+        app.window_opened_at = Some(Instant::now() - Duration::from_secs(1));
+        let _task = app.update(Message::ActivationPoll);
+        assert!(app.window_visible, "delayed first show fired");
+        assert!(app.startup_shown);
     }
 
     #[test]
@@ -1761,5 +1856,45 @@ mod tests {
         assert!(app.quit_requested);
         // The preserver slot is released on quit (handle drop stops it).
         assert!(app.preserver.is_none());
+    }
+
+    #[test]
+    fn smooth_scroll_pending_eases_and_clamps_at_bounds() {
+        let (_steam_dir, valid_path) = valid_steam_root();
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app = App::with_settings_for_test(test_settings(data_dir.path()), Some(valid_path));
+
+        // Bounds arrive first (offset 0 of a 300px overflow).
+        let _task = app.update(Message::ScrollBounds("settings-scroll".into(), 0.0, 300.0));
+        // A fling far past the bottom clamps to the 300px range.
+        let _task = app.update(Message::ScrollPending("settings-scroll".into(), 5000.0));
+        assert_eq!(
+            app.scroll_anims["settings-scroll"].pending, 300.0,
+            "pending clamped to the scrollable range"
+        );
+        // Each FrameTick applies a fraction and decays the pending;
+        // the anim is dropped once settled.
+        let mut ticks = 0;
+        while app.scroll_anims.contains_key("settings-scroll") && ticks < 100 {
+            let _task = app.update(Message::FrameTick);
+            ticks += 1;
+        }
+        assert!(ticks > 3, "easing spans several ticks, took {ticks}");
+        assert!(
+            !app.scroll_anims.contains_key("settings-scroll"),
+            "settled anim is removed"
+        );
+
+        // At the bottom (bounds report offset == max), further
+        // downward pending clamps to zero; upward works again.
+        let _task = app.update(Message::ScrollBounds(
+            "settings-scroll".into(),
+            300.0,
+            300.0,
+        ));
+        let _task = app.update(Message::ScrollPending("settings-scroll".into(), 120.0));
+        assert_eq!(app.scroll_anims["settings-scroll"].pending, 0.0);
+        let _task = app.update(Message::ScrollPending("settings-scroll".into(), -60.0));
+        assert_eq!(app.scroll_anims["settings-scroll"].pending, -60.0);
     }
 }
