@@ -2,7 +2,12 @@ name: CI
 
 on:
   push:
+    branches: ["**"]
+    tags: ["**"]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   ci:
@@ -34,3 +39,44 @@ jobs:
 
       - name: Release build
         run: cargo build --release --locked -p neomidra
+
+      - name: Build Windows installer
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y --no-progress
+          }
+          $version = ($env:GITHUB_REF_NAME -replace '^[vV]', '') -replace '[^\w.-]', '-'
+          & $makensis "/DVERSION=$version" "$PWD\crates\app\packaging\installer.nsi"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload release artifacts
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            target/release/neomidra.exe
+            crates/app/packaging/NeoMidra-*-Setup.exe
+          if-no-files-found: error
+
+  release:
+    needs: ci
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: release
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/**/*.exe
+          generate_release_notes: true
